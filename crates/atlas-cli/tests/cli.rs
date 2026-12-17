@@ -4730,3 +4730,84 @@ fn cmd_http_allowed_hosts_from_config() {
     server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn p10_fixture_wasm(file: &str) -> Vec<u8> {
+    let source = match file {
+        "p10_calc.wat" => include_str!("../../atlas-plugin/tests/fixtures/p10_calc.wat"),
+        "p10_client.wat" => include_str!("../../atlas-plugin/tests/fixtures/p10_client.wat"),
+        other => panic!("unknown p10 fixture {other}"),
+    };
+    wat::parse_str(source).expect("valid p10 fixture WAT")
+}
+
+#[test]
+fn run_plugin_rpc_call_and_reply() {
+    let dir = temp_dir("p10-rpc-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "calc",
+        "1.0.0",
+        &[],
+        &["rpc.export"],
+        &p10_fixture_wasm("p10_calc.wat"),
+    );
+    write_dev_plugin_with_permissions(
+        &dir,
+        "client",
+        "1.0.0",
+        &[],
+        &["command.register", "rpc.call", "event.listen"],
+        &p10_fixture_wasm("p10_client.wat"),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!rpc\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 命令回复；控制循环处理 RPC 并把 `atlas.rpc_reply` 直接投递给调用方（client 记录事件名与载荷）。
+    assert!(stdout.contains("[MCDR] queued"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[plugin:client] atlas.rpc_reply"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout
+            .contains(r#"[plugin:client] text:{"id":1,"from":"calc","ok":true,"payload":"ping"}"#),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("RPC 调用失败"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}

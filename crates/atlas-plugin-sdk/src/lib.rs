@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`（HTTP；`http.request`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`player_info`（玩家名/UUID/在线；无权限）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`（HTTP；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`player_info`（玩家名/UUID/在线；无权限）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -346,6 +346,17 @@ mod abi {
             body_len: i32,
             out_ptr: i32,
             out_len: i32,
+        ) -> i32;
+        /// 导出 RPC 方法（需 `rpc.export`；`0` 入队、`-2` 方法名非法、`-3` 权限不足）。
+        pub fn rpc_export(method_ptr: i32, method_len: i32) -> i32;
+        /// 调用目标插件的 RPC 方法（需 `rpc.call`；`0` 入队、`-2` 参数非法、`-3` 权限不足）。
+        pub fn call_plugin(
+            target_ptr: i32,
+            target_len: i32,
+            method_ptr: i32,
+            method_len: i32,
+            payload_ptr: i32,
+            payload_len: i32,
         ) -> i32;
     }
 }
@@ -783,6 +794,34 @@ mod wasm_api {
         http_request("GET", url, "", "")
     }
 
+    /// 导出 RPC 方法（需 `rpc.export`；方法名 1–64 字节 `[A-Za-z0-9_.:-]`）；`0` 入队。
+    pub fn rpc_export(method: &str) -> i32 {
+        unsafe { abi::rpc_export(method.as_ptr() as i32, method.len() as i32) }
+    }
+
+    /// 调用目标插件的 RPC 方法（需 `rpc.call`；目标插件 ID `[a-z][a-z0-9_]*`；payload ≤8192 字节）；
+    /// `0` 入队；结果通过 `atlas.rpc_reply` 事件（`EventPayload::Text` JSON）投递给调用方。
+    pub fn call_plugin(target: &str, method: &str, payload: &str) -> i32 {
+        unsafe {
+            abi::call_plugin(
+                target.as_ptr() as i32,
+                target.len() as i32,
+                method.as_ptr() as i32,
+                method.len() as i32,
+                payload.as_ptr() as i32,
+                payload.len().min(i32::MAX as usize) as i32,
+            )
+        }
+    }
+
+    /// 从 RPC 请求句柄构造 `(method, payload)`。
+    pub fn rpc_request_from_handles(method_handle: i64, payload_handle: i64) -> (String, String) {
+        (
+            read_handle_string(method_handle).unwrap_or_default(),
+            read_handle_string(payload_handle).unwrap_or_default(),
+        )
+    }
+
     /// 向服务端控制台写入一行（需 `server.write`）；`0` 已入队。
     pub fn server_write(command: &str) -> i32 {
         unsafe { abi::server_write(command.as_ptr() as i32, command.len() as i32) }
@@ -904,6 +943,19 @@ impl Command {
     ) -> Self {
         wasm_api::command_from_handles(name_handle, args_handle, source_level, source_handle)
     }
+}
+
+/// 生成 `atlas_on_rpc` 导出：处理 `(method, payload)` 并返回 i32（0 成功）；闭包不捕获外部变量。
+#[macro_export]
+macro_rules! atlas_on_rpc {
+    ($handler:expr) => {
+        #[no_mangle]
+        pub extern "C" fn atlas_on_rpc(method_handle: i64, payload_handle: i64) -> i32 {
+            let (method, payload) = $crate::rpc_request_from_handles(method_handle, payload_handle);
+            let handler: fn(&str, &str) -> i32 = $handler;
+            handler(&method, &payload)
+        }
+    };
 }
 
 /// 生成 `atlas_on_event` 导出：处理事件并返回 0；闭包不捕获外部变量。

@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P6 批次 + P7 失败策略增强 + P8 事件修改/全局取消 + **P9 HTTP API**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P6 批次 + P7 失败策略增强 + P8 事件修改/全局取消 + P9 HTTP API + **P10 插件间 RPC**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **299 通过 / 0 失败**（core 86、link 67、plugin 81、plugin-sdk 2、cli 63 = 18 单元 + 45 集成）。
+- 测试：`cargo test --workspace` → **303 通过 / 0 失败**（core 86、link 67、plugin 84、plugin-sdk 2、cli 64 = 18 单元 + 46 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P10 插件间 RPC**（USAGE §5.3.2 / §11.13、PLUGIN_DEV §8.4）：`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply` 直接投递；新权限 `rpc.call`/`rpc.export`（`KNOWN_PERMISSIONS` 16 项）；控制循环 `service_rpc`（单轮 ≤32）；目标缺失/未导出/失败错误回复；`rpc_methods` 加载/重载重置；SDK `rpc_export`/`call_plugin`/`atlas_on_rpc!`；夹具 `p10_calc`/`p10_client`、`p10_features.rs`（3）、CLI e2e `run_plugin_rpc_call_and_reply`。
 - **P9 HTTP API**（USAGE §5.3.2 / §11.12、PLUGIN_DEV §8.4）：`atlas.http_request`（新权限 `http.request`，`KNOWN_PERMISSIONS` 14 项；仅明文 `http://`；主机允许列表 `http_allowed_hosts`（`config.yml`，默认空=全拒；`run`/`cmd` 注入）；同步阻塞 5s；请求 ≤64 KiB、响应 ≤256 KiB；响应 JSON；错误码 `-2/-3/-4/-5/-6`）；夹具/测试 `p9_features.rs`（2：本地一次性 HTTP 服务、缺权限与允许列表）、CLI e2e `cmd_http_allowed_hosts_from_config`。
 - **P8 事件修改/全局取消**（USAGE §5.3.2 / §11.11、PLUGIN_DEV §7/§8.4）：插件转发/兜底优先级 2000→500（先于默认 1000 内置监听器）；新导入 `event_set_payload`/`event_set_info_message`（`event.listen`；生效载荷覆盖）；`event_cancel` 升级全局取消（`Event::cancel`、`EventBus` 提前停止、`DispatchReport.cancelled`）；CLI 打印/日志采集/插件事件读取 `effective_payload`；夹具 `p8_modify`/`p8_payload`/`p8_cancel`、`p8_features.rs`（3）、CLI e2e 2、core 测试 1。
 - **P7 失败策略增强**（USAGE §5.3.2 / §11.10、PLUGIN_DEV §9.2）：`FailurePolicy` 新增 `window_ms`、`backoff_ms`（默认 0）；时间窗（宿主 `now_ms`）与自动禁用退避（`auto_disabled_until`、`try_load` 拒绝期内重载、`plugin info` 显示 `退避剩余`）；新增 host 测试 `failure_window_resets_count_outside_window`、`auto_disabled_plugin_respects_backoff_before_reload`。
@@ -45,7 +46,7 @@ docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atl
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 299 通过
+cargo test --workspace                      # 当前 303 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -77,17 +78,17 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 
 **插件宿主 / ABI**
 - 沙箱：core WASM、无 WASI、每插件独立 `Store`/`Instance`/线性内存/句柄表；无文件/网络/进程/环境变量/时钟；只可调 `atlas.*` 导入；权限+配额（内存 64 MiB、fuel 50M/回调、epoch 5ms+4、栈 512 KiB、句柄 64）。
-- 权限：`event.listen`、`command.register`、`config.read/write`、`storage.read/write`、`files.read/write`、`http.request`、`permission.read/write`、`server.write`、`task.spawn`、`gate.decide`（14 项均已生效）；违规记 `stage="permission"`，不自动禁用；命令/事件失败按阶段记录，事件连续失败默认 3 次自动禁用；卸载/禁用/重载清理命令。
+- 权限：`event.listen`、`command.register`、`config.read/write`、`storage.read/write`、`files.read/write`、`http.request`、`rpc.call`、`rpc.export`、`permission.read/write`、`server.write`、`task.spawn`、`gate.decide`（16 项均已生效）；违规记 `stage="permission"`，不自动禁用；命令/事件失败按阶段记录，事件连续失败默认 3 次自动禁用；卸载/禁用/重载清理命令。
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：异步/后台任务、沙箱外任意文件访问/HTTPS、插件间调用/库插件/RPC 导出、CBOR 结构化载荷、玩家权限/玩家处置、CLI 交互式 Tab 补全（私有 KV、自定义事件、沙箱文件、玩家 UUID/在线、权限变更事件、事件修改/全局取消、HTTP 客户端已落地）。
+- 仍缺：异步/后台任务、沙箱外任意文件访问/HTTPS、库插件热加载/组件模型、CBOR 结构化载荷、玩家权限/玩家处置、CLI 交互式 Tab 补全（私有 KV、自定义事件、沙箱文件、玩家 UUID/在线、权限变更事件、事件修改/全局取消、HTTP 客户端、插件间 RPC 已落地）。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 299，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 303，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -154,6 +155,10 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P10 RPC 易错点：
+  - 方法导出仅在 `on_load`/重载后有效（`rpc_methods` 在加载前清除）；调用方需先于/任意时刻调用（目标加载顺序只需在 RPC 处理前已加载）；插件间按调用发生时的加载状态判定；目标未加载/未导出 → `ok:false` 错误回复。
+  - `atlas.rpc_reply` 是**直接投递**（不经事件总线，不打印 `[event]`），受订阅过滤；调用方最好不订阅或订阅 `atlas.rpc_reply`/`atlas.*`/`*`；回复 JSON 为 `EventPayload::Text`（`event_field(text.value)` 得完整 JSON；事件载荷文本前缀 `text:`）。
+  - 控制循环 `service_rpc` 单轮最多 32 条、每回调最多 16 条 `call_plugin`；嵌套调用在后续循环/下一轮处理；`cmd` 不处理 RPC 队列；无独立超时（目标回调受 fuel/epoch 约束）。
 - P9 HTTP 易错点：
   - 仅支持明文 `http://`；主机必须命中 `http_allowed_hosts`（默认空=全部拒绝；`host`/`host:port`/`*`）；CLI `run`/`cmd` 从 `config.yml` 读取；嵌入宿主用 `with_http_allowed_hosts`。
   - 同步阻塞：连接/读/写超时 5s；在 `on_load` 中调用会阻塞加载；无异步/取消/流式/重定向/代理/HTTPS/IPv6 字面量。
@@ -201,7 +206,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
   - `gate.decide` 缺失时 `atlas_on_gate` 不会被调用；组合 gate 先问模块/默认 gate，插件只能追加拒绝；`gate`/`task` 失败进入 `event_failure_lines` 与 `!!help` 的“插件任务/裁决失败”摘要。
   - `event_cancel` 仅阻止**后续插件**收到事件；不撤销已执行的内置监听器/模块上报。
   - 失败记录持久化：`.atlas/state/plugin-failures.log`（每行 `stage\tplugin_id\tmessage`）；`historical_failure_count()` 区分历史，`run` 只对新增失败打印/上报；`cmd` 也会加载/追加。
-  - 新增权限 `permission.write`/`gate.decide`（P0）、`storage.read`/`storage.write`（P2）、`files.read`/`files.write`（P4）与 `http.request`（P9）在 `KNOWN_PERMISSIONS`（14 项）；改权限清单需同步 `crates/atlas-plugin/tests/plugin.rs` 数量断言与文档。
+  - 新增权限 `permission.write`/`gate.decide`（P0）、`storage.read`/`storage.write`（P2）、`files.read`/`files.write`（P4）、`http.request`（P9）与 `rpc.call`/`rpc.export`（P10）在 `KNOWN_PERMISSIONS`（16 项）；改权限清单需同步 `crates/atlas-plugin/tests/plugin.rs` 数量断言与文档。
 - `!!atlas pb` 不会执行插件 `!!pb`；`!!MCDR pb` 报未知命令；`@FOO`/`!!PB` 大小写敏感不匹配。
 - 注册 `!!atlas`/`!!atlas foo`/`!!help`/`!!MCDR`/`!!mcdr` 必被拒并记 `stage="command"`；`!!status` 等现在允许注册。
 - `!!help` 与 `plugin info` 的期望文案（等级格式 `需要 guest (0)`、插件 id 反引号、失败摘要行）已被测试锁定，改文案需同步测试+文档。
@@ -210,18 +215,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（299）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（303）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 299 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 303 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
-## 10. 最近一次大改（P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
+## 10. 最近一次大改（P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
+
+**P10 插件间 RPC（本轮）**：`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`（直接投递调用方）；新权限 `rpc.call`/`rpc.export`（`KNOWN_PERMISSIONS` 16 项）；控制循环 `service_rpc`（单轮 ≤32）；错误回复/失败提示；`rpc_methods` 加载/重载重置；SDK 封装 + `atlas_on_rpc!`；测试 +4（plugin 84、cli 64，合计 303）；文档更新 README/USAGE §11.13/PLUGIN_DEV §8.4/HANDOFF。
 
 **P9 HTTP API（本轮）**：`atlas.http_request`（新权限 `http.request`，`KNOWN_PERMISSIONS` 14 项；明文 `http://`；`http_allowed_hosts` 允许列表；超时 5s；请求 ≤64 KiB、响应 ≤256 KiB；响应 JSON；错误码 `-2/-3/-4/-5/-6`）；CLI `run`/`cmd` 读取 `config.yml` 的 `http_allowed_hosts`；测试 +3（plugin 81、cli 63，合计 299）；文档更新 README/USAGE §11.12/PLUGIN_DEV §8.4/HANDOFF。
 
@@ -316,3 +323,10 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 
 - 新增导入：`http_request`；新增权限 `http.request`（`KNOWN_PERMISSIONS` 14 项）；配置 `http_allowed_hosts`（默认空=全拒）；仅明文 `http://`。
 - 测试：299（core 86、link 67、plugin 81、sdk 2、cli 63）；新增 `p9_features.rs`（2）、CLI e2e `cmd_http_allowed_hosts_from_config`。
+
+---
+
+## 附：P10 批次变更（2026-12-17 追加）
+
+- 新增导入：`rpc_export`、`call_plugin`；新权限 `rpc.call`/`rpc.export`（`KNOWN_PERMISSIONS` 16 项）；可选导出 `atlas_on_rpc`；`atlas.rpc_reply` 直接投递调用方。
+- 测试：303（core 86、link 67、plugin 84、sdk 2、cli 64）；新增 `p10_features.rs`（3）、CLI e2e `run_plugin_rpc_call_and_reply`、夹具 `p10_calc`/`p10_client`。

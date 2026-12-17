@@ -57,6 +57,10 @@ pub mod events {
     /// FR-EVT-05 自定义事件的最小实现，payload 为 `text:<message>`）。不进入 [`ALL`]（内置事件集）。
     pub const BRIDGE_MESSAGE: &str = "atlas.bridge_message";
 
+    /// 插件间 RPC 回复事件（`atlas.rpc_reply`；由宿主直接投递给调用方，不经事件总线；
+    /// payload 为 JSON 文本 `{"id","from","ok","payload"|"error"}`；不进入 [`ALL`] 与 [`ATLAS_EVENTS`]）。
+    pub const RPC_REPLY: &str = "atlas.rpc_reply";
+
     /// Atlas 自有事件：权限文件变更（`permission.yml` 生效内容变化；payload 为 JSON 文本
     /// `{"default_level","default_changed","players":[{"name","level"}]}`，由控制循环派发）。
     pub const PERMISSION_CHANGED: &str = "atlas.permission_changed";

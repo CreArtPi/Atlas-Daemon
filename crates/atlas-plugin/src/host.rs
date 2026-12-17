@@ -153,6 +153,24 @@ pub trait PluginRuntime: Send {
     fn take_emitted_events(&mut self) -> Vec<EmittedEvent> {
         Vec::new()
     }
+    /// 取走执行器排队的 RPC 方法导出 `(plugin_id, method)`（`atlas.rpc_export`）；默认空实现。
+    fn take_rpc_exports(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// 取走执行器排队的 RPC 调用 `(caller_id, target, method, payload)`（`atlas.call_plugin`）；默认空实现。
+    fn take_rpc_calls(&mut self) -> Vec<(String, String, String, String)> {
+        Vec::new()
+    }
+    /// 调用目标插件的 `atlas_on_rpc` 并返回回复文本；默认不支持。
+    fn on_rpc(
+        &mut self,
+        plugin_id: &str,
+        method: &str,
+        payload: &str,
+    ) -> Result<String, PluginError> {
+        let _ = (plugin_id, method, payload);
+        Err(PluginError::Io("当前执行器不支持插件 RPC".to_owned()))
+    }
 }
 
 /// 执行器报告的插件命令注册（`atlas.register_command*`；由宿主校验 manifest 权限、前缀/名称与
@@ -614,6 +632,32 @@ fn permission_change_payload(old: &PermissionFile, new: &PermissionFile) -> Stri
     crate::json::to_json(&value)
 }
 
+/// 转义 JSON 字符串内容（不含首尾引号）。
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// RPC 方法名校验：1–64 字节 `[A-Za-z0-9_.:-]`。
+fn validate_rpc_method_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+}
+
 /// 校验自定义事件名（`atlas.register_event` / `emit_event`）：1–64 字节 `[A-Za-z0-9_.:-]`；
 /// 不得为内置 `mcdr.*` 事件，也不得使用保留前缀 `mcdr.` / `atlas.`。
 fn validate_custom_event_name(name: &str) -> Result<(), String> {
@@ -738,6 +782,10 @@ pub struct PluginHost {
     permission_snapshot: Option<PermissionFile>,
     /// HTTP 允许主机列表（小写；`atlas.http_request`）。
     http_allowed_hosts: Vec<String>,
+    /// 已导出的 RPC 方法（插件 ID → 方法名集合；`atlas.rpc_export`）。
+    rpc_methods: BTreeMap<String, BTreeSet<String>>,
+    /// 下一个 RPC 请求 ID（`atlas.rpc_reply` 的 `id`）。
+    next_rpc_id: u64,
     /// 待控制循环派发的权限变更事件载荷（JSON 文本）。
     pending_permission_events: Vec<String>,
     /// 自动禁用插件的退避截止时间（插件 ID → 截止宿主毫秒；[`FailurePolicy::backoff_ms`]）。
@@ -767,6 +815,8 @@ impl PluginHost {
             custom_events: BTreeSet::new(),
             permission_snapshot: None,
             http_allowed_hosts: Vec::new(),
+            rpc_methods: BTreeMap::new(),
+            next_rpc_id: 0,
             pending_permission_events: Vec::new(),
             auto_disabled_until: BTreeMap::new(),
             cancelled_events: Vec::new(),
@@ -982,6 +1032,129 @@ impl PluginHost {
         }
         self.sync_tasks();
         self.sync_custom_events();
+        self.sync_rpc_exports();
+    }
+
+    /// 处理执行器上报的 RPC 方法导出（`atlas.rpc_export`）；每插件上限 64。
+    fn sync_rpc_exports(&mut self) {
+        for (plugin_id, method) in self.runtime.take_rpc_exports() {
+            if !validate_rpc_method_name(&method) {
+                self.record_failure(
+                    &plugin_id,
+                    "event",
+                    format!(
+                        "RPC 方法导出被拒绝（`{method}`）：名称须为 1–64 字节 `[A-Za-z0-9_.:-]`"
+                    ),
+                );
+                continue;
+            }
+            let methods = self.rpc_methods.entry(plugin_id.clone()).or_default();
+            if methods.len() >= 64 && !methods.contains(&method) {
+                self.record_failure(
+                    &plugin_id,
+                    "event",
+                    format!("RPC 方法数量已达上限 64，导出 `{method}` 被拒绝"),
+                );
+                continue;
+            }
+            methods.insert(method);
+        }
+    }
+
+    /// 处理插件间 RPC 调用队列：调用目标 `atlas_on_rpc`，把 `atlas.rpc_reply` 事件直接投递给调用方。
+    /// 单次最多处理 32 条调用；返回错误/截断提示消息（`[MCDR]` 前缀）。嵌套调用由后续循环/下一轮处理。
+    pub fn service_rpc(&mut self) -> Vec<String> {
+        self.sync_rpc_exports();
+        let mut messages = Vec::new();
+        let mut budget = 32usize;
+        loop {
+            let calls = self.runtime.take_rpc_calls();
+            if calls.is_empty() {
+                break;
+            }
+            let mut truncated = false;
+            for (caller_id, target, method, payload) in calls {
+                if budget == 0 {
+                    truncated = true;
+                    break;
+                }
+                budget -= 1;
+                self.next_rpc_id += 1;
+                let request_id = self.next_rpc_id;
+                let result = if !self.loaded.iter().any(|plugin| plugin.id == caller_id) {
+                    Err(format!("调用方插件 `{caller_id}` 未加载"))
+                } else if !self.loaded.iter().any(|plugin| plugin.id == target) {
+                    Err(format!("目标插件 `{target}` 未加载"))
+                } else if !self
+                    .rpc_methods
+                    .get(&target)
+                    .map(|methods| methods.contains(&method))
+                    .unwrap_or(false)
+                {
+                    Err(format!("目标插件 `{target}` 未导出 RPC 方法 `{method}`"))
+                } else {
+                    self.runtime
+                        .on_rpc(&target, &method, &payload)
+                        .map_err(|error| error.to_string())
+                };
+                self.drain_runtime_logs();
+                let reply_json = match &result {
+                    Ok(reply) => format!(
+                        "{{\"id\":{request_id},\"from\":\"{}\",\"ok\":true,\"payload\":\"{}\"}}",
+                        json_escape(&target),
+                        json_escape(reply)
+                    ),
+                    Err(error) => format!(
+                        "{{\"id\":{request_id},\"from\":\"{}\",\"ok\":false,\"error\":\"{}\"}}",
+                        json_escape(&target),
+                        json_escape(&error.to_string())
+                    ),
+                };
+                if let Err(error) = &result {
+                    messages.push(format!(
+                        "[MCDR] 插件 RPC 调用失败（`{caller_id}` → `{target}` `{method}`）：{error}"
+                    ));
+                }
+                // 直接投递给调用方（不经事件总线；受订阅过滤：无订阅或匹配 `atlas.rpc_reply`）。
+                let subscribed = self
+                    .loaded
+                    .iter()
+                    .find(|plugin| plugin.id == caller_id)
+                    .and_then(|plugin| plugin.subscriptions.clone());
+                let deliver = match subscribed {
+                    None => true,
+                    Some(patterns) => subscription_matches(&patterns, events::RPC_REPLY),
+                };
+                if deliver {
+                    let reply_event = Event::new(events::RPC_REPLY, EventPayload::Text(reply_json));
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        self.runtime.on_event(&caller_id, &reply_event)
+                    }));
+                    self.drain_runtime_logs();
+                    self.drain_registrations();
+                    self.drain_subscriptions();
+                    self.drain_command_args();
+                    match outcome {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => self.record_failure(
+                            &caller_id,
+                            "event",
+                            format!("RPC 回复事件 `{}` 回调失败：{error}", events::RPC_REPLY),
+                        ),
+                        Err(_) => self.record_failure(
+                            &caller_id,
+                            "event",
+                            format!("RPC 回复事件 `{}` 回调 panic（已隔离）", events::RPC_REPLY),
+                        ),
+                    }
+                }
+            }
+            if truncated || budget == 0 {
+                messages.push("[MCDR] 插件 RPC 调用超过单轮上限 32，其余已丢弃".to_owned());
+                break;
+            }
+        }
+        messages
     }
 
     /// 处理执行器上报的自定义事件注册（`atlas.register_event`），校验名称并登记（≤256 个）。
@@ -1537,6 +1710,8 @@ impl PluginHost {
             ));
         };
         let manifest = package.manifest.clone();
+        // 重新加载前清除旧 RPC 方法导出（on_load 重新导出）。
+        self.rpc_methods.remove(&manifest.id);
         // 自动禁用退避期：未到期则拒绝重新加载（到期自动移除）。
         if let Some(until) = self.auto_disabled_until.get(&manifest.id).copied() {
             if self.now_ms < until {
@@ -2642,5 +2817,9 @@ impl PluginControl for PluginHost {
 
     fn plugin_take_permission_events(&mut self) -> Vec<String> {
         self.take_permission_events()
+    }
+
+    fn plugin_service_rpc(&mut self) -> Vec<String> {
+        self.service_rpc()
     }
 }

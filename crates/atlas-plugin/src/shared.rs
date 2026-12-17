@@ -206,4 +206,8 @@ impl PluginControl for SharedPluginHost {
     fn plugin_take_permission_events(&mut self) -> Vec<String> {
         self.lock().take_permission_events()
     }
+
+    fn plugin_service_rpc(&mut self) -> Vec<String> {
+        self.lock().service_rpc()
+    }
 }

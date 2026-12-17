@@ -52,6 +52,10 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P10 新增（详见 USAGE §5.3.2/§11.13）：插件间 RPC——`rpc_export(method) -> i32`（需 `rpc.export`；≤64 方法/回调）、
+//!   `call_plugin(target, method, payload) -> i32`（需 `rpc.call`；目标插件 ID `[a-z][a-z0-9_]*`；≤16 调用/回调；
+//!   payload ≤8192；`0` 入队）；目标插件导出 `atlas_on_rpc(method_handle, payload_handle) -> i32`，用 `atlas.reply`
+//!   返回结果；控制循环处理队列并把 `atlas.rpc_reply`（`EventPayload::Text` JSON）直接投递给调用方；
 //! - P9 新增（详见 USAGE §5.3.2/§11.12）：`http_request(method, url, headers, body, out, out_len) -> i32`
 //!   （需 `http.request`；仅明文 `http://`；主机须在允许列表 `http_allowed_hosts`；同步阻塞、超时 5s、
 //!   请求体 ≤64 KiB、响应体 ≤256 KiB；返回 JSON `{"status","headers","body"}`；`-2` 参数/URL、`-3` 权限、
@@ -255,6 +259,10 @@ struct WasmState {
     custom_event_registrations: Vec<String>,
     /// `atlas.emit_event` 暂存的自定义事件 `(name, payload)`。
     emitted_events: Vec<(String, String)>,
+    /// `atlas.rpc_export` 暂存的方法名。
+    rpc_exports: Vec<String>,
+    /// `atlas.call_plugin` 暂存的调用 `(target, method, payload)`。
+    rpc_calls: Vec<(String, String, String)>,
     /// HTTP 允许主机列表（小写；`*` 任意；空 = 全部拒绝）。
     http_allowed_hosts: Vec<String>,
     /// 当前事件回调的宿主接收时间（Unix 毫秒；`atlas.event_time_ms` 用；不在事件回调中为 0）。
@@ -277,6 +285,7 @@ struct WasmInstance {
     on_complete: Option<TypedFunc<(i64, i64), i32>>,
     on_timer: Option<TypedFunc<(i32, i64), i32>>,
     on_gate: Option<TypedFunc<(i64, i64), i32>>,
+    on_rpc: Option<TypedFunc<(i64, i64), i32>>,
     needs_rebuild: bool,
 }
 
@@ -664,6 +673,8 @@ struct SideEffects {
     cancelled_tasks: Vec<i32>,
     custom_event_registrations: Vec<String>,
     emitted_events: Vec<(String, String)>,
+    rpc_exports: Vec<String>,
+    rpc_calls: Vec<(String, String, String)>,
 }
 
 fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
@@ -680,6 +691,8 @@ fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
         cancelled_tasks: std::mem::take(&mut state.cancelled_tasks),
         custom_event_registrations: std::mem::take(&mut state.custom_event_registrations),
         emitted_events: std::mem::take(&mut state.emitted_events),
+        rpc_exports: std::mem::take(&mut state.rpc_exports),
+        rpc_calls: std::mem::take(&mut state.rpc_calls),
     }
 }
 
@@ -1059,6 +1072,16 @@ fn write_json_out(
         return -2;
     }
     len.min(i32::MAX as usize) as i32
+}
+
+/// 插件 ID 基础校验：`[a-z][a-z0-9_]*`，1–64 字节。
+fn validate_plugin_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_lowercase()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// 自定义事件名基础校验（1–64 字节 `[A-Za-z0-9_.:-]`；保留前缀/内置冲突由宿主校验并记 `event` 失败）。
@@ -2520,6 +2543,72 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 http_request", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "rpc_export",
+            |mut caller: Caller<'_, WasmState>, method_ptr: i32, method_len: i32| -> i32 {
+                let Some(method) = read_guest_string(&mut caller, method_ptr, method_len) else {
+                    return -2;
+                };
+                if !validate_plugin_event_name(&method) {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "rpc.export") {
+                    state.violations.push(("rpc.export", "rpc_export"));
+                    return -3;
+                }
+                if state.rpc_exports.len() >= 64 {
+                    return -2;
+                }
+                if !state.rpc_exports.contains(&method) {
+                    state.rpc_exports.push(method);
+                }
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 rpc_export", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "call_plugin",
+            |mut caller: Caller<'_, WasmState>,
+             target_ptr: i32,
+             target_len: i32,
+             method_ptr: i32,
+             method_len: i32,
+             payload_ptr: i32,
+             payload_len: i32|
+             -> i32 {
+                let Some(target) = read_guest_string(&mut caller, target_ptr, target_len) else {
+                    return -2;
+                };
+                let Some(method) = read_guest_string(&mut caller, method_ptr, method_len) else {
+                    return -2;
+                };
+                let Some(payload) = read_guest_string(&mut caller, payload_ptr, payload_len) else {
+                    return -2;
+                };
+                if !validate_plugin_id(&target)
+                    || !validate_plugin_event_name(&method)
+                    || payload.len() > 8192
+                {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "rpc.call") {
+                    state.violations.push(("rpc.call", "call_plugin"));
+                    return -3;
+                }
+                if state.rpc_calls.len() >= 16 {
+                    return -2;
+                }
+                state.rpc_calls.push((target, method, payload));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 call_plugin", error))?;
     Ok(linker)
 }
 
@@ -2577,6 +2666,8 @@ pub struct WasmRuntime {
     pending_cancelled_events: Vec<(String, String)>,
     pending_custom_event_registrations: Vec<CustomEventRegistration>,
     pending_emitted_events: Vec<EmittedEvent>,
+    pending_rpc_exports: Vec<(String, String)>,
+    pending_rpc_calls: Vec<(String, String, String, String)>,
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     http_allowed_hosts: Vec<String>,
@@ -2619,6 +2710,8 @@ impl WasmRuntime {
             pending_cancelled_events: Vec::new(),
             pending_custom_event_registrations: Vec::new(),
             pending_emitted_events: Vec::new(),
+            pending_rpc_exports: Vec::new(),
+            pending_rpc_calls: Vec::new(),
             config_dir: None,
             data_dir: None,
             http_allowed_hosts: Vec::new(),
@@ -2732,6 +2825,14 @@ impl WasmRuntime {
                 payload,
             });
         }
+        for method in effects.rpc_exports {
+            self.pending_rpc_exports
+                .push((plugin_id.to_owned(), method));
+        }
+        for (target, method, payload) in effects.rpc_calls {
+            self.pending_rpc_calls
+                .push((plugin_id.to_owned(), target, method, payload));
+        }
     }
 
     /// 收集本次回调的全部副作用（日志/命令注册/参数规格/权限违规/订阅/服务端写入/权限修改/定时任务/
@@ -2797,6 +2898,8 @@ impl WasmRuntime {
             event_pending_message: None,
             custom_event_registrations: Vec::new(),
             emitted_events: Vec::new(),
+            rpc_exports: Vec::new(),
+            rpc_calls: Vec::new(),
             event_time_ms: 0,
             runtime_snapshot: self.runtime_snapshot.clone(),
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
@@ -2826,6 +2929,7 @@ impl WasmRuntime {
             optional_export::<(i64, i64), i32>(&instance, &mut store, "atlas_on_complete")?;
         let on_timer = optional_export::<(i32, i64), i32>(&instance, &mut store, "atlas_on_timer")?;
         let on_gate = optional_export::<(i64, i64), i32>(&instance, &mut store, "atlas_on_gate")?;
+        let on_rpc = optional_export::<(i64, i64), i32>(&instance, &mut store, "atlas_on_rpc")?;
         // 允许只处理命令或只处理事件的插件，但两者至少导出其一。
         if on_event.is_none() && on_command.is_none() {
             return Err(PluginError::Io(
@@ -2843,6 +2947,7 @@ impl WasmRuntime {
             on_complete,
             on_timer,
             on_gate,
+            on_rpc,
             needs_rebuild: false,
         };
         if let Some(on_load) = wasm_instance.on_load.as_ref() {
@@ -3150,6 +3255,14 @@ impl PluginRuntime for WasmRuntime {
         std::mem::take(&mut self.pending_emitted_events)
     }
 
+    fn take_rpc_exports(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_rpc_exports)
+    }
+
+    fn take_rpc_calls(&mut self) -> Vec<(String, String, String, String)> {
+        std::mem::take(&mut self.pending_rpc_calls)
+    }
+
     fn on_complete(
         &mut self,
         plugin_id: &str,
@@ -3321,6 +3434,61 @@ impl PluginRuntime for WasmRuntime {
                         "插件 `{plugin_id}` 裁决 `{event}` 执行失败：{message}"
                     ))),
                 }
+            }
+        }
+    }
+
+    fn on_rpc(
+        &mut self,
+        plugin_id: &str,
+        method: &str,
+        payload: &str,
+    ) -> Result<String, PluginError> {
+        self.ensure_instance(plugin_id)?;
+        let Some(instance) = self.instances.get_mut(plugin_id) else {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
+        };
+        let Some(on_rpc) = instance.on_rpc.as_ref() else {
+            return Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 未导出 `atlas_on_rpc(method: i64, payload: i64) -> i32`"
+            )));
+        };
+        {
+            let state = instance.store.data_mut();
+            state.handles.clear();
+            state.handles.push(method.as_bytes().to_vec());
+            state.handles.push(payload.as_bytes().to_vec());
+            state.replies.clear();
+        }
+        let armed = arm(&mut instance.store, &self.config);
+        let outcome: Result<i32, (Option<String>, String)> = match armed {
+            Ok(()) => match on_rpc.call(&mut instance.store, (0, 1)) {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    let kind = trap_kind(&error);
+                    Err((kind, error.to_string()))
+                }
+            },
+            Err(error) => Err((None, error.to_string())),
+        };
+        let replies = std::mem::take(&mut instance.store.data_mut().replies);
+        let effects = collect_side_effects(&mut instance.store);
+        self.apply_side_effects(plugin_id, effects);
+        match outcome {
+            Ok(0) => Ok(replies.join("\n")),
+            Ok(code) => Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` RPC 方法 `{method}` 返回错误码 {code}"
+            ))),
+            Err((kind, message)) => {
+                if kind.is_some() {
+                    self.stats.traps += 1;
+                    if let Some(instance) = self.instances.get_mut(plugin_id) {
+                        instance.needs_rebuild = true;
+                    }
+                }
+                Err(PluginError::Io(format!(
+                    "插件 `{plugin_id}` RPC 方法 `{method}` 执行失败：{message}"
+                )))
             }
         }
     }

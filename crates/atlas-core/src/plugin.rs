@@ -181,4 +181,10 @@ pub trait PluginControl {
     fn plugin_take_permission_events(&mut self) -> Vec<String> {
         Vec::new()
     }
+
+    /// 处理插件间 RPC 调用队列（`atlas.call_plugin`）：调用目标插件 `atlas_on_rpc` 并把
+    /// `atlas.rpc_reply` 事件直接投递给调用方；返回提示消息。默认空实现。
+    fn plugin_service_rpc(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }

@@ -370,6 +370,13 @@ impl NodeController {
                 ));
             }
         }
+        // 插件间 RPC（`atlas.call_plugin`）：目标 `atlas_on_rpc` + 回复事件直接投递调用方。
+        messages.extend(
+            self.plugins
+                .as_deref_mut()
+                .map(|plugins| plugins.plugin_service_rpc())
+                .unwrap_or_default(),
+        );
         // 自定义事件（`atlas.emit_event`）：经事件总线派发（插件兜底转发 + CLI 打印 + 订阅过滤）；
         // 单轮最多派发 64 条，避免插件事件互相触发形成无限循环。
         let mut dispatched = 0usize;

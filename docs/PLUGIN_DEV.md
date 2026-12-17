@@ -77,6 +77,7 @@
 | 插件私有 KV 存储（JSON 值；独立于用户配置） | ✅（P2） | `store_get_json`/`store_set_json`/`store_delete`/`store_keys`（需 `storage.read` / `storage.write`） |
 | 插件沙箱文件（`data/<id>/files/` 内读写/列/删） | ✅（P4） | `file_write`/`file_read`/`file_delete`/`file_list`（需 `files.read` / `files.write`） |
 | HTTP 客户端（允许列表内明文 HTTP） | ✅（P9） | `http_request`（需 `http.request`；仅 `http://`；主机须在 `http_allowed_hosts`） |
+| 插件间 RPC | ✅（P10） | `rpc_export`/`call_plugin` + `atlas_on_rpc` + `atlas.rpc_reply`（需 `rpc.export`/`rpc.call`） |
 | 查询权限等级 | ✅ | `permission_level`（需 `permission.read`） |
 | 结构化事件字段 | ✅ | `event_field`（事件回调内） |
 | 插件签名 / 校验 / 打包 | ✅（原型） | `atlas-cli plugin pack/sign/validate` |
@@ -452,6 +453,8 @@ loads: 1
 | `files.read` | `file_read` / `file_list` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `files.write` | `file_write` / `file_delete` | ✅ 生效（同上；写配额 `-5`） |
 | `http.request` | `http_request` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规；主机不在允许列表 `-5`） |
+| `rpc.call` | `call_plugin` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
+| `rpc.export` | `rpc_export` | ✅ 生效（同上；导出方法供其他插件调用） |
 
 > 权限违规只记录（`plugin info`/`[plugin]`/`node.error@v1` 的 `NP.node.plugin_permission_denied` 可见），**不自动禁用**插件。manifest 权限是"本插件可以使用哪些 host API"的声明，不替代命令执行时的调用者等级校验。`command.register` 允许注册**自声明前缀**的插件命令；前缀/名称规则、保留命名空间与重名规则见 §8.2。
 
@@ -565,6 +568,8 @@ config:
 | 删沙箱文件 | `file_delete(path) -> i32` | `file_delete(path_ptr, path_len) -> i32` | `files.write` | 仅删文件；`0` 成功、`-1` 缺失、`-2` 路径/目录、`-3`、`-4` |
 | 列沙箱目录 | `file_list(dir) -> Option<String>` | `file_list(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 空路径=根；单层 ≤256 项；JSON `[{"name","type":"file"|"dir","size"}]` 按名排序；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4` |
 | 玩家信息 | `player_info(name) -> Option<String>` | `player_info(name_ptr, name_len, out_ptr, out_len) -> i32` | — | JSON `{"name","uuid","online"}`；无权限；名称 1–32 无空白/控制字符（否则 `-2`）；UUID/在线大小写不敏感；`cmd` 为默认快照 |
+| RPC 导出方法 | `rpc_export(method) -> i32` | `rpc_export(method_ptr, method_len) -> i32` | `rpc.export` | 方法名 1–64 `[A-Za-z0-9_.:-]`；≤64 方法/回调；`0` 入队、`-2` 非法、`-3` 权限；配合 `atlas_on_rpc(method_handle, payload_handle) -> i32`（`atlas.reply` 返回结果） |
+| RPC 调用 | `call_plugin(target, method, payload) -> i32` | `call_plugin(target_ptr, target_len, method_ptr, method_len, payload_ptr, payload_len) -> i32` | `rpc.call` | 目标 ID `[a-z][a-z0-9_]*`；payload ≤8192；≤16 调用/回调；`0` 入队、`-2` 非法、`-3` 权限；结果经 `atlas.rpc_reply` 事件直接投递 |
 | HTTP 请求 | `http_request(method, url, headers, body) -> Option<String>` / `http_get(url)` | `http_request(method_ptr, method_len, url_ptr, url_len, headers_ptr, headers_len, body_ptr, body_len, out_ptr, out_len) -> i32` | `http.request` | 仅明文 `http://`；主机须在 `http_allowed_hosts`；响应 JSON `{"status","headers","body"}`；`-2` 参数/URL、`-3` 权限、`-4` 网络/解析、`-5` 主机不允许、`-6` 缓冲不足；阻塞超时 5s；请求 ≤64 KiB、响应 ≤256 KiB |
 | 修改权限 | `permission_set(player, level) -> i32` | `permission_set(name_ptr, name_len, level: i32) -> i32` | `permission.write` | `0` 入队；`-2` 名称非法/level 非 0–4；`-3` 权限 |
 | 取消事件（全局） | `event_cancel() -> i32` | `event_cancel() -> i32` | `event.listen` | `0` 成功、`-1` 不在事件回调、`-3` 权限；停止后续插件与后续总线监听器（CLI 打印/日志采集被跳过） |
@@ -667,6 +672,7 @@ extern "C" {
 | `mcdr.plugin_loaded` | ✅（P1 派发） | 事件名 | 载荷 | 插件加载成功后派发给全部已加载插件（含新插件），载荷 `plugin:<id>`（`EventPayload::Plugin`） |
 | `mcdr.plugin_unloaded` | ✅（P1 派发） | 事件名 | 载荷 | 插件卸载/禁用/重载/自动禁用后派发给剩余已加载插件，载荷 `plugin:<id>`；自动禁用先记 `disable` 失败 |
 | `mcdr.mcdr_start` | ✅（P1 派发） | 事件名 | 载荷 | `run` 启动、插件加载与事件转发就绪后、服务端启动前经事件总线派发（payload `none`） |
+| `atlas.rpc_reply` | ✅（P10 直接投递） | 事件名 | JSON 文本 | 仅投递给调用方插件（不经事件总线、不打印 `[event]`）；`{"id","from","ok","payload"|"error"}`；受订阅过滤；`cmd` 不处理 RPC 队列 |
 | 自定义事件（`register_event`） | ✅（P3 派发） | 事件名 | 载荷 | 名称 1–64 `[A-Za-z0-9_.:-]`，不得为内置/`mcdr.`/`atlas.`；`emit_event(name, payload)` → `EventPayload::Text`；总线兜底监听器转发（内置事件不走兜底；CLI 打印优先 1000、插件 2000）；`cmd` 不派发 |
 | `atlas.permission_changed` | ✅（P6 派发） | 事件名 | JSON 文本 | `permission.yml` 生效内容变化时触发；`{"default_level","default_changed","players":[{"name","level"}]}`；`players` 仅列生效等级变化者；初始/重复同步不触发；`run` 派发、`cmd` 不派发 |
 
@@ -818,6 +824,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - 夹具与测试（P8）：`crates/atlas-plugin/tests/fixtures/{p8_modify,p8_payload,p8_cancel}.wat`；`crates/atlas-plugin/tests/p8_features.rs`（3 个：Info 消息修改、载荷替换、全局取消）；CLI e2e `run_event_modification_reaches_printer_and_observer`、`run_event_global_cancel_skips_printer_and_later_plugins`；core `cancelled_event_stops_later_listeners_and_modified_payload_is_visible`。
 - **HTTP 客户端（P9）**：`http_request(method, url, headers, body, out, out_len)`（需 `http.request`；`KNOWN_PERMISSIONS` 14 项）；仅明文 `http://host[:port]/path`（HTTPS/重定向/代理/IPv6 字面量不支持）；主机允许列表来自 `config.yml` 的 `http_allowed_hosts`（逗号分隔；匹配 `host`/`host:port`/`*`；默认空=全拒；`run`/`cmd` 注入）；同步阻塞（连接/读/写超时 5s）；请求体 ≤64 KiB、响应体 ≤256 KiB；响应 JSON `{"status","headers","body"}`（`headers` 小写键；chunked 自动解码；`body` UTF-8 宽松解码）；错误码 `-2`/`-3`/`-4`/`-5`/`-6`；`on_load` 中调用会阻塞加载；无取消/流式/异步/cookie。
 - 夹具与测试（P9）：`crates/atlas-plugin/tests/p9_features.rs`（2 个：本地一次性 HTTP 服务读取响应与请求头、缺权限与允许列表拒绝）；CLI e2e `cmd_http_allowed_hosts_from_config`。
+- **插件间 RPC（P10）**：目标 `rpc_export(method)`（`rpc.export`；≤64/回调）并导出 `atlas_on_rpc(method_handle, payload_handle) -> i32`（`atlas.reply` 返回结果，多行 `\n` 连接；非 0/失败记错误）；调用方 `call_plugin(target, method, payload)`（`rpc.call`；≤16/回调；payload ≤8192；`0` 入队）；控制循环 `service_rpc` 单轮 ≤32 条：调用目标 `atlas_on_rpc`，构造 `atlas.rpc_reply` 事件（`EventPayload::Text` JSON `{"id","from","ok","payload"|"error"}`）**直接投递**调用方（不经事件总线；无订阅或匹配 `atlas.rpc_reply`/`atlas.*`/`*`）；目标未加载/方法未导出/失败 → `ok:false` + `[MCDR] 插件 RPC 调用失败...`；`rpc_methods` 在加载/重载时重置并在 `on_load` 重新导出；`cmd` 不处理 RPC。无并发/独立超时（受 fuel/epoch 约束）；跨节点消息仍用 `atlas.bridge_message`；无库插件 `.wasm` 热加载/组件模型。
+- 夹具与测试（P10）：`crates/atlas-plugin/tests/fixtures/{p10_calc,p10_client}.wat`；`crates/atlas-plugin/tests/p10_features.rs`（3 个：调用/回复投递、目标缺失错误回复、权限与未导出方法）；CLI e2e `run_plugin_rpc_call_and_reply`。
 
 ## 9. 沙箱、配额与失败策略
 

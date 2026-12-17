@@ -32,7 +32,7 @@ pub const MANIFEST_FILE_NAME: &str = "manifest.yml";
 /// 插件 ID 最大长度。
 pub const MAX_PLUGIN_ID_LEN: usize = 64;
 /// 可声明权限清单（原型草案，待 M0 按 FR-PLG-11 定稿）。
-pub const KNOWN_PERMISSIONS: [&str; 14] = [
+pub const KNOWN_PERMISSIONS: [&str; 16] = [
     "event.listen",
     "command.register",
     "config.read",
@@ -42,6 +42,8 @@ pub const KNOWN_PERMISSIONS: [&str; 14] = [
     "files.read",
     "files.write",
     "http.request",
+    "rpc.call",
+    "rpc.export",
     "permission.read",
     "permission.write",
     "server.write",
