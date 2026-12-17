@@ -280,8 +280,8 @@ config:                      # 可选：插件配置默认值（加载时合并�
   enabled: true
 ```
 
-可声明权限（当前清单，原型草案，共 19 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`files.read`、`files.write`、`files.external`、`http.request`、`rpc.call`、`rpc.export`、`player.manage`、`system.read`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
-- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`storage.read`/`storage.write`（插件私有 KV）、`files.read`/`files.write`（沙箱文件）、`files.external`（允许根目录内沙箱外文件）、`http.request`（允许列表内 HTTP/HTTPS/异步）、`rpc.call`/`rpc.export`（插件间 RPC）、`player.manage`（玩家处置）、`system.read`（系统信息）、`rpc.call`/`rpc.export`（插件间 RPC）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性/周期定时任务）、`gate.decide`（阻塞型事件裁决）。
+可声明权限（当前清单，原型草案，共 18 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`files.read`、`files.write`、`files.external`、`http.request`、`rpc.call`、`rpc.export`、`system.read`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
+- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`storage.read`/`storage.write`（插件私有 KV）、`files.read`/`files.write`（沙箱文件）、`files.external`（允许根目录内沙箱外文件）、`http.request`（允许列表内 HTTP/HTTPS/异步）、`rpc.call`/`rpc.export`（插件间 RPC）、`system.read`（系统信息）、`rpc.call`/`rpc.export`（插件间 RPC）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性/周期定时任务）、`gate.decide`（阻塞型事件裁决）。
 - 事件回调需要 `event.listen`；注册命令需要 `command.register`（未声明时的注册会被拒绝并记录 `stage="command"` 失败）；配置 API 未声明对应权限时调用返回 `-3` 并记录 `stage="permission"` 违规（不自动禁用）。
 - 依赖不变量：已加载插件的依赖必须已加载且版本满足；`unload`/`disable` 遇已加载依赖者拒绝；缺失/版本不符/循环依赖明确报错。
 - `config`：可选的插件配置默认值映射（标量/嵌套映射；不能为 null）；加载插件时合并进 `config/<plugin_id>/config.yml`（只补缺失键，已有值保留并写回），随后 `atlas_on_load` 即可读到；未启用配置存储时跳过。
@@ -351,7 +351,6 @@ config:                      # 可选：插件配置默认值（加载时合并�
 | `file_read(path_ptr, path_len, out_ptr, out_len) -> i32` | 读沙箱文件（需 `files.read`）；返回字节长度（`out_ptr=0` 只查长度）；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4`（含 >1 MiB） |
 | `file_delete(path_ptr, path_len) -> i32` | 删沙箱文件（需 `files.write`）；`0` 成功、`-1` 缺失、`-2` 路径非法/目标是目录、`-3` 权限、`-4` 存储 |
 | `file_list(path_ptr, path_len, out_ptr, out_len) -> i32` | 列沙箱目录（需 `files.read`；空路径 = 根目录；仅一层，最多 256 项）；返回 JSON 数组 `[{"name","type":"file"|"dir","size"}]`（按名排序；目录 size=0）；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4` |
-| `player_action(action_ptr, action_len, player_ptr, player_len, reason_ptr, reason_len) -> i32` | 玩家处置（需 `player.manage`）：`action` 为 `kick`/`ban`/`unban`；玩家名 `[A-Za-z0-9_]{1,32}`；原因可空、≤128 字节且无控制字符；校验后转成 `/kick`/`/ban`/`/pardon` 命令放入服务端写入队列（由控制循环写入 stdin；服务端未运行回显失败）；`0` 入队、`-2` 参数非法、`-3` 权限不足 |
 | `player_info(name_ptr, name_len, out_ptr, out_len) -> i32` | 玩家信息 JSON `{"name":"Alice","uuid":"..."|null,"online":true|false}`；无权限要求；名称 1–32 字节且无空白/控制字符，否则 `-2`；UUID 来自 usercache 快照、在线来自在线玩家快照（均大小写不敏感）；写入 `out` 并返回长度 |
 
 **导出**
@@ -467,12 +466,11 @@ atlas::atlas_on_command!(|command| {
 - **权限变更事件（P6）**：`permission.yml` 生效内容变化时，宿主 `set_permissions` 比较旧/新快照并排队一条 `atlas.permission_changed`（`EventPayload::Text` JSON：`{"default_level":"user","default_changed":false,"players":[{"name":"Alice","level":"admin"}]}`；`players` 仅列生效等级变化者、按名排序；`default_changed` 表示默认等级变化）。`run` 主循环在权限同步后由控制循环经事件总线派发（CLI 打印 `[event] atlas.permission_changed | <json>`；插件按 `subscribe`/`on_event` 接收；`event_field("text.value")` 可得完整 JSON；`event_cancel`/`event_time_ms` 同样适用）。触发来源：插件 `permission_set`（应用后下一轮主循环）、`!!atlas permission ...`、`reload permission` 等导致权限快照变化的操作。初始快照（`with_permissions`/`prime_permissions`）不产生事件；相同权限重复同步不产生事件；`cmd` 不派发（无控制循环）；每次变化最多派发 32 条（正常一次变化一条）。事件进入 `events::ATLAS_EVENTS`，也可被自定义事件订阅匹配（`atlas.*`）。
 - **HTTP 客户端（P9）**：`http_request(method, url, headers, body, out, out_len)`（需 `http.request`）；仅明文 `http://host[:port]/path`（HTTPS/重定向/代理不支持；IPv6 字面量不支持）；主机允许列表来自 `config.yml` 的 `http_allowed_hosts`（逗号分隔，小写匹配 `host`/`host:port`/`*`；默认空 = 全部拒绝；`run`/`cmd` 均注入）；同步阻塞（连接/读/写超时 5s；在事件/命令/`on_load`/定时任务回调中调用会阻塞该回调）；请求体 ≤64 KiB、响应体 ≤256 KiB、临时输出缓冲建议 ≥512 KiB（不足 `-6`）；响应 JSON `{"status","headers","body"}`（`headers` 为小写键对象；chunked 自动解码）；不改写/不保存 cookie；`on_load` 中调用会延迟加载（阻塞）；无取消/流式/异步。
 - **异步/后台 HTTP（P11）**：`http_request_async(method, url, headers, body)`（需 `http.request`；仅 http(s):// 且主机在 `http_allowed_hosts`；每回调 ≤4）；`0` 入队后由后台线程执行（独立于主循环；超时 5s；请求 ≤64 KiB、响应 ≤256 KiB）；完成时由控制循环 `service_background` 向发起方**直接投递** `atlas.http_response` 事件（`EventPayload::Text` JSON `{"id":N,"ok":true,"response":{...}}` 或 `{"id":N,"ok":false,"error":"...","code":-4}`；不经事件总线、不打印 `[event]`；受订阅过滤：无订阅或匹配 `atlas.http_response`/`atlas.*`/`*`；`atlas_on_event` 接收；`event_field(text.value)` 得 JSON）；`cmd` 不处理；无取消/无并发硬上限（每回调 ≤4；主循环每轮轮询）。
-- **HTTPS（P12）**：`http_request` / `http_request_async` 支持 `https://`；由系统 `curl` 执行（TLS 校验/代理交给 curl；不跟随重定向；无 curl 或网络/解析失败返回 `-4`；主机仍须在 `http_allowed_hosts`；仍为阻塞/后台线程语义）；不内建 TLS 实现；无自定义 CA 配置（沿用系统/curl 环境）。
+- **HTTPS（P12）**：`http_request` / `http_request_async` 支持 `https://`；由系统 `curl` 执行（TLS 校验/代理交给 curl；不跟随重定向；无 curl 或网络/解析失败返回 `-4`；主机仍须在 `http_allowed_hosts`；仍为阻塞/后台线程语义）；无内建 TLS 实现（HTTPS 经系统 curl）；无自定义 CA 配置（沿用系统/curl 环境）。
 - **沙箱外文件（P12）**：`file_read_external`/`file_write_external`/`file_delete_external`/`file_list_external`（权限 `files.external`；`KNOWN_PERMISSIONS` 17 项）；仅允许 `file_allowed_roots`（`config.yml` 逗号分隔绝对路径；`run`/`cmd` 注入）内；插件传入绝对路径且不得含 `..`；读取/列表/删除先 `canonicalize` 目标、写入 `canonicalize` 父目录并校验目标（防符号链接逃逸）；不在允许目录返回 `-5`；单文件 ≤1 MiB、列表 ≤256 项；无总配额；写要求父目录已存在（不自动建目录）；不提供递归删除/目录复制/glob。
 - **库插件（P13）**：插件只需导出 `atlas_on_event`/`atlas_on_command`/`atlas_on_rpc` 之一；库插件可仅导出 `atlas_on_load`（`rpc_export`）+ `atlas_on_rpc`（无事件/命令），作为普通插件参与 `dependencies` 拓扑加载；`reload_changed`/`reload`/`reloadall` 热重载后 `rpc_methods` 重置并由 `on_load` 重新导出，调用方无需重启；库调用走 P10 RPC（无 `.wasm` 组件模型/共享内存/直接链接；无独立版本解析器，依赖约束复用插件依赖解析）。
 - **插件间 RPC（P10）**：目标插件在 `atlas_on_load` 调 `rpc_export(method)`（需 `rpc.export`；≤64 方法/回调）并导出 `atlas_on_rpc(method_handle, payload_handle) -> i32`（`0` 成功；用 `atlas.reply` 返回结果，多行以 `\n` 连接；非 0/失败返回错误）；调用方调 `call_plugin(target, method, payload)`（需 `rpc.call`；payload ≤8192；≤16 调用/回调；`0` 入队）。控制循环处理队列（单轮 ≤32 条）调用目标 `atlas_on_rpc`，再把 `atlas.rpc_reply` 事件（`EventPayload::Text` JSON `{"id":N,"from":"target","ok":true,"payload":"..."}` 或 `{"id":N,"from":"target","ok":false,"error":"..."}`）**直接投递**给调用方插件（不经事件总线；不打印 `[event]`；受订阅过滤：无订阅或匹配 `atlas.rpc_reply`/`atlas.*`/`*`；`atlas_on_event` 接收；`event_field(text.value)` 得 JSON）。目标未加载/方法未导出/回调失败 → 错误回复 + `[MCDR] 插件 RPC 调用失败（...）`；`rpc_methods` 在加载/重载时重置（`on_load` 重新导出）；`cmd` 不处理 RPC 队列。RPC 为**同步分步**处理，非并发；嵌套调用在后续循环/下一轮处理；无超时（目标回调受 fuel/epoch 配额约束）。
 - **插件间 RPC（P10）**：目标插件在 `atlas_on_load` 调 `rpc_export(method)`（需 `rpc.export`；≤64 方法/回调）并导出 `atlas_on_rpc(method_handle, payload_handle) -> i32`（`0` 成功；用 `atlas.reply` 返回结果，多行以 `\n` 连接；非 0/失败返回错误）；调用方调 `call_plugin(target, method, payload)`（需 `rpc.call`；payload ≤8192；≤16 调用/回调；`0` 入队）。控制循环处理队列（单轮 ≤32 条）调用目标 `atlas_on_rpc`，再把 `atlas.rpc_reply` 事件（`EventPayload::Text` JSON `{"id":N,"from":"target","ok":true,"payload":"..."}` 或 `{"id":N,"from":"target","ok":false,"error":"..."}`）**直接投递**给调用方插件（不经事件总线；不打印 `[event]`；受订阅过滤：无订阅或匹配 `atlas.rpc_reply`/`atlas.*`/`*`；`atlas_on_event` 接收；`event_field(text.value)` 得 JSON）。目标未加载/方法未导出/回调失败 → 错误回复 + `[MCDR] 插件 RPC 调用失败（...）`；`rpc_methods` 在加载/重载时重置（`on_load` 重新导出）；`cmd` 不处理 RPC 队列。RPC 为**同步分步**处理，非并发；嵌套调用在后续循环/下一轮处理；无超时（目标回调受 fuel/epoch 配额约束）。
-- **玩家处置（P14）**：`player_action(action, player, reason)`（需 `player.manage`；`kick`/`ban`/`unban`；玩家名 `[A-Za-z0-9_]{1,32}`、原因 ≤128 无控制字符）；校验后转成 `/kick <player> [reason]`、`/ban <player> [reason]`、`/pardon <player>` 放入服务端写入队列（与 `server_write` 同一队列/上限；控制循环写入服务端 stdin；服务端未运行回显 `请求写服务端失败`）；不直接改 `permission.yml`/封禁文件（由服务端命令生效）；玩家权限查询用 `permission_level(player)`（`permission.read`，返回 0–4）；`player_info` 提供在线/UUID。
 - **SDK 模板工程**：`examples/plugin-template/`（Rust + `atlas-plugin-sdk`；`manifest.yml` + `src/lib.rs` + README）；构建：`rustup target add wasm32-unknown-unknown`、`cargo build --release --target wasm32-unknown-unknown`，产物复制为 `plugins/template_demo/plugin.wasm`；已用 `cargo check --manifest-path examples/plugin-template/Cargo.toml --target wasm32-unknown-unknown` 验证；同时修复 SDK `PermissionLevel::as_u8`（wasm32 构建失败）。
 - **CBOR 结构化载荷（P15）**：`cbor_from_json`/`cbor_to_json`（无权限；JSON 子集 ↔ CBOR；≤8192 字节；字节串/非文本映射键在 `cbor_to_json` 返回 `-2`）；`emit_event_cbor(name, cbor)`（需 `event.listen`；事件名须先 `register_event`；校验 CBOR 合法；经自定义事件总线派发，`EventPayload::Cbor`）；订阅/事件字段：`kind=cbor`、`cbor.hex`（小写十六进制）、`cbor.byte_length`、payload 文本 `cbor:<hex>`（CLI 打印 `[event] name | cbor:<hex>`；`event_field` 在事件回调内可读）；文本与 CBOR 自定义事件共用单回调 ≤32 条与单轮 ≤64 条上限；`cmd` 不派发。CBOR 子集编解码在 `atlas-core::cbor`（`atlas-link::cbor` 保持 re-export）。SDK `EventPayload::Cbor` 与 `cbor_from_json`/`cbor_to_json`/`emit_event_cbor`。
 - **系统信息（P16）**：`sysinfo(out, out_len)`（需 `system.read`；宿主 `sysinfo` 0.31 采集；返回 JSON，字段见上表）；CPU 全局占用为宿主节点机器整体值（非游戏服务端进程单独统计），需 ~100ms 二次采样（同步阻塞）；`load_average` 在 Windows 上通常为 0；`node.pid/version` 为 atlas-cli 宿主进程；`run`/`cmd` 均可用；每次调用重新采集（无缓存）；不含磁盘/网络/GPU/每进程明细（可按需扩展）。
@@ -657,8 +655,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：CBOR 结构化载荷、WASM 组件模型/共享内存库、内建 TLS（HTTPS 依赖系统 curl）、玩家权限/玩家处置、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
-- **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
+- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-09/AC-PLG-11 大 payload 共享内存边界（现用句柄）；FR-PLG-15 manifest 逐插件配额声明；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）或 `EventPayload::Cbor`（`cbor:<hex>`，P15）；插件可修改生效载荷（`event_set_payload`/`event_set_info_message`）并全局取消（`event_cancel`）；插件转发优先级 500（先于默认 1000 内置监听器）；已执行监听器/模块上报不回滚；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
@@ -672,7 +669,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 320 个）
+# 工作区测试（当前 317 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -835,17 +832,7 @@ cargo test -p atlas-cli --test cli
 - 新增导入：`rpc_export(method)`（目标导出方法；≤64/回调）、`call_plugin(target, method, payload)`（调用方；≤16/回调；payload ≤8192；返回 `0` 已入队）；新增可选导出 `atlas_on_rpc(method_handle, payload_handle) -> i32`（目标用 `atlas.reply` 返回结果）。
 - 回复：控制循环单轮最多处理 32 条调用；结果为 `atlas.rpc_reply` 事件（`EventPayload::Text` JSON `{"id","from","ok","payload"|"error"}`），**直接投递**给调用方（不经事件总线；受订阅过滤）；`cmd` 不处理队列。
 - 失败：目标未加载/方法未导出/回调失败/超时（无独立超时，受 fuel/epoch 约束）→ `ok:false` 错误回复 + `[MCDR] 插件 RPC 调用失败...`；错误恢复：重载后 `on_load` 重新 `rpc_export`；`atlas.rpc_reply` 不在 `ATLAS_EVENTS`/`ALL` 中（不注册总线监听器）。
-- 不提供：并发/超时取消、跨节点 RPC（跨服消息仍用 `event.bridge@v1`/`atlas.bridge_message`）、库插件 `.wasm` 热加载/组件模型。
-
-### 11.13 P10 批次新增：插件间 RPC（向后兼容）
-
-2026-12 P10 批次新增插件间 RPC，旧插件/旧 ABI 不受影响：
-
-- 新增权限：`rpc.call`、`rpc.export`（`KNOWN_PERMISSIONS` 共 16 项；旧 manifest 无需改动）。
-- 新增导入：`rpc_export(method)`（目标导出方法；≤64/回调）、`call_plugin(target, method, payload)`（调用方；≤16/回调；payload ≤8192；返回 `0` 已入队）；新增可选导出 `atlas_on_rpc(method_handle, payload_handle) -> i32`（目标用 `atlas.reply` 返回结果）。
-- 回复：控制循环单轮最多处理 32 条调用；结果为 `atlas.rpc_reply` 事件（`EventPayload::Text` JSON `{"id","from","ok","payload"|"error"}`），**直接投递**给调用方（不经事件总线；受订阅过滤）；`cmd` 不处理队列。
-- 失败：目标未加载/方法未导出/回调失败/超时（无独立超时，受 fuel/epoch 约束）→ `ok:false` 错误回复 + `[MCDR] 插件 RPC 调用失败...`；错误恢复：重载后 `on_load` 重新 `rpc_export`；`atlas.rpc_reply` 不在 `ATLAS_EVENTS`/`ALL` 中（不注册总线监听器）。
-- 不提供：并发/超时取消、跨节点 RPC（跨服消息仍用 `event.bridge@v1`/`atlas.bridge_message`）、库插件 `.wasm` 热加载/组件模型。
+- 不提供：并发/超时取消（跨服消息仍用 `event.bridge@v1`/`atlas.bridge_message`）。
 
 ### 11.14 P11 批次新增：后台异步 HTTP（向后兼容）
 
@@ -865,22 +852,18 @@ cargo test -p atlas-cli --test cli
 
 - 加载器放宽：插件至少导出 `atlas_on_event`/`atlas_on_command`/`atlas_on_rpc` 之一即可（此前要求事件或命令之一）；库插件可只导出 `atlas_on_load`（`rpc_export`）+ `atlas_on_rpc`。
 - 依赖/热重载：库插件作为普通插件参与 `dependencies` 拓扑加载；`reload_changed`/`reload`/`reloadall` 后 `rpc_methods` 重置并重新导出，调用方无需重启即可调用新实现；库调用走 P10 RPC 协议。
-- 边界：无 WASM 组件模型/共享内存/直接函数链接；库方法通过 `atlas.call_plugin` 调用（payload/reply ≤8192 字节）；`cmd` 不处理 RPC。
+- 边界：大 payload 共享内存边界未实现（FR-PLG-09/AC-PLG-11，现用句柄）；库方法通过 `atlas.call_plugin` 调用（payload/reply ≤8192 字节）；`cmd` 不处理 RPC。
 
-### 11.17 P14 批次新增：玩家处置（向后兼容）
+### 11.17 P14 批次：玩家处置按文档不实现
 
-2026-12 P14 批次新增玩家处置 ABI（玩家权限查询沿用 `permission_level(player)`）：
-
-- 新增权限：`player.manage`（`KNOWN_PERMISSIONS` 共 18 项；旧 manifest 无需改动）。
-- 新增导入：`player_action(action, player, reason)`；`action` 为 `kick`/`ban`/`unban`；玩家名 `[A-Za-z0-9_]{1,32}`；原因可空、≤128 字节且无控制字符；返回 `0` 入队、`-2` 参数非法、`-3` 权限不足。
-- 语义：校验后转成 `/kick`/`/ban`/`/pardon` 放服务端写入队列（与 `server_write` 共用；服务端未运行或写入失败回显失败）；不直接修改 `permission.yml`/封禁数据（由服务端命令生效）；SDK 提供 `player_kick`/`player_ban`/`player_unban`。
-- 边界：仅 vanilla 风格命令；不校验玩家是否在线/是否存在；不提供静音/tp/op 等其它处置；`cmd` 中服务端未运行 → 回显写入失败。
+需求文档（FR-EVT-07、架构 §7.1/§7.4）明确规定：节点只提供玩家观察与命令转发，**不实现玩家处置**（踢出、封禁、白名单、OP）；处置由游戏服务端与命令系统完成，复杂处置由插件扩展。
+因此本实现**不提供** `player_action` / `player.manage` 等玩家处置 ABI；玩家权限查询沿用 `permission_level(player)`（`permission.read`），在线/UUID 查询沿用 `player_info`；需要处置时由插件经 `server_write` 发送服务端命令。
 
 ### 11.18 SDK 模板工程与 wasm32 构建修复
 
 - 新增 `examples/plugin-template/`：最小 Rust 插件工程（事件订阅、`!!hello` 命令、配置默认值、日志/回复）+ manifest + README（wasm32 构建与安装步骤）。
 - 修复 `atlas-plugin-sdk` 的 `PermissionLevel::as_u8` 缺失（此前在 wasm32 目标编译 `permission_set` 辅助函数时报错）；已用 wasm32 目标 `cargo check` 验证模板。
-- 仍未做：WASM 组件模型/共享内存库、内建 TLS（HTTPS 依赖系统 curl）、CBOR 结构化事件载荷、CLI 交互式 Tab 补全（已有 `suggest`/`atlas_on_complete` 补全 API 与 `!!` 补全输出，无终端行编辑器）。
+- 未实现项按需求文档范围说明（见 §9 已知限制）；本批次不含玩家处置。
 
 ### 11.19 P15 批次新增：CBOR 结构化载荷（向后兼容）
 
@@ -895,6 +878,6 @@ cargo test -p atlas-cli --test cli
 
 2026-12 P16 批次在宿主引入 `sysinfo = 0.31.4`（`default-features = false, features = ["system"]`），并向插件暴露只读系统信息；旧插件/旧 ABI 不受影响：
 
-- 新增权限：`system.read`（`KNOWN_PERMISSIONS` 共 19 项；旧 manifest 无需改动）。
+- 新增权限：`system.read`（`KNOWN_PERMISSIONS` 共 18 项；旧 manifest 无需改动）。
 - 新增导入：`sysinfo(out_ptr, out_len) -> i32`；返回 JSON：`host`（hostname/os/os_version/kernel/distribution）、`cpu`（cores/global_usage_percent/brand）、`memory`（total/used/available/swap 字节）、`uptime_seconds`、`load_average`（one/five/fifteen）、`processes`、`node`（pid/os/arch/version）。
 - 语义/限制：每次调用重新采集（CPU 占用约 100ms 二次采样，同步阻塞）；CPU 占用/内存/进程数为宿主机器整体值（非游戏服务端进程单独统计）；Windows 上 `load_average` 通常为 0；输出 ≤64 KiB；无缓存/无异步；不含磁盘/网络/GPU/逐进程明细；`run`/`cmd` 均可用。

@@ -60,11 +60,6 @@
 //!   `cbor_to_json(cbor, out, out_len)`（JSON 子集 ↔ CBOR 结构；≤8192 字节；无权限；`-2` 非法、`-6` 缓冲不足）；
 //!   `emit_event_cbor(name, cbor)`（需 `event.listen`；校验 CBOR 合法；事件以 `EventPayload::Cbor` 派发；
 //!   订阅/事件字段：`kind=cbor`、`cbor.hex`、`cbor.byte_length`、payload 文本 `cbor:<hex>`；需先注册事件名）；
-//! - P14 新增（详见 USAGE §5.3.2/§11.17）：玩家处置 `player_action(action, player, reason) -> i32`
-//!   （`kick`/`ban`/`unban`；需 `player.manage`；玩家名 `[A-Za-z0-9_]{1,32}`、原因 ≤128 无控制字符；
-//!   校验后转成 `/kick`/`/ban`/`/pardon` 服务端命令入队，由控制循环写入服务端 stdin；服务端未运行回显失败）；
-//!   玩家权限查询沿用 `permission_level(player)`（`permission.read`）；
-//! - P12 新增（详见 USAGE §5.3.2/§11.15）：沙箱外文件 `file_read_external` / `file_write_external` /
 //!   `file_delete_external` / `file_list_external`（需 `files.external`；仅允许根目录 `file_allowed_roots` 内；
 //!   绝对路径、禁 `..`、规范路径校验防符号链接逃逸；单文件 ≤1 MiB、列表 ≤256 项；`-1` 缺失、`-2` 路径非法/是目录、
 //!   `-4` IO、`-5` 不在允许目录、`-6` 输出缓冲不足）；
@@ -2014,75 +2009,6 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 server_write", error))?;
-    linker
-        .func_wrap(
-            "atlas",
-            "player_action",
-            |mut caller: Caller<'_, WasmState>,
-             action_ptr: i32,
-             action_len: i32,
-             player_ptr: i32,
-             player_len: i32,
-             reason_ptr: i32,
-             reason_len: i32|
-             -> i32 {
-                let Some(action) = read_guest_string(&mut caller, action_ptr, action_len) else {
-                    return -2;
-                };
-                let Some(player) = read_guest_string(&mut caller, player_ptr, player_len) else {
-                    return -2;
-                };
-                let Some(reason) = read_guest_string(&mut caller, reason_ptr, reason_len) else {
-                    return -2;
-                };
-                let action = action.to_ascii_lowercase();
-                if !matches!(action.as_str(), "kick" | "ban" | "unban")
-                    || player.is_empty()
-                    || player.len() > 32
-                    || !player
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    return -2;
-                }
-                let reason = reason.trim();
-                if reason.len() > 128
-                    || reason
-                        .chars()
-                        .any(|ch| ch.is_control() || ch == '\n' || ch == '\r')
-                {
-                    return -2;
-                }
-                let state = caller.data_mut();
-                if !state.permissions.iter().any(|p| p == "player.manage") {
-                    state.violations.push(("player.manage", "player_action"));
-                    return -3;
-                }
-                if state.server_writes.len() >= 32 {
-                    return -2;
-                }
-                let command = match action.as_str() {
-                    "kick" => {
-                        if reason.is_empty() {
-                            format!("/kick {player}")
-                        } else {
-                            format!("/kick {player} {reason}")
-                        }
-                    }
-                    "ban" => {
-                        if reason.is_empty() {
-                            format!("/ban {player}")
-                        } else {
-                            format!("/ban {player} {reason}")
-                        }
-                    }
-                    _ => format!("/pardon {player}"),
-                };
-                state.server_writes.push(command);
-                0
-            },
-        )
-        .map_err(|error| wasm_error("注册宿主函数 player_action", error))?;
     linker
         .func_wrap(
             "atlas",

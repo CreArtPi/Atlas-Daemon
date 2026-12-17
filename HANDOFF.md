@@ -8,12 +8,12 @@
 - 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P15 批次 + **P16 系统信息（`sysinfo`）**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **320 通过 / 0 失败**（core 86、link 67、plugin 96、plugin-sdk 2、cli 69 = 18 单元 + 51 集成）。
+- 测试：`cargo test --workspace` → **317 通过 / 0 失败**（core 86、link 67、plugin 94、plugin-sdk 2、cli 68 = 18 单元 + 50 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
-- **P16 系统信息（`sysinfo` 库）**（USAGE §5.3.2 / §11.20、PLUGIN_DEV §8.4）：`atlas-plugin` 引入 `sysinfo = 0.31.4`（`system` 特性）；`atlas.sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 19 项）；JSON：host/cpu（约 100ms 采样）/memory/uptime_seconds/load_average/processes/node；SDK `sysinfo()`；测试 `p16_features.rs`（2）、CLI e2e `run_sysinfo_host_api`、夹具 `p16_sysinfo.wat`。
+- **P16 系统信息（`sysinfo` 库）**（USAGE §5.3.2 / §11.20、PLUGIN_DEV §8.4）：`atlas-plugin` 引入 `sysinfo = 0.31.4`（`system` 特性）；`atlas.sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 18 项）；JSON：host/cpu（约 100ms 采样）/memory/uptime_seconds/load_average/processes/node；SDK `sysinfo()`；测试 `p16_features.rs`（2）、CLI e2e `run_sysinfo_host_api`、夹具 `p16_sysinfo.wat`。
 - **P15 CBOR 结构化载荷**（USAGE §5.3.2 / §11.19、PLUGIN_DEV §8.4）：`EventPayload::Cbor`；`cbor_from_json`/`cbor_to_json`（JSON 子集 ↔ CBOR；≤8192）；`emit_event_cbor`（`event.listen`；须先 `register_event`）；字段 `kind=cbor`/`cbor.hex`/`cbor.byte_length`；CBOR 模块从 `atlas-link` 迁至 `atlas-core::cbor`（link re-export 兼容，link 新增 core 依赖）；SDK `EventPayload::Cbor` + 包装；测试 `p15_features.rs`（2）、CLI e2e `run_cbor_custom_event_payload`、夹具 `p15_cbor`/`p15_reader`。
-- **P14 玩家处置 + SDK 模板**（USAGE §5.3.2 / §11.17–§11.18、PLUGIN_DEV §8.4）：`player_action`（`kick`/`ban`/`unban`；新权限 `player.manage`，`KNOWN_PERMISSIONS` 18 项；转 `/kick`/`/ban`/`/pardon` 入服务端写队列；SDK `player_kick`/`player_ban`/`player_unban`）；`examples/plugin-template/`（Rust SDK 模板，wasm32 `cargo check` 通过）；修复 SDK `PermissionLevel::as_u8`；测试 `p14_features.rs`（2）、CLI e2e `run_player_action_writes_server_command`。
+- **P14 SDK 模板工程**（USAGE §5.3.2 / §11.17–§11.18、PLUGIN_DEV §8.4）：`examples/plugin-template/`（Rust SDK 模板；wasm32 `cargo check` 通过）；修复 SDK `PermissionLevel::as_u8`；玩家处置按需求文档（FR-EVT-07/架构 §7.1）不实现，不提供 `player_action`/`player.manage`。
 - **P11–P13 批次**（USAGE §5.3.2 / §11.14–§11.16、PLUGIN_DEV §8.4）：P11 后台异步 HTTP（`http_request_async` → `atlas.http_response` 直接投递；`service_background`）；P12 HTTPS（经系统 curl，`http_allowed_hosts` 仍生效）与沙箱外文件（`file_*_external` + `files.external`，`file_allowed_roots`，`KNOWN_PERMISSIONS` 17 项）；P13 库插件（可仅导出 `atlas_on_load`+`atlas_on_rpc`；依赖加载；`reload_changed`/`reload` 热重载重新导出）；测试 `p11_features`（2）、`p12_features`（2）、`p13_features`（2）、CLI e2e `run_async_http_delivers_response_event`、`run_library_plugin_rpc_and_hot_reload`；夹具 `p13_lib`/`p13_lib_v2`/`p13_client`。
 - **P10 插件间 RPC**（USAGE §5.3.2 / §11.13、PLUGIN_DEV §8.4）：`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply` 直接投递；新权限 `rpc.call`/`rpc.export`（`KNOWN_PERMISSIONS` 16 项）；控制循环 `service_rpc`（单轮 ≤32）；目标缺失/未导出/失败错误回复；`rpc_methods` 加载/重载重置；SDK `rpc_export`/`call_plugin`/`atlas_on_rpc!`；夹具 `p10_calc`/`p10_client`、`p10_features.rs`（3）、CLI e2e `run_plugin_rpc_call_and_reply`。
 - **P9 HTTP API**（USAGE §5.3.2 / §11.12、PLUGIN_DEV §8.4）：`atlas.http_request`（新权限 `http.request`，`KNOWN_PERMISSIONS` 14 项；仅明文 `http://`；主机允许列表 `http_allowed_hosts`（`config.yml`，默认空=全拒；`run`/`cmd` 注入）；同步阻塞 5s；请求 ≤64 KiB、响应 ≤256 KiB；响应 JSON；错误码 `-2/-3/-4/-5/-6`）；夹具/测试 `p9_features.rs`（2：本地一次性 HTTP 服务、缺权限与允许列表）、CLI e2e `cmd_http_allowed_hosts_from_config`。
@@ -50,7 +50,7 @@ docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atl
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 320 通过
+cargo test --workspace                      # 当前 317 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -82,17 +82,17 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 
 **插件宿主 / ABI**
 - 沙箱：core WASM、无 WASI、每插件独立 `Store`/`Instance`/线性内存/句柄表；无文件/网络/进程/环境变量/时钟；只可调 `atlas.*` 导入；权限+配额（内存 64 MiB、fuel 50M/回调、epoch 5ms+4、栈 512 KiB、句柄 64）。
-- 权限：`event.listen`、`command.register`、`config.read/write`、`storage.read/write`、`files.read/write/external`、`http.request`、`rpc.call`/`rpc.export`、`player.manage`、`system.read`、`permission.read/write`、`server.write`、`task.spawn`、`gate.decide`（19 项均已生效）；违规记 `stage="permission"`，不自动禁用；命令/事件失败按阶段记录，事件连续失败默认 3 次自动禁用；卸载/禁用/重载清理命令。
+- 权限：`event.listen`、`command.register`、`config.read/write`、`storage.read/write`、`files.read/write/external`、`http.request`、`rpc.call`/`rpc.export`、`system.read`、`permission.read/write`、`server.write`、`task.spawn`、`gate.decide`（18 项均已生效）；违规记 `stage="permission"`，不自动禁用；命令/事件失败按阶段记录，事件连续失败默认 3 次自动禁用；卸载/禁用/重载清理命令。
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：WASM 组件模型/共享内存库、内建 TLS（HTTPS 依赖系统 curl）、CLI 交互式 Tab 补全（终端行编辑器）、跨节点 RPC（CBOR 结构化载荷、系统信息、私有 KV、自定义事件、沙箱文件与受控沙箱外文件、玩家 UUID/在线/权限查询与处置、权限变更事件、事件修改/全局取消、HTTP/HTTPS/异步 HTTP、插件间 RPC、库插件热重载、SDK 模板已落地）。
+- 仍缺：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-09/AC-PLG-11 大 payload 共享内存边界（现用句柄）；FR-PLG-15 manifest 逐插件配额声明；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 320，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 317，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -128,12 +128,12 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 6. 已知缺口 / 下一步优先级
 
 > P0 批次（时钟/server_write/permission_set/一次性定时任务/动态补全/事件取消与裁决/配置 JSON/失败持久化）已落地；以下为剩余项按优先级：
-1. **异步/后台任务**：周期任务已支持；剩余异步回调/后台执行/任务队列（需设计执行模型与 fuel/epoch 边界）。
-2. **玩家能力扩展**：快照已支持在线玩家名/运行状态/PID/玩家 UUID/在线（`player_info`）；剩余玩家权限查询与玩家处置（kick/ban 仍可用 `server_write`；独立处置 API 需谨慎设计）。
-3. **HTTP API**（设计取舍）：私有 KV 与沙箱文件已落地；HTTP 若开放需受控域名/配额/新权限，避免为单插件加专用 API；可考虑通用 RPC/组件模型。
-4. **插件间调用/库插件**：可选导出 + 通用 RPC（`atlas_on_rpc`）或组件模型 WIT。
-5. **事件增强**：事件修改/全局取消（需事件总线支持；当前 `event_cancel` 仅阻止后续插件）；事件时间、生命周期事件与自定义事件已支持。
-6. **`preference` 子命令**、CLI 交互式 Tab 补全、`cmd` 插件命令（当前不加载插件）。
+1. **异步事件监听器（FR-EVT-06）**：当前插件回调同步；后台 HTTP 仅 `http_request_async` 专用；通用异步监听器未实现。
+2. **玩家能力**：玩家观察（FR-EVT-07）已实现（在线列表/UUID/`player_info`）与权限查询（`permission_level`）；按需求文档不实现玩家处置。
+3. **模块侧能力/系统信息**：按架构 §4/§7，系统信息与文件管理由模块经主机通道/SSH 完成；节点宿主提供 `atlas.sysinfo` 仅供插件读取宿主视角（P16）。
+4. **大 payload 共享内存边界（FR-PLG-09/AC-PLG-11）**：现用句柄传递；共享内存未实现。
+5. **事件增强**：事件修改/全局取消（P8）、时间/生命周期/自定义事件（P15 CBOR 载荷）已支持。
+6. **`preference` 子命令**、`cmd` 插件命令（当前不加载插件）。
 7. **失败/持久化增强**：失败记录查询/时间戳/清理、时间窗退避与自动禁用状态标注；配置变更通知/浮点 typed API/枚举键。
 8. **模块/链路收尾**：`file.read@1`、`node.status@v1` 周期重发、心跳资源字段、`[link]`/`[gate]` 日志入上报、链路自身错误上报、模块握手限流。
 9. **测试/平台/安全**：Linux/macOS 实测、第三方插件兼容回归、`docs/atlas/` 同步线上；沙箱同进程非 OS 级隔离（评估进程隔离/默认签名策略/在线吊销与密钥轮换）。
@@ -168,9 +168,9 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
   - `emit_event_cbor` 仍走自定义事件注册/校验（须先 `register_event`；文本与 CBOR 自定义事件共用 ≤32/回调、≤64/轮）；`cmd` 不派发；`EventPayload::Cbor` 的 payload 文本为 `cbor:<hex>`；`event_field` 字段 `kind=cbor`/`cbor.hex`/`cbor.byte_length`。
   - `cbor_to_json` 拒绝字节串与非文本映射键（`-2`）；`cbor_from_json`/`cbor_to_json` 无权限、≤8192 字节、`-6` 缓冲不足；SDK `EventPayload::Cbor` 由 `cbor.hex` 还原。
   - 其他 `EventPayload` 穷尽匹配需补 `Cbor` 分支（CLI 打印、wasm 字段/文本、SDK 等）。
-- P14 / 模板易错点：
-  - `player_action` 仅把 `/kick`/`/ban`/`/pardon` 放入服务端写入队列（与 `server_write` 共用）；服务端未运行/写入失败才回显失败；不直接改权限/封禁文件；`cmd` 无服务端；玩家名不允许空格/注入字符。
-  - 玩家权限查询是 `permission_level(player)`（需 `permission.read`），不是 `player_info`；`player_info` 仍只含 name/uuid/online。
+- P14 模板易错点：
+  - 模板工程在 `examples/plugin-template/`（独立 `[workspace]`；`cargo build --release --target wasm32-unknown-unknown`）；SDK 之前缺 `PermissionLevel::as_u8` 导致 wasm32 编译失败，已修复；不要提交模板的 `Cargo.lock`/`target`。
+  - 玩家处置按需求文档（FR-EVT-07/架构 §7.1）不实现；不要新增 `player_action`/`player.manage`。
   - 模板工程在 `examples/plugin-template/`（独立 `[workspace]`；`cargo build --release --target wasm32-unknown-unknown`）；SDK 之前缺 `PermissionLevel::as_u8` 导致 wasm32 编译失败，已修复；不要提交模板的 `Cargo.lock`/`target`。
 - P11–P13 易错点：
   - 异步 HTTP：`http_request_async` 入队即返 `0`（≤4/回调）；结果仅在控制循环 `service_background` 轮询时投递 `atlas.http_response`（直接投递、不经总线、受订阅过滤）；`cmd` 不处理；无取消；HTTPS 经系统 `curl`（需 PATH 有 curl；无内建 TLS；`http_allowed_hosts` 仍生效）。
@@ -227,7 +227,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
   - `gate.decide` 缺失时 `atlas_on_gate` 不会被调用；组合 gate 先问模块/默认 gate，插件只能追加拒绝；`gate`/`task` 失败进入 `event_failure_lines` 与 `!!help` 的“插件任务/裁决失败”摘要。
   - `event_cancel` 仅阻止**后续插件**收到事件；不撤销已执行的内置监听器/模块上报。
   - 失败记录持久化：`.atlas/state/plugin-failures.log`（每行 `stage\tplugin_id\tmessage`）；`historical_failure_count()` 区分历史，`run` 只对新增失败打印/上报；`cmd` 也会加载/追加。
-  - 新增权限 `permission.write`/`gate.decide`（P0）、`storage.read`/`storage.write`（P2）、`files.read`/`files.write`（P4）、`http.request`（P9）、`rpc.call`/`rpc.export`（P10）、`files.external`（P12）、`player.manage`（P14）与 `system.read`（P16）在 `KNOWN_PERMISSIONS`（19 项）；改权限清单需同步 `crates/atlas-plugin/tests/plugin.rs` 数量断言与文档。
+  - 新增权限 `permission.write`/`gate.decide`（P0）、`storage.read`/`storage.write`（P2）、`files.read`/`files.write`（P4）、`http.request`（P9）、`rpc.call`/`rpc.export`（P10）、`files.external`（P12）、`system.read`（P16）在 `KNOWN_PERMISSIONS`（18 项）；改权限清单需同步 `crates/atlas-plugin/tests/plugin.rs` 数量断言与文档。
 - `!!atlas pb` 不会执行插件 `!!pb`；`!!MCDR pb` 报未知命令；`@FOO`/`!!PB` 大小写敏感不匹配。
 - 注册 `!!atlas`/`!!atlas foo`/`!!help`/`!!MCDR`/`!!mcdr` 必被拒并记 `stage="command"`；`!!status` 等现在允许注册。
 - `!!help` 与 `plugin info` 的期望文案（等级格式 `需要 guest (0)`、插件 id 反引号、失败摘要行）已被测试锁定，改文案需同步测试+文档。
@@ -236,24 +236,24 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（320）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（317）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 320 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 317 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
-## 10. 最近一次大改（P16/P15/P14/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
+## 10. 最近一次大改（P16/P15/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
 
-**P16 系统信息（`sysinfo` 库，本轮）**：`atlas-plugin` 引入 `sysinfo = 0.31.4`（`system` 特性）；`atlas.sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 19 项）；JSON：host/cpu（约 100ms 采样）/memory/uptime_seconds/load_average/processes/node；SDK `sysinfo()`；测试 +3（plugin 96、cli 69，合计 320）；文档更新 README/USAGE §11.20/PLUGIN_DEV §8.4/HANDOFF。
+**P16 系统信息（`sysinfo` 库，本轮）**：`atlas-plugin` 引入 `sysinfo = 0.31.4`（`system` 特性）；`atlas.sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 18 项）；JSON：host/cpu（约 100ms 采样）/memory/uptime_seconds/load_average/processes/node；SDK `sysinfo()`；测试 +3（plugin 96、cli 69，合计 320）；文档更新 README/USAGE §11.20/PLUGIN_DEV §8.4/HANDOFF。
 
 **P15 CBOR 结构化载荷（本轮）**：`EventPayload::Cbor`；`cbor_from_json`/`cbor_to_json`/`emit_event_cbor`；字段 `kind=cbor`/`cbor.hex`/`cbor.byte_length`；CBOR 模块迁至 `atlas-core::cbor`（link re-export）；SDK 同步；测试 +3（plugin 94、cli 68，合计 317）；文档更新 README/USAGE §11.19/PLUGIN_DEV §8.4/HANDOFF。
 
-**P14 玩家处置 + SDK 模板（本轮）**：`player_action`（`player.manage`，`KNOWN_PERMISSIONS` 18 项；`kick`/`ban`/`unban` → `/kick`/`/ban`/`/pardon` 入服务端写队列）；`examples/plugin-template/` + SDK `PermissionLevel::as_u8` 修复（wasm32 检查通过）；测试 +3（plugin 92、cli 67，合计 314）；文档更新 README/USAGE §11.17–§11.18/PLUGIN_DEV §8.4/HANDOFF。
+**P14 SDK 模板工程（本轮）**：`examples/plugin-template/` + 修复 SDK `PermissionLevel::as_u8`；玩家处置按需求文档不实现（无 `player_action`/`player.manage`）；测试合计 317。
 
 **P11–P13 批次（本轮）**：P11 异步 HTTP（`http_request_async` + `atlas.http_response` + `service_background`）；P12 HTTPS（系统 curl）与沙箱外文件（`file_*_external` + `files.external` + `file_allowed_roots`）；P13 库插件（仅 `on_load`+`on_rpc`、依赖/热重载）；测试 +8（plugin 90、cli 66，合计 311）；文档更新 README/USAGE §11.14–§11.16/PLUGIN_DEV §8.4/HANDOFF。
 
@@ -373,25 +373,22 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 
 ## 附：P14 批次变更（2026-12-17 追加）
 
-- 新增导入：`player_action`；新权限 `player.manage`（`KNOWN_PERMISSIONS` 18 项）。玩家权限查询沿用 `permission_level(player)`。
-- 新增 `examples/plugin-template/`；修复 SDK `PermissionLevel::as_u8`；wasm32 模板 `cargo check` 通过。
-- 测试：314（core 86、link 67、plugin 92、sdk 2、cli 67）；新增 `p14_features.rs`（2）、CLI e2e `run_player_action_writes_server_command`。
-- 仍未做：WASM 组件模型/共享内存库、内建 TLS、CBOR 结构化载荷、CLI 交互式 Tab 补全、跨节点 RPC。
-
----
+- SDK 模板：`examples/plugin-template/`；修复 SDK `PermissionLevel::as_u8`；wasm32 `cargo check` 通过。
+- 玩家处置按需求文档（FR-EVT-07/架构 §7.1）不实现：无 `player_action`/`player.manage`；玩家权限查询用 `permission_level(player)`。
+- 测试：当前合计 317（core 86、link 67、plugin 94、sdk 2、cli 68 = 18 单元 + 50 集成）。
 
 ## 附：P15 批次变更（2026-12-17 追加）
 
 - `EventPayload::Cbor(Vec<u8>)`；新增 `cbor_from_json`/`cbor_to_json`/`emit_event_cbor`（无新增权限；`emit_event_cbor` 复用 `event.listen`）。
 - CBOR 子集编解码迁至 `atlas-core::cbor`；`atlas-link::cbor` re-export 兼容。
-- 测试：317（core 86、link 67、plugin 94、sdk 2、cli 68）；新增 `p15_features.rs`（2）、CLI e2e `run_cbor_custom_event_payload`、夹具 `p15_cbor`/`p15_reader`。
-- 仍未做：WASM 组件模型/共享内存库、内建 TLS、CLI 交互式 Tab 补全、跨节点 RPC、远端推送。
+- 测试：317 总计含 P15 增量；新增 `p15_features.rs`（2）、CLI e2e `run_cbor_custom_event_payload`、夹具 `p15_cbor`/`p15_reader`。
+- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-09/AC-PLG-11 大 payload 共享内存边界（现用句柄）；FR-PLG-15 manifest 逐插件配额声明；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置。
 
 ---
 
 ## 附：P16 批次变更（2026-12-17 追加）
 
 - 新增依赖：`sysinfo = 0.31.4`（`default-features = false, features = ["system"]`，离线缓存可用）。
-- 新增导入 `sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 19 项）；JSON：host/cpu/memory/uptime_seconds/load_average/processes/node；约 100ms 阻塞采样。
-- 测试：320（core 86、link 67、plugin 96、sdk 2、cli 69）；新增 `p16_features.rs`（2）、CLI e2e `run_sysinfo_host_api`、夹具 `p16_sysinfo.wat`。
-- 仍未做：WASM 组件模型/共享内存库、内建 TLS、CLI 交互式 Tab 补全、跨节点 RPC、远端推送。
+- 新增导入 `sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 18 项）；JSON：host/cpu/memory/uptime_seconds/load_average/processes/node；约 100ms 阻塞采样。
+- 测试：当前 317（core 86、link 67、plugin 94、sdk 2、cli 68）；新增 `p16_features.rs`（2）、CLI e2e `run_sysinfo_host_api`、夹具 `p16_sysinfo.wat`。
+- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-09/AC-PLG-11 大 payload 共享内存边界（现用句柄）；FR-PLG-15 manifest 逐插件配额声明；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置。
