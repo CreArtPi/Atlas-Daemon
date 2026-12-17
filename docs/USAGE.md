@@ -216,7 +216,7 @@ guest: []
 | `!!atlas permission remove <player>` | — | 从权限文件移除玩家 |
 | `!!atlas permission setdefault (setd) <level>` | — | 设置默认等级 |
 | `!!atlas plugin (plg) list` | — | 列出已安装插件与状态（`已加载`/`未加载`/`已禁用`/`manifest 错误`）+ `已加载 N 个 / 已安装 M 个` |
-| `!!atlas plugin info <plugin_id>` | — | 插件详情：ID/版本/入口/权限/依赖/状态/文件/签名/已分发事件/连续失败/命令/失败记录/最近错误 |
+| `!!atlas plugin info <plugin_id>` | — | 插件详情：ID/版本/入口/权限/依赖/状态/文件/签名/已分发事件/连续失败/退避剩余（退避期内）/命令/失败记录/最近错误 |
 | `!!atlas plugin load <file_name>` | — | 加载已启用但未加载的插件（如 `demo.atlas` 或开发目录名 `demo`） |
 | `!!atlas plugin enable <file_name.disabled>` | — | 去掉 `.disabled` 后缀并加载 |
 | `!!atlas plugin disable <plugin_id>` | — | 卸载（有已加载依赖者会拒绝）并把文件改名为 `.disabled` |
@@ -514,7 +514,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\demo.atlas --trust D:\mc-atlas\tru
 | 启用 | `!!atlas plugin enable <file.disabled>` | 原名恢复并加载（依赖未满足则启用成功但加载失败） |
 
 - 查看失败：`!!atlas plugin info <id>` 的 `失败记录`/`最近错误`；`!!help` 末尾汇总 `插件命令注册/执行失败：N 条` 与 `最近命令失败：...` 摘要；`run` 控制台还会实时输出 `[plugin] 插件 `id` [stage] ...`（事件/命令/自动禁用；加载类失败随命令消息输出）。
-- 连续失败：事件回调失败/panic 连续 3 次（默认）→ 自动卸载并记 `stage="disable"`；`!!atlas plugin load <file>` 或 `reload plugin` 可重试；成功后连续计数清零；`FailurePolicy { max_consecutive_failures: 0 }` 可关闭（通过 `PluginHost::with_failure_policy`，CLI 暂未暴露开关）。
+- 连续失败：事件回调失败/panic 连续 3 次（默认）→ 自动卸载并记 `stage="disable"`；`!!atlas plugin load <file>` 或 `reload plugin` 可重试；成功后连续计数清零；`FailurePolicy { max_consecutive_failures, window_ms, backoff_ms }`（默认 `3/0/0`；通过 `PluginHost::with_failure_policy` 配置，CLI 暂未暴露开关）：`window_ms>0` 时距上次失败超过窗口先清零（时间窗），`backoff_ms>0` 时自动禁用后进入退避期，期内 `load`/`reload`/`reloadall` 等被拒（`plugin info` 显示 `退避剩余：N ms`），到期自动解除；`0` 表示关闭对应增强。
 - 命令清理：卸载/禁用/重载/自动禁用时该插件的命令自动移除；重载后按 `atlas_on_load` 重新注册。
 - 签名校验：在实例化/执行插件前进行；`enforce` 拒绝时记 `load` 失败。
 
@@ -626,7 +626,9 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅/取消（仅后续插件）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、异步/后台任务与线程、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、玩家权限/玩家处置、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
+- **插件 host API**：事件回调/订阅/取消（仅后续插件）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、异步/后台任务与线程、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、玩家权限/玩家处置、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
+- **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
+- **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）；`atlas.event_cancel` 只能阻止后续插件收到该事件（事件总线监听器已按优先级执行，内置监听器/模块上报不回滚）；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
 - **签名**：本地静态信任根与吊销列表；无在线吊销拉取/缓存、证书链/时间戳、独立密钥库与轮换；默认策略 `warn` 待定稿。
@@ -639,7 +641,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 288 个）
+# 工作区测试（当前 290 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -756,3 +758,21 @@ cargo test -p atlas-cli --test cli
 - 触发：`PluginHost::set_permissions` 检测到 `permission.yml` 生效内容变化；初始 `with_permissions`/`prime_permissions` 与重复相同同步不触发；`run` 主循环派发（`cmd` 不派发）。
 - 载荷：`EventPayload::Text` JSON `{"default_level","default_changed","players":[{"name","level"}]}`；`players` 仅列生效等级变化者。
 - 派发：控制循环 `drain_plugin_actions` 经事件总线（每次变化 ≤32 条）；CLI 打印 `[event] atlas.permission_changed | <json>`；插件按订阅/`on_event` 接收；`event_cancel`/`event_time_ms`/`event_field("text.value")` 适用。
+
+### 11.10 P7 批次新增：失败策略时间窗与退避（向后兼容）
+
+2026-12 P7 批次增强宿主失败策略，无新增 ABI/权限/导入，旧行为默认不变：
+
+- `FailurePolicy` 新增 `window_ms`（默认 0）与 `backoff_ms`（默认 0）。
+- `window_ms > 0`：事件失败时若距上次失败超过窗口，连续失败计数先清零（只统计窗口内连续失败）。
+- `backoff_ms > 0`：自动禁用时记录退避截止时间（宿主时钟 `now_ms`，由 `poll_timers`/主循环推进）；期内 `load`/`reload`/`reloadall` 等重新加载被拒并记失败（`plugin info` 显示 `退避剩余：N ms`；自动禁用失败消息附 `（自动禁用退避 N ms）`）；到期后自动解除，可正常重新加载。
+- 时间窗使用宿主 `now_ms`（`poll_timers` 更新）；嵌入宿主测试可调用 `poll_timers(now)` 推进时钟；CLI 主循环每轮自动推进。
+
+### 11.10 P7 批次新增：失败策略时间窗与退避（向后兼容）
+
+2026-12 P7 批次增强宿主失败策略，无新增 ABI/权限/导入，旧行为默认不变：
+
+- `FailurePolicy` 新增 `window_ms`（默认 0）与 `backoff_ms`（默认 0）。
+- `window_ms > 0`：事件失败时若距上次失败超过窗口，连续失败计数先清零（只统计窗口内连续失败）。
+- `backoff_ms > 0`：自动禁用时记录退避截止时间（宿主时钟 `now_ms`，由 `poll_timers`/主循环推进）；期内 `load`/`reload`/`reloadall` 等重新加载被拒并记失败（`plugin info` 显示 `退避剩余：N ms`；自动禁用失败消息附 `（自动禁用退避 N ms）`）；到期后自动解除，可正常重新加载。
+- 时间窗使用宿主 `now_ms`（`poll_timers` 更新）；嵌入宿主测试可调用 `poll_timers(now)` 推进时钟；CLI 主循环每轮自动推进。

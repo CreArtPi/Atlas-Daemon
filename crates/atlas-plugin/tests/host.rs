@@ -557,6 +557,7 @@ fn consecutive_event_failures_auto_disable_and_can_recover() {
     write_atlas(&plugins, "flaky", "1.0.0", &[], b"flaky");
     host.set_failure_policy(FailurePolicy {
         max_consecutive_failures: 2,
+        ..FailurePolicy::default()
     });
     assert!(host.reload_all().ok);
     clear_calls(&state);
@@ -631,6 +632,7 @@ fn consecutive_event_failures_auto_disable_and_can_recover() {
     // 阈值 0 = 关闭自动禁用：连续失败仍保持加载。
     host.set_failure_policy(FailurePolicy {
         max_consecutive_failures: 0,
+        ..FailurePolicy::default()
     });
     for _ in 0..4 {
         let _ = host.dispatch_event(&event);
@@ -764,5 +766,80 @@ fn stub_runtime_records_components_without_executing() {
     let state = PluginState::Loaded;
     assert_eq!(state.label(), "已加载");
     assert_eq!(PluginState::Disabled.label(), "已禁用");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failure_window_resets_count_outside_window() {
+    let (dir, plugins, state, mut host) = setup("failure-window");
+    write_atlas(&plugins, "calm", "1.0.0", &[], b"calm");
+    write_atlas(&plugins, "flaky", "1.0.0", &[], b"flaky");
+    host.set_failure_policy(FailurePolicy {
+        max_consecutive_failures: 2,
+        window_ms: 1000,
+        backoff_ms: 0,
+    });
+    assert!(host.reload_all().ok);
+    state.lock().unwrap().fail_event = vec!["flaky".to_owned()];
+    let event = Event::new(events::GENERAL_INFO, EventPayload::None);
+
+    // t=10_000：第一次失败；t=12_000 已超过 1000ms 窗口 → 计数先清零再计 1，不触发自动禁用。
+    host.poll_timers(10_000);
+    assert_eq!(host.dispatch_event(&event).len(), 1);
+    assert_eq!(host.loaded_ids(), vec!["calm", "flaky"]);
+    host.poll_timers(12_000);
+    assert_eq!(host.dispatch_event(&event).len(), 1);
+    assert_eq!(host.loaded_ids(), vec!["calm", "flaky"]);
+    let info = host.info("flaky");
+    assert!(has_line(&info, "连续失败：1"), "{info:?}");
+
+    // 窗口内（t=12_500）再失败：连续计数达 2 → 自动禁用（event + disable 两条失败记录）。
+    host.poll_timers(12_500);
+    let failures = host.dispatch_event(&event);
+    assert_eq!(failures.len(), 2, "failures={failures:?}");
+    assert_eq!(failures[0].stage, "event");
+    assert_eq!(failures[1].stage, "disable");
+    assert_eq!(host.loaded_ids(), vec!["calm"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_disabled_plugin_respects_backoff_before_reload() {
+    let (dir, plugins, state, mut host) = setup("failure-backoff");
+    write_atlas(&plugins, "calm", "1.0.0", &[], b"calm");
+    write_atlas(&plugins, "flaky", "1.0.0", &[], b"flaky");
+    host.set_failure_policy(FailurePolicy {
+        max_consecutive_failures: 1,
+        window_ms: 0,
+        backoff_ms: 1000,
+    });
+    assert!(host.reload_all().ok);
+    state.lock().unwrap().fail_event = vec!["flaky".to_owned()];
+    let event = Event::new(events::GENERAL_INFO, EventPayload::None);
+
+    // t=5_000 自动禁用 → 退避至 t=6_000。
+    host.poll_timers(5_000);
+    let failures = host.dispatch_event(&event);
+    assert_eq!(failures.len(), 2, "failures={failures:?}");
+    assert!(failures[1].message.contains("退避 1000 ms"), "{failures:?}");
+    assert_eq!(host.loaded_ids(), vec!["calm"]);
+
+    // 退避期内重新加载被拒（t=5_500；剩余 500 ms），且 info 显示退避剩余。
+    host.poll_timers(5_500);
+    let info = host.info("flaky");
+    assert!(has_line(&info, "退避剩余：500 ms"), "{info:?}");
+    state.lock().unwrap().fail_event.clear();
+    let out = host.load("flaky.atlas");
+    assert!(!out.ok, "{out:?}");
+    assert!(has_line(&out, "退避期"), "{out:?}");
+    assert_eq!(host.loaded_ids(), vec!["calm"]);
+
+    // 退避到期（t=6_000）后可正常重新加载。
+    host.poll_timers(6_000);
+    let out = host.load("flaky.atlas");
+    assert!(out.ok, "{out:?}");
+    assert_eq!(host.loaded_ids(), vec!["calm", "flaky"]);
+    let info = host.info("flaky");
+    assert!(has_line(&info, "状态：已加载"), "{info:?}");
     let _ = fs::remove_dir_all(&dir);
 }

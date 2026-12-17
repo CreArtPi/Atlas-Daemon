@@ -505,7 +505,7 @@ config:
 - **加载**：`run` 启动时自动 `reloadall`；`!!atlas plugin load <file>` 加载单个；`reloadall`/`reload plugin` 同步磁盘变化；`enable` 恢复 `.disabled` 并加载。
 - **卸载/禁用**：`unload`/`disable`（有已加载依赖者时拒绝）；该插件注册的命令与订阅被清理。
 - **重载**：`reload <id>`（重载目标 + 已加载依赖闭包）、`reload plugin`（只重载有变化的）、`reloadall`；重载后 `atlas_on_load` 重新执行、命令按新注册结果重建。
-- **自动禁用**：事件回调连续失败达到阈值（默认 3）→ 自动卸载并记 `stage="disable"`；之后 `plugin load`/`reload` 可重试。命令回调失败不计入该连续计数（见 §9）。
+- **自动禁用**：事件回调连续失败达到阈值（默认 3）→ 自动卸载并记 `stage="disable"`；之后 `plugin load`/`reload` 可重试（若启用 `backoff_ms`，退避期内会被拒，`plugin info` 显示 `退避剩余`）。命令回调失败不计入该连续计数（见 §9）。
 - **进程退出**：节点退出时对已加载插件执行卸载路径（`atlas_on_unload`）。
 - **重实例化**：trap 后实例被标记失效，下一次回调前惰性重建（同一插件的 `Store` 重建，静态/内存状态丢失）；重载也会重新实例化。
 
@@ -807,6 +807,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - 夹具与测试（P5）：`crates/atlas-plugin/tests/fixtures/p5_player.wat`；`crates/atlas-plugin/tests/p5_features.rs`（1 个：默认快照/注入快照的 UUID 与在线状态）；CLI e2e `run_player_info_reads_usercache_and_online_list`。
 - **权限变更事件（P6）**：`atlas.permission_changed`（`ATLAS_EVENTS` 成员；`EventPayload::Text` JSON `{"default_level","default_changed","players":[{"name","level"}]}`）；`PluginHost::set_permissions` 对比旧/新 `PermissionFile` 后排队，`pending_permission_events` 由控制循环 `drain_plugin_actions` 经事件总线派发（每次变化 1 条，最多 32 条；`run` 派发、`cmd` 不派发）；初始 `with_permissions`/`prime_permissions` 与相同权限重复同步不触发；`players` 为生效等级变化玩家（按名排序；默认等级变化时 `default_changed=true`，未在列表中的玩家不逐条列出）；`event_field("text.value")` 得完整 JSON；`event_cancel`/`event_time_ms` 适用。无新增导入/权限。
 - 夹具与测试（P6）：`crates/atlas-plugin/tests/fixtures/p6_permission.wat`；`crates/atlas-plugin/tests/p6_features.rs`（1 个：权限变化载荷/观察者接收/重复同步不重复/默认等级变化）；CLI e2e `run_emits_permission_changed_event`。
+- **失败策略增强（P7）**：`FailurePolicy { max_consecutive_failures, window_ms, backoff_ms }`（默认 `3/0/0`）；时间窗按宿主 `now_ms`（`poll_timers` 更新）判断；退避期记录在 `auto_disabled_until`，`try_load` 拒绝期内重新加载（`plugin info` 显示 `退避剩余：N ms`；自动禁用失败消息附退避提示），到期自动移除；`clean` 逻辑在成功加载时清除退避标记。无新增 ABI/权限。
+- 测试（P7）：`crates/atlas-plugin/tests/host.rs` 新增 `failure_window_resets_count_outside_window`、`auto_disabled_plugin_respects_backoff_before_reload`（共 11 个 host 测试）。
 
 ## 9. 沙箱、配额与失败策略
 
@@ -825,16 +827,16 @@ let reply = format!("{}：你好，{target}", command.name);
 
 ### 9.2 失败与自动禁用
 
-- **事件回调**：trap / 非 0 返回 → 记录 `stage="event"`，`连续失败 += 1`；成功回调清零。连续失败达到 `FailurePolicy::max_consecutive_failures`（默认 **3**）→ 自动卸载并记 `stage="disable"`；其他插件继续分发。`reload`/`reloadall`/`load` 可重新加载重试（计数清零）。
+- **事件回调**：trap / 非 0 返回 → 记录 `stage="event"`，`连续失败 += 1`（若 `window_ms>0` 且距上次失败超过窗口，先清零再计）；成功回调清零（含 `last_failure_ms`）。连续失败达到 `FailurePolicy::max_consecutive_failures`（默认 **3**）→ 自动卸载并记 `stage="disable"`；其他插件继续分发。`reload`/`reloadall`/`load` 可重新加载重试（计数清零）。若 `backoff_ms>0`，自动禁用时记录退避截止（宿主时钟），期内重新加载被拒（`plugin info` 显示 `退避剩余：N ms`），到期自动解除；自动禁用失败消息附 `（自动禁用退避 N ms）`。
 - **命令回调**：失败记 `stage="command"` 并回复失败；**不**计入事件连续失败、不自动禁用（当前原型）。
 - **权限违规**：记 `stage="permission"`，不自动禁用。
 - **加载/重载/启用/卸载**：失败记录对应阶段，不影响其他插件。
-- **关闭自动禁用**：`PluginHost::with_failure_policy(FailurePolicy { max_consecutive_failures: 0 })`（CLI 当前未暴露开关；嵌入宿主可用）。
-- **时间窗/退避**：当前按"连续失败次数"判定，无时间窗/退避（后续增量）。
+- **关闭自动禁用**：`PluginHost::with_failure_policy(FailurePolicy { max_consecutive_failures: 0, ..FailurePolicy::default() })`（CLI 当前未暴露开关；嵌入宿主可用）。
+- **时间窗与退避（P7）**：`FailurePolicy { max_consecutive_failures, window_ms, backoff_ms }`（默认 `3/0/0`）；`window_ms>0` 时距上次失败超过窗口先清零；`backoff_ms>0` 时自动禁用后进入退避期，期内 `load`/`reload`/`reloadall` 等被拒并记失败，`plugin info` 显示 `退避剩余：N ms`，到期自动解除；时间窗/退避基于宿主时钟 `now_ms`（`poll_timers` 更新，CLI 主循环推进）。
 
 ### 9.3 安全边界
 
-- 插件只能通过 `"atlas"` host API 与宿主交互；**没有**文件、网络、进程、环境变量、WASI 接口。想持久化状态用配置。
+- 插件只能通过 `"atlas"` host API 与宿主交互；**没有**任意文件系统、网络、进程、环境变量、WASI 接口。持久化状态可用配置、KV（`store_*`，`data/<id>/store.json`）或沙箱文件（`file_*`，`data/<id>/files/`）；无沙箱外访问与 HTTP。
 - `.atlas/`（尤其 `.atlas/keys/` 私钥）不在插件默认授权目录内；当前插件没有任何文件 API，无法读取节点目录。
 - 插件日志、`plugin info`、`node.error` 会展示插件 ID/阶段/原因；不要把敏感信息写进日志。
 - 签名校验在实例化/执行前进行（见 §10）；`enforce` 拒绝时记 `load` 失败。

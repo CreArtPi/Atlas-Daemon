@@ -402,17 +402,24 @@ pub struct PluginLogLine {
 
 /// 插件失败策略（FR-PLG-15：超阈禁用插件；`max_consecutive_failures == 0` 表示不自动禁用）。
 ///
-/// 当前原型按"连续失败次数"判定（事件回调失败/panic 计一次，成功回调清零；重新加载清零）；
-/// 时间窗与退避策略待后续增量。
+/// - `max_consecutive_failures`：事件回调失败/panic 连续达到该次数即自动禁用（成功回调/重新加载清零）；
+/// - `window_ms`：时间窗（毫秒）；>0 时若距上次失败超过该窗口，连续失败计数先重置再计入本次
+///   （默认 0 = 不启用时间窗，纯连续计数）；
+/// - `backoff_ms`：自动禁用后的退避期（毫秒）；>0 时在退避期内拒绝重新加载该插件
+///   （`load`/`reload`/`reloadall` 等），到期后自动解除（默认 0 = 不启用退避）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FailurePolicy {
     pub max_consecutive_failures: usize,
+    pub window_ms: u64,
+    pub backoff_ms: u64,
 }
 
 impl Default for FailurePolicy {
     fn default() -> Self {
         Self {
             max_consecutive_failures: 3,
+            window_ms: 0,
+            backoff_ms: 0,
         }
     }
 }
@@ -484,6 +491,8 @@ struct LoadedPlugin {
     events_delivered: usize,
     /// 连续事件失败次数（成功回调清零；达到 [`FailurePolicy::max_consecutive_failures`] 自动卸载）。
     consecutive_failures: usize,
+    /// 最近一次事件失败时的宿主时钟（毫秒；用于 [`FailurePolicy::window_ms`] 时间窗）。
+    last_failure_ms: Option<u64>,
     /// 签名策略 `warn` 下的加载告警（`plugin info`/加载消息可见）。
     signature_warning: Option<String>,
     /// 事件订阅模式（`atlas.subscribe`；`None` = 未限制，接收全部事件）。
@@ -725,6 +734,8 @@ pub struct PluginHost {
     permission_snapshot: Option<PermissionFile>,
     /// 待控制循环派发的权限变更事件载荷（JSON 文本）。
     pending_permission_events: Vec<String>,
+    /// 自动禁用插件的退避截止时间（插件 ID → 截止宿主毫秒；[`FailurePolicy::backoff_ms`]）。
+    auto_disabled_until: BTreeMap<String, u64>,
     /// 被插件取消的后续事件分发记录（`atlas.event_cancel`；待控制循环取走）。
     cancelled_events: Vec<(String, String)>,
     /// 最近一次已知时钟（毫秒；`poll_timers` 更新，用于计算 `atlas.schedule` 到期时间）。
@@ -750,6 +761,7 @@ impl PluginHost {
             custom_events: BTreeSet::new(),
             permission_snapshot: None,
             pending_permission_events: Vec::new(),
+            auto_disabled_until: BTreeMap::new(),
             cancelled_events: Vec::new(),
             now_ms: unix_now_ms(),
         }
@@ -1503,6 +1515,17 @@ impl PluginHost {
             ));
         };
         let manifest = package.manifest.clone();
+        // 自动禁用退避期：未到期则拒绝重新加载（到期自动移除）。
+        if let Some(until) = self.auto_disabled_until.get(&manifest.id).copied() {
+            if self.now_ms < until {
+                return Err(PluginError::Manifest(format!(
+                    "插件 `{}` 处于自动禁用退避期（剩余 {} ms）",
+                    manifest.id,
+                    until - self.now_ms
+                )));
+            }
+            self.auto_disabled_until.remove(&manifest.id);
+        }
         if let Some(existing) = self.loaded.iter().find(|plugin| plugin.id == manifest.id) {
             return Err(PluginError::Manifest(format!(
                 "插件 `{}` 已加载（文件：{}）",
@@ -1542,6 +1565,7 @@ impl PluginHost {
         // `atlas_on_load` 期间产生的日志也要收集（即使 on_load 失败）。
         self.drain_runtime_logs();
         load_result.map_err(|error| PluginError::Io(format!("执行器加载失败：{error}")))?;
+        self.auto_disabled_until.remove(&manifest.id);
         Ok(LoadedPlugin {
             id: manifest.id.clone(),
             file_name: entry.file_name.clone(),
@@ -1549,6 +1573,7 @@ impl PluginHost {
             manifest,
             events_delivered: 0,
             consecutive_failures: 0,
+            last_failure_ms: None,
             signature_warning,
             subscriptions: None,
         })
@@ -1710,6 +1735,11 @@ impl PluginHost {
             };
             lines.push(format!("状态：{}", state.label()));
             lines.push(format!("文件：{}", entry.file_name));
+            if let Some(until) = self.auto_disabled_until.get(plugin_id).copied() {
+                if self.now_ms < until {
+                    lines.push(format!("退避剩余：{} ms", until - self.now_ms));
+                }
+            }
             if let Some(package) = &entry.package {
                 match &package.signature {
                     None => lines.push("签名：未签名".to_owned()),
@@ -2288,6 +2318,7 @@ impl PluginHost {
                     if let Some(loaded) = self.loaded.iter_mut().find(|plugin| plugin.id == id) {
                         loaded.events_delivered += 1;
                         loaded.consecutive_failures = 0;
+                        loaded.last_failure_ms = None;
                     }
                     if cancelled_here {
                         break;
@@ -2308,11 +2339,22 @@ impl PluginHost {
             self.push_failure(failure.clone());
             new_failures.push(failure);
 
-            // 连续失败计数；达到阈值则自动卸载（禁用），并记录 `disable` 失败。
+            // 连续失败计数（可选时间窗：距上次失败超过窗口则先清零）；达到阈值则自动卸载（禁用），
+            // 并记录 `disable` 失败与退避截止时间。
             let threshold = self.failure_policy.max_consecutive_failures;
+            let window_ms = self.failure_policy.window_ms;
+            let now = self.now_ms;
             let exceed = match self.loaded.iter_mut().find(|plugin| plugin.id == id) {
                 Some(loaded) => {
+                    if window_ms > 0 {
+                        if let Some(last) = loaded.last_failure_ms {
+                            if now.saturating_sub(last) > window_ms {
+                                loaded.consecutive_failures = 0;
+                            }
+                        }
+                    }
                     loaded.consecutive_failures += 1;
+                    loaded.last_failure_ms = Some(now);
                     threshold > 0 && loaded.consecutive_failures >= threshold
                 }
                 None => false,
@@ -2322,9 +2364,17 @@ impl PluginHost {
                 self.loaded.retain(|plugin| plugin.id != id);
                 self.remove_commands_of(&id);
                 self.emit_lifecycle(events::PLUGIN_UNLOADED, &id);
+                let backoff_ms = self.failure_policy.backoff_ms;
+                if backoff_ms > 0 {
+                    self.auto_disabled_until
+                        .insert(id.clone(), now.saturating_add(backoff_ms));
+                }
                 let mut message = format!(
                     "连续事件失败达到阈值 {threshold}，已自动卸载（禁用）；可用 `plugin load` 或 `reload` 重试"
                 );
+                if backoff_ms > 0 {
+                    message.push_str(&format!("（自动禁用退避 {backoff_ms} ms）"));
+                }
                 if let Some(error) = unload_error {
                     message.push_str(&format!("；卸载回调报错：{error}"));
                 }
