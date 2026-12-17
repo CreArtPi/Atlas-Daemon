@@ -78,7 +78,7 @@
 | 插件签名 / 校验 / 打包 | ✅（原型） | `atlas-cli plugin pack/sign/validate` |
 | 文件/网络/进程访问、WASI | ❌ | 沙箱不提供；无相关 host API |
 | 跨服消息桥接事件 `atlas.bridge_message` | ✅ | 模块 `event.bridge@v1` → 本地事件；插件订阅 `atlas.bridge_message` / `atlas.*`；CLI 打印 `[event] atlas.bridge_message | <message>` |
-| 通用自定义事件注册/派发（FR-EVT-05 其余部分） | ❌ | 仅桥接事件；无注册/派发 API |
+| 通用自定义事件注册/派发（FR-EVT-05） | ✅（P3） | `register_event` / `emit_event`（`event.listen`）；`EventBus::register_fallback` 兜底转发 |
 | `server.write` / `task.spawn` / `permission.write` / `gate.decide` 权限 | ✅ 生效（P0） | `server_write` / `schedule`+`cancel`+`atlas_on_timer` / `permission_set` / `atlas_on_gate` |
 | Python 插件（MCDR 2.16.x 兼容） | ❌ | `atlas-python-compat` 为骨架；`plugins/` 中的 `.py` 被忽略 |
 
@@ -551,6 +551,8 @@ config:
 | 写 KV（JSON） | `store_set_json(key, json) -> i32` | `store_set_json(key_ptr, key_len, value_ptr, value_len) -> i32` | `storage.write` | `0` 成功；`-2` 键/JSON/参数；`-3`；`-4`；`-5` 配额（>256 键或总量 >1 MiB） |
 | 删 KV 键 | `store_delete(key) -> i32` | `store_delete(key_ptr, key_len) -> i32` | `storage.write` | `0` 成功、`-1` 不存在、`-2` 键、`-3`、`-4` |
 | 列 KV 键 | `store_keys() -> Option<String>` | `store_keys(out_ptr, out_len) -> i32` | `storage.read` | JSON 数组（按名排序）；`-2`/`-3`/`-4` |
+| 注册自定义事件 | `register_event(name) -> i32` | `register_event(name_ptr, name_len) -> i32` | `event.listen` | `0` 入队；`-2` 名称非法、`-3` 权限；宿主校验内置/保留前缀/数量（≤256）并记 `event` 失败 |
+| 派发自定义事件 | `emit_event(name, payload) -> i32` | `emit_event(name_ptr, name_len, payload_ptr, payload_len) -> i32` | `event.listen` | `0` 入队；`-2` 参数/单回调 >32 条；`-3` 权限；须先注册，否则宿主记 `event` 失败并丢弃；payload ≤8192 字节 |
 | 修改权限 | `permission_set(player, level) -> i32` | `permission_set(name_ptr, name_len, level: i32) -> i32` | `permission.write` | `0` 入队；`-2` 名称非法/level 非 0–4；`-3` 权限 |
 | 取消事件 | `event_cancel() -> i32` | `event_cancel() -> i32` | `event.listen` | `0` 成功、`-1` 不在事件回调、`-3` 权限；仅阻止后续插件分发 |
 | 周期定时任务 | `schedule_every(interval_ms, payload) -> i32` | `schedule_every(interval_ms, payload_ptr, payload_len) -> i32` | `task.spawn` | `interval_ms` 1–86,400,000；任务 ID>0 或 `-2`/`-3`；每 interval 调 `atlas_on_timer`，`cancel_task` 取消 |
@@ -650,6 +652,7 @@ extern "C" {
 | `mcdr.plugin_loaded` | ✅（P1 派发） | 事件名 | 载荷 | 插件加载成功后派发给全部已加载插件（含新插件），载荷 `plugin:<id>`（`EventPayload::Plugin`） |
 | `mcdr.plugin_unloaded` | ✅（P1 派发） | 事件名 | 载荷 | 插件卸载/禁用/重载/自动禁用后派发给剩余已加载插件，载荷 `plugin:<id>`；自动禁用先记 `disable` 失败 |
 | `mcdr.mcdr_start` | ✅（P1 派发） | 事件名 | 载荷 | `run` 启动、插件加载与事件转发就绪后、服务端启动前经事件总线派发（payload `none`） |
+| 自定义事件（`register_event`） | ✅（P3 派发） | 事件名 | 载荷 | 名称 1–64 `[A-Za-z0-9_.:-]`，不得为内置/`mcdr.`/`atlas.`；`emit_event(name, payload)` → `EventPayload::Text`；总线兜底监听器转发（内置事件不走兜底；CLI 打印优先 1000、插件 2000）；`cmd` 不派发 |
 
 > 订阅这些未派发/不进入总线的事件不会报错，只是收不到；不要用它们做启停拦截或加载逻辑。启停拦截由 gate 负责（--link 时由模块裁决，否则本地放行），插件当前无拦截入口。
 
@@ -785,6 +788,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - 夹具与测试（P1）：`crates/atlas-plugin/tests/fixtures/{p1_repeat,p1_info,event_logger,minimal_listener}.wat`；`crates/atlas-plugin/tests/p1_features.rs`（3 个：周期任务/取消、运行时快照+事件时间、生命周期事件）；CLI e2e `run_dispatches_mcdr_start_lifecycle_and_runtime_snapshot`。
 - **插件私有 KV（P2）**：`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（需 `storage.read`/`storage.write`），落盘 `<node>/data/<plugin_id>/store.json`（JSON 对象，原子写；`PluginHost::with_data_dir`，CLI `run`/`cmd` 注入 `<node>/data`）；键 `[A-Za-z0-9_.:-]{1,64}`；单值 ≤64 KiB；单插件 ≤256 键、总量 ≤1 MiB（超限 `-5`）；不存在视为空；文件损坏/IO 失败 `-4`；与 `config/<id>/config.yml` 独立（用户配置 vs 插件私有数据）；`cmd` 中同样可读写并持久化。不提供跨插件共享/HTTP/文件系统。
 - 夹具与测试（P2）：`crates/atlas-plugin/tests/fixtures/p2_store.wat`；`crates/atlas-plugin/tests/p2_features.rs`（2 个：CRUD+持久化、缺权限拒绝）；CLI e2e `cmd_creates_plugin_kv_store_under_data_dir`。
+- **自定义事件（P3）**：`register_event(name)`（`event.listen`；`[A-Za-z0-9_.:-]{1,64}`；不得为内置 `mcdr.*` 或保留前缀 `mcdr.`/`atlas.`；进程内最多 256 个；注册不随卸载回收）与 `emit_event(name, payload)`（`event.listen`；payload 文本 ≤8192 字节；单回调 ≤32 条）；未注册派发/非法名/内置/保留前缀/超上限记 `stage="event"` 失败并丢弃。`EventBus` 对自定义事件走**兜底监听器**（`register_fallback`；仅非内置/非 `atlas.*` 事件触发；CLI 打印与插件转发各一个）；`emit_event` 由控制循环在 `tick`/命令处理后经 `EventBus::dispatch` 派发（单轮 ≤64 条；插件事件互发在同一轮循环派发直至清空/上限）；事件以 `EventPayload::Text(payload)` 送达（`event_field(text.value)`、payload `text:<payload>`）；`event_cancel` 仅阻止后续插件；`cmd` 不派发（提示 `atlas-cli cmd: ... 自定义事件 ... 在 cmd 中不派发`）。
+- 夹具与测试（P3）：`crates/atlas-plugin/tests/fixtures/{p3_events,p3_events_bad}.wat`；`crates/atlas-plugin/tests/p3_features.rs`（3 个：注册/派发/送达、非法名与未注册、缺权限）；CLI e2e `run_custom_events_dispatch_through_bus`；core `fallback_listeners_receive_only_custom_events`。
 
 ## 9. 沙箱、配额与失败策略
 
@@ -917,6 +922,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `server_status`/`online_players` 返回旧值 | 快照每轮主循环同步（最多滞后一轮）；`cmd` 中为默认（未运行）；`start_server` 前/同轮事件中可能读到启动前快照 | 在 `run` 的命令/定时任务回调中读取；需要严格一致时结合 `event_time_ms`/`now_ms` 与事件判断 |
 | 收不到 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` | `event.listen` 未声明/订阅过滤（`subscribe` 只订阅了别的事件）；`mcdr.mcdr_start` 只在 `run` 中派发（`cmd` 不派发）；自动禁用时观察者自身也可能被禁用 | 补 `event.listen` 或订阅 `mcdr.*`/`*`；`run` 中验证；看 `plugin info` 的 `已分发事件` 与失败记录 |
 | `store_*` 返回 `-4`/`-5` | 未配置 data 目录（嵌入宿主未 `with_data_dir`）；存储文件损坏/IO 失败（`-4`）；键 >256 或总量 >1 MiB（`-5`）；未声明 `storage.read`/`storage.write`（`-3` + `permission` 违规） | 检查 `data/<id>/store.json` 与权限；清理不再需要的键；`run`/`cmd` 默认已注入 `<node>/data` |
+| 自定义事件没送达/打印 | 未注册就 `emit_event`（`event` 失败）；事件名内置/保留前缀/非法；未声明 `event.listen`；`cmd` 不派发；订阅过滤（`subscribe` 只订了别的事件）；单轮超过 64 条 | 先 `register_event`；用 `mydomain:event` 形式；`run` 中验证；看 `plugin info` 的失败记录与 `[event]` 输出 |
 
 ### 11.3 测试建议
 
@@ -947,13 +953,13 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 
 - **ABI 为原型 v1**：函数签名/错误码/字段可能随原生插件 API 演进调整；以宿主代码与本文档同步更新为准。
 - **无 WASI / 文件 / 网络 / 进程 / 环境变量**：插件是纯计算 + `"atlas"` host API；持久化用配置（含 JSON 对象/数组）与 `.atlas/state/plugin-failures.log`（宿主侧）；时钟仅 `now_ms`（无单调/时区）。
-- **自定义事件**：仅支持跨服桥接事件 `atlas.bridge_message`（模块 `event.bridge@v1` → 本地事件）；没有通用的事件注册/派发 API；内置 `mcdr.*` 当前仅 6 个真正派发（见 §7.1）。
+- **自定义事件（P3 已支持）**：`register_event`/`emit_event`（`event.listen`）→ `EventPayload::Text`；事件名 1–64 `[A-Za-z0-9_.:-]`，不得为内置/`mcdr.`/`atlas.`，进程内最多 256 个；单回调 ≤32、单轮 ≤64；`cmd` 不派发；仍**不支持**事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷；跨服桥接事件 `atlas.bridge_message` 仍单独存在。
 - **无异步/线程/后台任务**：回调是同步的，长任务会消耗 fuel/epoch 配额；定时任务支持一次性与周期（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`，由控制循环 `tick` 驱动；无异步/后台线程，`cmd` 不轮询）。
 - **玩家观察/文件通道**：插件可查询**快照**（`online_players` 名称数组、`server_status` 的 running/pid/人数；无 UUID/玩家处置）；`player.observe@1` 仍是模块协议而非插件 host API；有插件私有 KV（`store_*`，`data/<id>/store.json`）；无任意文件系统/HTTP API，无跨插件共享存储（跨服消息由节点经 `atlas.bridge_message` 转发给插件）。
 - **配置**：标量接口只读标量；对象/数组通过 `config_get_json`/`config_set_json`（JSON 子集，≤64 KiB、≤32 层）与 `config_remove`；manifest `config:` 仍只允许标量/嵌套映射、不允许 `null`；无浮点专用 typed API（JSON 可表达）。
 - **`server.write` / `permission_set` 为异步队列**：由控制循环在下一次 tick/命令处理时落盘/写入；`cmd` 中无服务端（`server_write` 失败提示）、`permission_set` 直接落盘；不提供事务/回滚。
 - **命令系统**：内置根为 `!!atlas`，旧根 `!!MCDR` 已停用（默认无兼容开关）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、非空、无空白/控制字符；名称 `[a-z][a-z0-9_]*`）；保留命名空间 `!!atlas*`、旧根 `!!MCDR`（不分大小写）、`!!help`；`!!` 前缀下其它内置顶层名不再保留；`!!help` 不按调用者权限过滤，并附带失败摘要（`插件命令注册/执行失败：N 条`/`最近命令失败：...`，完整详情看 `plugin info`）；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；`@`/`!!` 之外的未知前缀仅当已注册非字母数字前缀或触发词命中时才给未知命令提示（其余控制台输入转发服务端）。
-- **事件缺口**：生命周期事件（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`）已派发；仍缺自定义事件注册/派发（仅 `atlas.bridge_message`）、事件修改/全局取消、插件生命周期 gate 之外的事件结构扩展；阻塞型事件走 gate（`atlas_on_gate` 仅 `run` 组合 gate 裁决，不进入 `atlas_on_event`）；`info.player` 当前通常为空；非 `vanilla` handler 下不解析玩家进出/启动完成；`atlas.event_cancel` 仅阻止后续插件，不撤销已执行监听器/模块上报。
+- **事件缺口**：生命周期事件与自定义事件（`register_event`/`emit_event`）已支持；仍缺事件修改/全局取消（当前 `event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、插件生命周期 gate 之外的事件结构扩展；阻塞型事件走 gate（`atlas_on_gate` 仅 `run` 组合 gate 裁决，不进入 `atlas_on_event`）；`info.player` 当前通常为空；非 `vanilla` handler 下不解析玩家进出/启动完成；`atlas.event_cancel` 仅阻止后续插件，不撤销已执行监听器/模块上报。
 - **失败策略**：仅按连续事件失败次数（默认 3）自动禁用；无时间窗/退避/自动恢复；命令/任务/裁决失败不自动禁用；失败记录持久化已支持（≤200 条，无时间戳/查询 API，`historical_failure_count` 区分历史）。
 - **签名**：本地静态信任根与吊销列表；无在线拉取/缓存、证书链/时间戳、独立签名密钥库与轮换；默认策略 `warn` 待定稿；`.atlas` 包格式/签名字段为原型。
 - **Python 插件**：不支持（`atlas-python-compat` 骨架）。
@@ -1037,6 +1043,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/p1_features.rs` | P1 ABI 集成测试（3 个）：周期任务与取消、运行时快照+事件时间、生命周期事件 |
 | `crates/atlas-plugin/tests/fixtures/p2_store.wat` | P2 KV 存储夹具（`!!show`/`!!del`；on_load 缺失补齐；CRUD/删除/持久化） |
 | `crates/atlas-plugin/tests/p2_features.rs` | P2 ABI 集成测试（2 个）：KV CRUD+持久化、缺权限拒绝 |
+| `crates/atlas-plugin/tests/fixtures/{p3_events,p3_events_bad}.wat` | P3 自定义事件夹具（注册/派发；非法名/未注册/缺权限） |
+| `crates/atlas-plugin/tests/p3_features.rs` | P3 ABI 集成测试（3 个）：注册/派发/送达、非法名与未注册、缺权限拒绝 |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |
 | `spike/rust-plugin/` | Rust + SDK 示例插件与 harness（含 trap/重载/配置验证） |
 | `docs/USAGE.md` §5 / §11 | 插件使用速查（安装、签名策略、生命周期表）/ 命令系统迁移说明 |

@@ -206,11 +206,21 @@ pub struct ListenerError {
 }
 
 /// 事件总线。
+///
+/// - `listeners`：按事件名的定向监听器（内置事件、Atlas 自有事件与显式注册的自定义事件）；
+/// - `fallback_listeners`：**自定义事件兜底监听器**——仅对非内置、非 Atlas 自有的事件（即自定义事件）
+///   生效，与同事件的定向监听器一起按优先级/注册顺序执行；内置事件不会触发兜底监听器（避免重复分发）。
 #[derive(Default)]
 pub struct EventBus {
     listeners: HashMap<String, Vec<ListenerEntry>>,
+    fallback_listeners: Vec<ListenerEntry>,
     next_id: u64,
     errors: Vec<ListenerError>,
+}
+
+/// 是否为自定义事件（非内置事件、非 Atlas 自有事件）。
+fn is_custom_event(name: &str) -> bool {
+    !events::is_builtin(name) && !events::ATLAS_EVENTS.contains(&name)
 }
 
 impl EventBus {
@@ -243,7 +253,26 @@ impl EventBus {
         Ok(id)
     }
 
-    /// 注销单个监听器。
+    /// 注册自定义事件兜底监听器（仅对非内置/非 Atlas 自有事件生效；如插件的自定义事件转发器）。
+    /// `priority` 缺省 1000；`owner` 用于按 owner 批量注销。返回监听器 ID。
+    pub fn register_fallback(
+        &mut self,
+        priority: Option<i32>,
+        owner: Option<&str>,
+        handler: Handler,
+    ) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.fallback_listeners.push(ListenerEntry {
+            id,
+            priority: priority.unwrap_or(1000),
+            owner: owner.map(str::to_owned),
+            handler,
+        });
+        id
+    }
+
+    /// 注销单个监听器（含兜底监听器）。
     pub fn unregister(&mut self, listener_id: u64) -> bool {
         let mut removed = false;
         for entries in self.listeners.values_mut() {
@@ -253,10 +282,15 @@ impl EventBus {
                 removed = true;
             }
         }
+        let before = self.fallback_listeners.len();
+        self.fallback_listeners.retain(|e| e.id != listener_id);
+        if self.fallback_listeners.len() != before {
+            removed = true;
+        }
         removed
     }
 
-    /// 注销某个 owner（插件）的全部监听器，返回注销数量（FR-HOST-03 预留）。
+    /// 注销某个 owner（插件）的全部监听器（含兜底监听器），返回注销数量（FR-HOST-03 预留）。
     pub fn unregister_owner(&mut self, owner: &str) -> usize {
         let mut removed = 0;
         for entries in self.listeners.values_mut() {
@@ -264,20 +298,33 @@ impl EventBus {
             entries.retain(|e| e.owner.as_deref() != Some(owner));
             removed += before - entries.len();
         }
+        let before = self.fallback_listeners.len();
+        self.fallback_listeners
+            .retain(|e| e.owner.as_deref() != Some(owner));
+        removed += before - self.fallback_listeners.len();
         removed
     }
 
+    /// 某事件的监听器数（自定义事件含兜底监听器）。
     pub fn listener_count(&self, event: &str) -> usize {
-        self.listeners.get(event).map_or(0, Vec::len)
+        let named = self.listeners.get(event).map_or(0, Vec::len);
+        if is_custom_event(event) {
+            named + self.fallback_listeners.len()
+        } else {
+            named
+        }
     }
 
-    /// 某事件监听器的执行顺序（按优先级升序、同优先级按注册先后）。
+    /// 某事件监听器的执行顺序（按优先级升序、同优先级按注册先后；自定义事件含兜底监听器）。
     pub fn listener_ids(&self, event: &str) -> Vec<u64> {
         let mut entries: Vec<&ListenerEntry> = self
             .listeners
             .get(event)
             .map(|v| v.iter().collect())
             .unwrap_or_default();
+        if is_custom_event(event) {
+            entries.extend(self.fallback_listeners.iter());
+        }
         entries.sort_by_key(|e| (e.priority, e.id));
         entries.iter().map(|e| e.id).collect()
     }
@@ -290,10 +337,20 @@ impl EventBus {
         let mut report = DispatchReport::default();
         let mut local_errors = Vec::new();
         {
-            let Some(entries) = self.listeners.get(&event.name) else {
-                return report;
+            let named = self
+                .listeners
+                .get(&event.name)
+                .map(|entries| entries.as_slice())
+                .unwrap_or(&[]);
+            let fallbacks: &[ListenerEntry] = if is_custom_event(&event.name) {
+                &self.fallback_listeners
+            } else {
+                &[]
             };
-            let mut ordered: Vec<&ListenerEntry> = entries.iter().collect();
+            if named.is_empty() && fallbacks.is_empty() {
+                return report;
+            }
+            let mut ordered: Vec<&ListenerEntry> = named.iter().chain(fallbacks.iter()).collect();
             ordered.sort_by_key(|e| (e.priority, e.id));
             for entry in ordered {
                 report.delivered += 1;

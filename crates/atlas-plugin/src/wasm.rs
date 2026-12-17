@@ -52,6 +52,9 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P3 新增（详见 USAGE §5.3.2/§11.6）：`register_event(name) -> i32`（注册自定义事件名，需 `event.listen`）、
+//!   `emit_event(name, payload) -> i32`（派发自定义事件，需 `event.listen`；payload ≤8192 字节；单回调 ≤32 条）；
+//!   事件名 1–64 字节 `[A-Za-z0-9_.:-]`，不得为内置 `mcdr.*` 或保留前缀 `mcdr.`/`atlas.`；未注册即派发记 `event` 失败；
 //! - P2 新增（详见 USAGE §5.3.2/§11.5）：`store_get_json` / `store_set_json` / `store_delete` / `store_keys`
 //!   （插件私有 KV 存储 `<data_dir>/<plugin_id>/store.json`；需 `storage.read`/`storage.write`；≤256 键、
 //!   单值 ≤64 KiB、总量 ≤1 MiB；错误码 `-1` 缺失、`-2` 参数/JSON 非法、`-3` 权限、`-4` 存储不可用、`-5` 配额超限）；
@@ -95,8 +98,9 @@ use wasmtime::{
 
 use crate::command_args;
 use crate::host::{
-    CancelledTask, CapabilityViolation, CommandArgsUpdate, CommandRegistration, PluginLogLine,
-    PluginRuntime, RuntimeSnapshot, ScheduledTask, SubscriptionUpdate,
+    CancelledTask, CapabilityViolation, CommandArgsUpdate, CommandRegistration,
+    CustomEventRegistration, EmittedEvent, PluginLogLine, PluginRuntime, RuntimeSnapshot,
+    ScheduledTask, SubscriptionUpdate,
 };
 use crate::manifest::{PluginError, PluginManifest};
 
@@ -223,6 +227,10 @@ struct WasmState {
     cancelled_tasks: Vec<i32>,
     /// 当前事件回调中是否调用了 `atlas.event_cancel`。
     event_cancelled: bool,
+    /// `atlas.register_event` 暂存的自定义事件名。
+    custom_event_registrations: Vec<String>,
+    /// `atlas.emit_event` 暂存的自定义事件 `(name, payload)`。
+    emitted_events: Vec<(String, String)>,
     /// 当前事件回调的宿主接收时间（Unix 毫秒；`atlas.event_time_ms` 用；不在事件回调中为 0）。
     event_time_ms: i64,
     /// 节点运行时快照（`atlas.server_status` / `atlas.online_players`；由控制循环同步）。
@@ -613,6 +621,8 @@ struct SideEffects {
     permission_updates: Vec<(String, u8)>,
     scheduled_tasks: Vec<(i32, i64, String, bool)>,
     cancelled_tasks: Vec<i32>,
+    custom_event_registrations: Vec<String>,
+    emitted_events: Vec<(String, String)>,
 }
 
 fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
@@ -627,6 +637,8 @@ fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
         permission_updates: std::mem::take(&mut state.permission_updates),
         scheduled_tasks: std::mem::take(&mut state.scheduled_tasks),
         cancelled_tasks: std::mem::take(&mut state.cancelled_tasks),
+        custom_event_registrations: std::mem::take(&mut state.custom_event_registrations),
+        emitted_events: std::mem::take(&mut state.emitted_events),
     }
 }
 
@@ -697,6 +709,15 @@ fn write_json_out(
         return -2;
     }
     len.min(i32::MAX as usize) as i32
+}
+
+/// 自定义事件名基础校验（1–64 字节 `[A-Za-z0-9_.:-]`；保留前缀/内置冲突由宿主校验并记 `event` 失败）。
+fn validate_plugin_event_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
 }
 
 fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
@@ -1689,6 +1710,65 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 store_keys", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "register_event",
+            |mut caller: Caller<'_, WasmState>, name_ptr: i32, name_len: i32| -> i32 {
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                if !validate_plugin_event_name(&name) {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "event.listen") {
+                    state.violations.push(("event.listen", "register_event"));
+                    return -3;
+                }
+                if state.custom_event_registrations.len() >= 32 {
+                    return -2;
+                }
+                state.custom_event_registrations.push(name);
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 register_event", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "emit_event",
+            |mut caller: Caller<'_, WasmState>,
+             name_ptr: i32,
+             name_len: i32,
+             payload_ptr: i32,
+             payload_len: i32|
+             -> i32 {
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                if !validate_plugin_event_name(&name) {
+                    return -2;
+                }
+                let Some(payload) = read_guest_string(&mut caller, payload_ptr, payload_len) else {
+                    return -2;
+                };
+                if payload.len() > 8192 {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "event.listen") {
+                    state.violations.push(("event.listen", "emit_event"));
+                    return -3;
+                }
+                if state.emitted_events.len() >= 32 {
+                    return -2;
+                }
+                state.emitted_events.push((name, payload));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 emit_event", error))?;
     Ok(linker)
 }
 
@@ -1744,6 +1824,8 @@ pub struct WasmRuntime {
     pending_scheduled_tasks: Vec<ScheduledTask>,
     pending_cancelled_tasks: Vec<CancelledTask>,
     pending_cancelled_events: Vec<(String, String)>,
+    pending_custom_event_registrations: Vec<CustomEventRegistration>,
+    pending_emitted_events: Vec<EmittedEvent>,
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     permission_file: Option<PermissionFile>,
@@ -1783,6 +1865,8 @@ impl WasmRuntime {
             pending_scheduled_tasks: Vec::new(),
             pending_cancelled_tasks: Vec::new(),
             pending_cancelled_events: Vec::new(),
+            pending_custom_event_registrations: Vec::new(),
+            pending_emitted_events: Vec::new(),
             config_dir: None,
             data_dir: None,
             permission_file: None,
@@ -1874,6 +1958,20 @@ impl WasmRuntime {
                 task_id,
             });
         }
+        for name in effects.custom_event_registrations {
+            self.pending_custom_event_registrations
+                .push(CustomEventRegistration {
+                    plugin_id: plugin_id.to_owned(),
+                    name,
+                });
+        }
+        for (name, payload) in effects.emitted_events {
+            self.pending_emitted_events.push(EmittedEvent {
+                plugin_id: plugin_id.to_owned(),
+                name,
+                payload,
+            });
+        }
     }
 
     /// 收集本次回调的全部副作用（日志/命令注册/参数规格/权限违规/订阅/服务端写入/权限修改/定时任务/
@@ -1932,6 +2030,8 @@ impl WasmRuntime {
             scheduled_tasks: Vec::new(),
             cancelled_tasks: Vec::new(),
             event_cancelled: false,
+            custom_event_registrations: Vec::new(),
+            emitted_events: Vec::new(),
             event_time_ms: 0,
             runtime_snapshot: self.runtime_snapshot.clone(),
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
@@ -2246,6 +2346,14 @@ impl PluginRuntime for WasmRuntime {
 
     fn take_cancelled_events(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.pending_cancelled_events)
+    }
+
+    fn take_custom_event_registrations(&mut self) -> Vec<CustomEventRegistration> {
+        std::mem::take(&mut self.pending_custom_event_registrations)
+    }
+
+    fn take_emitted_events(&mut self) -> Vec<EmittedEvent> {
+        std::mem::take(&mut self.pending_emitted_events)
     }
 
     fn on_complete(

@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel` + `atlas_on_gate!`（`gate.decide`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel` + `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -313,6 +313,11 @@ mod abi {
         pub fn store_delete(key_ptr: i32, key_len: i32) -> i32;
         /// 列出插件私有 KV 键（JSON 数组，按名排序；需 `storage.read`）；写入 `out` 并返回长度。
         pub fn store_keys(out_ptr: i32, out_len: i32) -> i32;
+        /// 注册自定义事件名（需 `event.listen`）；`0` 已入队、`-2` 名称非法、`-3` 权限不足。
+        pub fn register_event(name_ptr: i32, name_len: i32) -> i32;
+        /// 派发自定义事件（需 `event.listen`；须先注册；payload 文本 ≤8192 字节）；
+        /// `0` 已入队、`-2` 参数/数量超限、`-3` 权限不足。
+        pub fn emit_event(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32) -> i32;
     }
 }
 
@@ -618,6 +623,25 @@ mod wasm_api {
         read_field(0, 0, |_, _, out_ptr, out_len| unsafe {
             abi::store_keys(out_ptr, out_len)
         })
+    }
+
+    /// 注册自定义事件名（需 `event.listen`；名称 1–64 字节 `[A-Za-z0-9_.:-]`，不得为内置/`mcdr.*`/`atlas.*`）。
+    /// 返回 `0` 已入队；`-2` 名称非法；`-3` 权限不足。
+    pub fn register_event(name: &str) -> i32 {
+        unsafe { abi::register_event(name.as_ptr() as i32, name.len() as i32) }
+    }
+
+    /// 派发自定义事件（需 `event.listen`；须已注册；payload 文本 ≤8192 字节）。
+    /// 返回 `0` 已入队；`-2` 参数非法/单回调数量超限；`-3` 权限不足。
+    pub fn emit_event(name: &str, payload: &str) -> i32 {
+        unsafe {
+            abi::emit_event(
+                name.as_ptr() as i32,
+                name.len() as i32,
+                payload.as_ptr() as i32,
+                payload.len().min(i32::MAX as usize) as i32,
+            )
+        }
     }
 
     /// 向服务端控制台写入一行（需 `server.write`）；`0` 已入队。

@@ -231,6 +231,10 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             return 1;
         }
     }
+    // 自定义事件打印兜底（非内置/非 Atlas 自有事件，如插件 `atlas.emit_event` 派发的事件）。
+    runtime
+        .bus
+        .register_fallback(None, Some("atlas-cli"), Arc::clone(&printer));
 
     // 插件宿主（wasmtime 执行器：真实执行 WASM 插件）；启动时加载所有未禁用插件，
     // 并把全部内置事件经事件总线转发给已加载插件（owner = atlas.plugins，优先级 2000）。
@@ -1419,6 +1423,14 @@ fn cmd_builtin(args: &[String]) -> i32 {
         eprintln!(
             "atlas-cli cmd: 插件 `{}` 请求写服务端失败：`cmd` 不运行服务端（`{}`）",
             write.plugin_id, write.line
+        );
+    }
+    for event in plugin_host.take_emitted_events() {
+        eprintln!(
+            "atlas-cli cmd: 插件 `{}` 派发自定义事件 `{}` 在 cmd 中不派发（仅 run；payload 长度 {}）",
+            event.plugin_id,
+            event.name,
+            event.payload.len()
         );
     }
     match outcome {

@@ -208,3 +208,48 @@ fn builtin_event_table_is_complete() {
     }
     assert!(!events::is_builtin("myplugin.event"));
 }
+
+#[test]
+fn fallback_listeners_receive_only_custom_events() {
+    let mut bus = EventBus::new();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    bus.register(
+        events::GENERAL_INFO,
+        Some(1000),
+        Some("named"),
+        rec(&log, 1),
+    )
+    .unwrap();
+    bus.register_fallback(Some(2000), Some("fallback"), rec(&log, 2));
+
+    // 内置事件：只触发定向监听器（兜底不参与，避免重复分发）。
+    bus.dispatch(&Event::new(events::GENERAL_INFO, EventPayload::None));
+    assert_eq!(*log.lock().unwrap(), vec![1]);
+    assert_eq!(bus.listener_count(events::GENERAL_INFO), 1);
+    assert_eq!(bus.listener_ids(events::GENERAL_INFO).len(), 1);
+
+    // 自定义事件：定向监听器（1500）+ 兜底（2000）都触发；无定向监听器时只触发兜底。
+    log.lock().unwrap().clear();
+    let custom = Event::custom("demo:hello", EventPayload::Text("hi".to_owned())).unwrap();
+    bus.register("demo:hello", Some(1500), Some("named"), rec(&log, 3))
+        .unwrap();
+    bus.dispatch(&custom);
+    assert_eq!(*log.lock().unwrap(), vec![3, 2]);
+    assert_eq!(bus.listener_count("demo:hello"), 2);
+    assert_eq!(bus.listener_ids("demo:hello").len(), 2);
+
+    log.lock().unwrap().clear();
+    let other = Event::custom("demo:other", EventPayload::None).unwrap();
+    bus.dispatch(&other);
+    assert_eq!(*log.lock().unwrap(), vec![2]);
+    assert_eq!(bus.listener_count("demo:other"), 1);
+
+    // 按 owner 注销同时移除定向与兜底监听器。
+    assert_eq!(bus.unregister_owner("named"), 2);
+    assert_eq!(bus.unregister_owner("fallback"), 1);
+    assert_eq!(bus.listener_count("demo:hello"), 0);
+    log.lock().unwrap().clear();
+    bus.dispatch(&custom);
+    bus.dispatch(&other);
+    assert!(log.lock().unwrap().is_empty());
+}

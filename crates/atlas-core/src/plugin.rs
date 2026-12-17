@@ -64,6 +64,14 @@ pub struct PluginPermissionUpdate {
     pub level: u8,
 }
 
+/// 插件通过 `atlas.emit_event` 排队的自定义事件（控制循环负责经事件总线派发）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginEmittedEvent {
+    pub plugin_id: String,
+    pub name: String,
+    pub payload: String,
+}
+
 /// 插件控制入口（`atlas-plugin::PluginHost` 实现；测试可用替身）。
 pub trait PluginControl {
     /// `!!atlas plugin list`。
@@ -159,6 +167,12 @@ pub trait PluginControl {
     /// 取走被插件取消的后续事件分发记录 `(plugin_id, event_name)`（`atlas.event_cancel`）。
     /// 默认空实现；`atlas-plugin::PluginHost` 提供实现。
     fn plugin_take_cancelled_events(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// 取走插件经 `atlas.emit_event` 排队的自定义事件（仅已注册事件；未注册者记 `event` 失败）。
+    /// 控制循环负责经事件总线派发；默认空实现；`atlas-plugin::PluginHost` 提供实现。
+    fn plugin_take_emitted_events(&mut self) -> Vec<PluginEmittedEvent> {
         Vec::new()
     }
 }

@@ -352,6 +352,39 @@ impl NodeController {
                 "[MCDR] 插件 `{plugin_id}` 取消了事件 `{event}` 的后续插件分发"
             ));
         }
+        // 自定义事件（`atlas.emit_event`）：经事件总线派发（插件兜底转发 + CLI 打印 + 订阅过滤）；
+        // 单轮最多派发 64 条，避免插件事件互相触发形成无限循环。
+        let mut dispatched = 0usize;
+        loop {
+            let emitted = self
+                .plugins
+                .as_deref_mut()
+                .map(|plugins| plugins.plugin_take_emitted_events())
+                .unwrap_or_default();
+            if emitted.is_empty() {
+                break;
+            }
+            let mut truncated = false;
+            for event in emitted {
+                if dispatched >= 64 {
+                    truncated = true;
+                    break;
+                }
+                let bus_event = Event::new(event.name.clone(), EventPayload::Text(event.payload));
+                let report = self.runtime.bus.dispatch(&bus_event);
+                if report.failed > 0 {
+                    messages.push(format!(
+                        "[MCDR] 自定义事件 `{}` 有 {} 个监听器异常",
+                        event.name, report.failed
+                    ));
+                }
+                dispatched += 1;
+            }
+            if truncated || dispatched >= 64 {
+                messages.push("[MCDR] 自定义事件派发超过单轮上限 64，其余已丢弃".to_owned());
+                break;
+            }
+        }
         messages
     }
 

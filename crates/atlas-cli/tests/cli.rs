@@ -4166,3 +4166,94 @@ fn cmd_creates_plugin_kv_store_under_data_dir() {
     assert!(text.contains(r#""s":"hi""#), "store={text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn p3_events_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/p3_events.wat"
+    ))
+    .expect("valid p3_events WAT")
+}
+
+fn event_logger_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/event_logger.wat"
+    ))
+    .expect("valid event_logger WAT")
+}
+
+#[test]
+fn run_custom_events_dispatch_through_bus() {
+    let run_dir = temp_dir("p3-events-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &run_dir,
+        "emitter",
+        "1.0.0",
+        &[],
+        &["command.register", "event.listen"],
+        &p3_events_plugin_wasm(),
+    );
+    write_dev_plugin_with_permissions(
+        &run_dir,
+        "obs",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &event_logger_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!go\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 命令回复；自定义事件经总线兜底打印 `[event]` 并送达观察者插件（payload 文本 `text:hi`）。
+    assert!(stdout.contains("[MCDR] emitted"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[event] demo:hello | hi"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[plugin:obs] demo:hello"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("[plugin:obs] text:hi"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[plugin:obs] event-time-ok"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}

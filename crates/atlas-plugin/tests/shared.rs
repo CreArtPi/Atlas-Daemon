@@ -173,25 +173,34 @@ fn shared_host_forwards_builtin_bus_events_after_builtin_listeners() {
         "{info:?}"
     );
 
-    // 任意自定义事件（未在 ATLAS_EVENTS 登记的）当前没有统一转发入口：不触达插件；
-    // 跨服消息桥接事件 `atlas.bridge_message` 已登记在 ATLAS_EVENTS，会转发。
+    // 自定义事件（非内置/非 Atlas 自有）经兜底转发器送达插件（与定向监听器一起按优先级执行）。
     state.lock().unwrap().calls.clear();
-    let custom = Event::custom("my.custom.event", EventPayload::None).unwrap();
+    let custom =
+        Event::custom("my.custom.event", EventPayload::Text("payload".to_owned())).unwrap();
     let report = bus.dispatch(&custom);
-    assert_eq!(report.delivered, 0);
-    assert!(state.lock().unwrap().calls.is_empty());
+    assert_eq!(report.delivered, 1);
+    assert_eq!(
+        state.lock().unwrap().calls,
+        vec!["event:base:my.custom.event", "event:app:my.custom.event"]
+    );
 
-    // 按 owner 整体注销转发器（FR-HOST-03 预留）：仅剩普通监听器。
+    // 按 owner 整体注销转发器（含自定义事件兜底转发器）：仅剩普通监听器。
     assert_eq!(
         bus.unregister_owner(PLUGIN_LISTENER_OWNER),
-        events::ALL.len() + events::ATLAS_EVENTS.len()
+        events::ALL.len() + events::ATLAS_EVENTS.len() + 1
     );
+    state.lock().unwrap().calls.clear();
     let report = bus.dispatch(&general_info("after detach"));
     assert_eq!(report.delivered, 1);
     assert_eq!(
         state.lock().unwrap().calls,
         vec!["normal:mcdr.general_info"]
     );
+    // 注销后自定义事件不再触达插件（兜底转发器已移除）。
+    state.lock().unwrap().calls.clear();
+    let report = bus.dispatch(&custom);
+    assert_eq!(report.delivered, 0);
+    assert!(state.lock().unwrap().calls.is_empty());
 
     // 优先级常量与注册使用的一致（2000 > 默认 1000）。
     assert_eq!(PLUGIN_LISTENER_PRIORITY, 2000);

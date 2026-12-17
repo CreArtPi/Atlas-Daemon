@@ -10,7 +10,7 @@
 //! - 事件分发 `dispatch_event` 逐个调用已加载插件，单个插件失败只记录并继续（FR-PLG-06/07 的宿主边界）；
 //! - 禁用/启用通过文件重命名实现（`.atlas` ↔ `.atlas.disabled`，目录 `<name>` ↔ `<name>.disabled`）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -18,8 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use atlas_core::event::{events, Event, EventPayload};
 use atlas_core::permission::{PermissionFile, PermissionLevel};
 use atlas_core::plugin::{
-    PluginCommandInfo, PluginControl, PluginControlOutcome, PluginPermissionUpdate,
-    PluginServerWrite,
+    PluginCommandInfo, PluginControl, PluginControlOutcome, PluginEmittedEvent,
+    PluginPermissionUpdate, PluginServerWrite,
 };
 
 use crate::command_args::{self, ArgSpec};
@@ -140,6 +140,14 @@ pub trait PluginRuntime: Send {
     fn take_cancelled_events(&mut self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// 取走执行器排队的自定义事件注册（`atlas.register_event`）；默认空实现。
+    fn take_custom_event_registrations(&mut self) -> Vec<CustomEventRegistration> {
+        Vec::new()
+    }
+    /// 取走执行器排队的自定义事件派发（`atlas.emit_event`）；默认空实现。
+    fn take_emitted_events(&mut self) -> Vec<EmittedEvent> {
+        Vec::new()
+    }
 }
 
 /// 执行器报告的插件命令注册（`atlas.register_command*`；由宿主校验 manifest 权限、前缀/名称与
@@ -174,6 +182,21 @@ pub struct CommandArgsUpdate {
 
 /// 执行器报告的能力违规：插件调用了 manifest 未声明的能力（FR-PLG-11）。
 ///
+/// 执行器上报的自定义事件注册（`atlas.register_event`；宿主校验后登记）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomEventRegistration {
+    pub plugin_id: String,
+    pub name: String,
+}
+
+/// 执行器上报的自定义事件派发（`atlas.emit_event`；宿主校验已注册后交控制循环经事件总线派发）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedEvent {
+    pub plugin_id: String,
+    pub name: String,
+    pub payload: String,
+}
+
 /// 执行器报告的定时任务（`atlas.schedule`；宿主按到达时间触发 `atlas_on_timer`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduledTask {
@@ -533,6 +556,31 @@ fn scan(plugin_dirs: &[PathBuf]) -> Vec<InstalledEntry> {
 const MAX_PERSISTED_FAILURES: usize = 200;
 /// 单插件待触发定时任务上限（`atlas.schedule`）。
 const MAX_PENDING_TIMERS_PER_PLUGIN: usize = 64;
+/// 自定义事件名上限（进程内，`atlas.register_event`）。
+const MAX_CUSTOM_EVENTS: usize = 256;
+
+/// 校验自定义事件名（`atlas.register_event` / `emit_event`）：1–64 字节 `[A-Za-z0-9_.:-]`；
+/// 不得为内置 `mcdr.*` 事件，也不得使用保留前缀 `mcdr.` / `atlas.`。
+fn validate_custom_event_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err("名称长度必须为 1–64 字节".to_owned());
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|ch| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':')))
+    {
+        return Err(format!(
+            "含非法字符 `{bad}`（仅允许字母、数字与 `_ - . :`）"
+        ));
+    }
+    if events::is_builtin(name) {
+        return Err("不得与内置 `mcdr.*` 事件同名".to_owned());
+    }
+    if name.starts_with("mcdr.") || name.starts_with("atlas.") {
+        return Err("不得使用保留前缀 `mcdr.` / `atlas.`".to_owned());
+    }
+    Ok(())
+}
 
 /// 当前 Unix 毫秒（`atlas.now_ms` 与定时任务时钟）。
 fn unix_now_ms() -> u64 {
@@ -629,6 +677,8 @@ pub struct PluginHost {
     historical_failures: usize,
     /// 待触发定时任务（`atlas.schedule`）。
     timers: Vec<PluginTimer>,
+    /// 已注册的自定义事件名（`atlas.register_event`；进程内有效）。
+    custom_events: BTreeSet<String>,
     /// 被插件取消的后续事件分发记录（`atlas.event_cancel`；待控制循环取走）。
     cancelled_events: Vec<(String, String)>,
     /// 最近一次已知时钟（毫秒；`poll_timers` 更新，用于计算 `atlas.schedule` 到期时间）。
@@ -651,6 +701,7 @@ impl PluginHost {
             failure_store: None,
             historical_failures: 0,
             timers: Vec::new(),
+            custom_events: BTreeSet::new(),
             cancelled_events: Vec::new(),
             now_ms: unix_now_ms(),
         }
@@ -827,6 +878,69 @@ impl PluginHost {
             );
         }
         self.sync_tasks();
+        self.sync_custom_events();
+    }
+
+    /// 处理执行器上报的自定义事件注册（`atlas.register_event`），校验名称并登记（≤256 个）。
+    fn sync_custom_events(&mut self) {
+        for registration in self.runtime.take_custom_event_registrations() {
+            match validate_custom_event_name(&registration.name) {
+                Ok(()) => {
+                    if self.custom_events.len() >= MAX_CUSTOM_EVENTS
+                        && !self.custom_events.contains(&registration.name)
+                    {
+                        self.record_failure(
+                            &registration.plugin_id,
+                            "event",
+                            format!(
+                                "自定义事件数量已达上限 {MAX_CUSTOM_EVENTS}，注册 `{}` 被拒绝",
+                                registration.name
+                            ),
+                        );
+                    } else {
+                        self.custom_events.insert(registration.name);
+                    }
+                }
+                Err(reason) => self.record_failure(
+                    &registration.plugin_id,
+                    "event",
+                    format!("自定义事件注册被拒绝（`{}`）：{reason}", registration.name),
+                ),
+            }
+        }
+    }
+
+    /// 取走插件经 `atlas.emit_event` 排队的自定义事件（仅已注册事件；未注册/插件已卸载则丢弃并记失败）。
+    pub fn take_emitted_events(&mut self) -> Vec<PluginEmittedEvent> {
+        self.sync_custom_events();
+        let events = self.runtime.take_emitted_events();
+        let mut out = Vec::new();
+        for event in events {
+            if !self
+                .loaded
+                .iter()
+                .any(|plugin| plugin.id == event.plugin_id)
+            {
+                continue;
+            }
+            if !self.custom_events.contains(&event.name) {
+                self.record_failure(
+                    &event.plugin_id,
+                    "event",
+                    format!(
+                        "自定义事件 `{}` 未注册（先调用 `atlas.register_event`）",
+                        event.name
+                    ),
+                );
+                continue;
+            }
+            out.push(PluginEmittedEvent {
+                plugin_id: event.plugin_id,
+                name: event.name,
+                payload: event.payload,
+            });
+        }
+        out
     }
 
     /// 把执行器上报的 `atlas.schedule` / `atlas.cancel` 并入宿主定时任务表。
@@ -2371,5 +2485,9 @@ impl PluginControl for PluginHost {
 
     fn plugin_take_cancelled_events(&mut self) -> Vec<(String, String)> {
         self.take_cancelled_events()
+    }
+
+    fn plugin_take_emitted_events(&mut self) -> Vec<PluginEmittedEvent> {
+        self.take_emitted_events()
     }
 }

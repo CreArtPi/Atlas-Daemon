@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use atlas_core::event::{events, Event, EventBus, EventError, Handler};
 use atlas_core::plugin::{
-    PluginControl, PluginControlOutcome, PluginPermissionUpdate, PluginServerWrite,
+    PluginControl, PluginControlOutcome, PluginEmittedEvent, PluginPermissionUpdate,
+    PluginServerWrite,
 };
 
 use crate::host::{PluginFailure, PluginHost, RuntimeSnapshot};
@@ -75,6 +76,16 @@ impl SharedPluginHost {
                 handler,
             )?;
         }
+        // 自定义事件兜底转发器：非内置/非 Atlas 自有事件（插件 `atlas.emit_event` 等）经此送达插件。
+        let shared = self.clone();
+        let fallback: Handler = Arc::new(move |event: &Event| {
+            shared.dispatch_to_plugins(event);
+        });
+        bus.register_fallback(
+            Some(PLUGIN_LISTENER_PRIORITY),
+            Some(PLUGIN_LISTENER_OWNER),
+            fallback,
+        );
         Ok(names.len())
     }
 
@@ -184,5 +195,9 @@ impl PluginControl for SharedPluginHost {
 
     fn plugin_take_cancelled_events(&mut self) -> Vec<(String, String)> {
         self.lock().take_cancelled_events()
+    }
+
+    fn plugin_take_emitted_events(&mut self) -> Vec<PluginEmittedEvent> {
+        self.lock().take_emitted_events()
     }
 }
