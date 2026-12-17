@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event`/`emit_event_cbor` + `cbor_from_json`/`cbor_to_json` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`、`http_request_async`（HTTP/HTTPS（curl）；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`file_*_external`（沙箱外；`files.external`）、`player_info`（玩家名/UUID/在线；无权限）、`player_action`/`player_kick`/`player_ban`/`player_unban`（需 `player.manage`）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event`/`emit_event_cbor` + `cbor_from_json`/`cbor_to_json` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`、`http_request_async`（HTTP/HTTPS（curl）；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`file_*_external`（沙箱外；`files.external`）、`player_info`（玩家名/UUID/在线；无权限）、`player_action`/`player_kick`/`player_ban`/`player_unban`（需 `player.manage`）、`sysinfo`（系统信息；`system.read`）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -389,6 +389,8 @@ mod abi {
             body_ptr: i32,
             body_len: i32,
         ) -> i32;
+        /// 宿主系统信息 JSON（需 `system.read`；阻塞约 100ms 采样 CPU；写入 `out` 并返回长度）。
+        pub fn sysinfo(out_ptr: i32, out_len: i32) -> i32;
         /// JSON 子集 → CBOR（≤8192 字节；无权限；返回长度；`-2` 非法、`-6` 缓冲不足）。
         pub fn cbor_from_json(json_ptr: i32, json_len: i32, out_ptr: i32, out_len: i32) -> i32;
         /// CBOR → JSON 文本（≤8192 字节；无权限；返回长度；`-2` 非法/含 bytes、`-6` 缓冲不足）。
@@ -918,6 +920,15 @@ mod wasm_api {
                 body.len().min(i32::MAX as usize) as i32,
             )
         }
+    }
+
+    /// 宿主机系统信息 JSON（需 `system.read`；阻塞约 100ms 采样 CPU）：
+    /// `host`（hostname/os/os_version/kernel/distribution）、`cpu`（cores/global_usage_percent/brand）、
+    /// `memory`（total/used/available/swap 字节）、`uptime_seconds`、`load_average`、`processes`、`node`（pid/os/arch/version）。
+    pub fn sysinfo() -> Option<String> {
+        read_field(0, 0, |_, _, out_ptr, out_len| unsafe {
+            abi::sysinfo(out_ptr, out_len)
+        })
     }
 
     /// JSON 文本 → CBOR 字节（≤8192 字节；无权限；失败返回 `None`）。

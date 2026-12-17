@@ -52,6 +52,10 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P16 新增（详见 USAGE §5.3.2/§11.20）：系统信息 `sysinfo(out_ptr, out_len) -> i32`（需 `system.read`；
+//!   由宿主 `sysinfo` 0.31 采集：host/os/kernel/distribution、cpu（cores/global_usage_percent/brand，采样约 100ms）、
+//!   memory/swap、uptime_seconds、load_average、processes、node（pid/os/arch/version）；返回 JSON（≤64 KiB）；
+//!   阻塞约 100ms；CPU 占用为宿主节点进程所在机器的整体值，非游戏服务端进程单独统计）；
 //! - P15 新增（详见 USAGE §5.3.2/§11.19）：CBOR 结构化载荷——`cbor_from_json(json, out, out_len)` /
 //!   `cbor_to_json(cbor, out, out_len)`（JSON 子集 ↔ CBOR 结构；≤8192 字节；无权限；`-2` 非法、`-6` 缓冲不足）；
 //!   `emit_event_cbor(name, cbor)`（需 `event.listen`；校验 CBOR 合法；事件以 `EventPayload::Cbor` 派发；
@@ -1290,6 +1294,122 @@ fn external_file_list(allowed_roots: &[PathBuf], dir: &str) -> Result<String, i3
     Ok(crate::json::to_json(&value))
 }
 
+/// 采集宿主节点系统信息（`sysinfo` 0.31；`atlas.sysinfo`）：
+/// 主机名/OS/内核/发行版、CPU 核数与全局占用（采样约 100ms）、内存/交换分区、
+/// 运行时长、load average、进程数、节点进程信息。返回 `ConfigValue::Map`（输出为 JSON）。
+fn sysinfo_value() -> ConfigValue {
+    let mut system = sysinfo::System::new_all();
+    // CPU 使用率需要两次采样；阻塞约 100ms（文档已说明；无异步版本）。
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    system.refresh_cpu_usage();
+    let load = sysinfo::System::load_average();
+    let cpus = system.cpus();
+    let cpu_brand = cpus
+        .first()
+        .map(|cpu| cpu.brand().to_owned())
+        .unwrap_or_default();
+    ConfigValue::Map(vec![
+        (
+            "host".to_owned(),
+            ConfigValue::Map(vec![
+                (
+                    "hostname".to_owned(),
+                    ConfigValue::Str(sysinfo::System::host_name().unwrap_or_default()),
+                ),
+                (
+                    "os".to_owned(),
+                    ConfigValue::Str(sysinfo::System::long_os_version().unwrap_or_default()),
+                ),
+                (
+                    "os_version".to_owned(),
+                    ConfigValue::Str(sysinfo::System::os_version().unwrap_or_default()),
+                ),
+                (
+                    "kernel".to_owned(),
+                    ConfigValue::Str(sysinfo::System::kernel_version().unwrap_or_default()),
+                ),
+                (
+                    "distribution".to_owned(),
+                    ConfigValue::Str(sysinfo::System::distribution_id()),
+                ),
+            ]),
+        ),
+        (
+            "cpu".to_owned(),
+            ConfigValue::Map(vec![
+                ("cores".to_owned(), ConfigValue::Int(cpus.len() as i64)),
+                (
+                    "global_usage_percent".to_owned(),
+                    ConfigValue::Float(f64::from(system.global_cpu_usage())),
+                ),
+                ("brand".to_owned(), ConfigValue::Str(cpu_brand)),
+            ]),
+        ),
+        (
+            "memory".to_owned(),
+            ConfigValue::Map(vec![
+                (
+                    "total_bytes".to_owned(),
+                    ConfigValue::Int(system.total_memory() as i64),
+                ),
+                (
+                    "used_bytes".to_owned(),
+                    ConfigValue::Int(system.used_memory() as i64),
+                ),
+                (
+                    "available_bytes".to_owned(),
+                    ConfigValue::Int(system.available_memory() as i64),
+                ),
+                (
+                    "swap_total_bytes".to_owned(),
+                    ConfigValue::Int(system.total_swap() as i64),
+                ),
+                (
+                    "swap_used_bytes".to_owned(),
+                    ConfigValue::Int(system.used_swap() as i64),
+                ),
+            ]),
+        ),
+        (
+            "uptime_seconds".to_owned(),
+            ConfigValue::Int(sysinfo::System::uptime() as i64),
+        ),
+        (
+            "load_average".to_owned(),
+            ConfigValue::Map(vec![
+                ("one".to_owned(), ConfigValue::Float(load.one)),
+                ("five".to_owned(), ConfigValue::Float(load.five)),
+                ("fifteen".to_owned(), ConfigValue::Float(load.fifteen)),
+            ]),
+        ),
+        (
+            "processes".to_owned(),
+            ConfigValue::Int(system.processes().len() as i64),
+        ),
+        (
+            "node".to_owned(),
+            ConfigValue::Map(vec![
+                (
+                    "pid".to_owned(),
+                    ConfigValue::Int(i64::from(std::process::id())),
+                ),
+                (
+                    "os".to_owned(),
+                    ConfigValue::Str(std::env::consts::OS.to_owned()),
+                ),
+                (
+                    "arch".to_owned(),
+                    ConfigValue::Str(std::env::consts::ARCH.to_owned()),
+                ),
+                (
+                    "version".to_owned(),
+                    ConfigValue::Str(env!("CARGO_PKG_VERSION").to_owned()),
+                ),
+            ]),
+        ),
+    ])
+}
+
 /// 把配置值/JSON 写入 guest 输出缓冲（`server_status`/`online_players` 用；≤64 KiB）。
 fn write_json_out(
     caller: &mut Caller<'_, WasmState>,
@@ -1963,6 +2083,26 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 player_action", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "sysinfo",
+            |mut caller: Caller<'_, WasmState>, out_ptr: i32, out_len: i32| -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                {
+                    let state = caller.data_mut();
+                    if !state.permissions.iter().any(|p| p == "system.read") {
+                        state.violations.push(("system.read", "sysinfo"));
+                        return -3;
+                    }
+                }
+                let value = sysinfo_value();
+                write_json_out(&mut caller, &value, out_ptr, out_len)
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 sysinfo", error))?;
     linker
         .func_wrap(
             "atlas",

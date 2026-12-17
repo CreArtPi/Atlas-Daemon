@@ -5252,3 +5252,64 @@ fn run_cbor_custom_event_payload() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn p16_sysinfo_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/p16_sysinfo.wat"
+    ))
+    .expect("valid p16_sysinfo WAT")
+}
+
+#[test]
+fn run_sysinfo_host_api() {
+    let dir = temp_dir("p16-sysinfo-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "p16",
+        "1.0.0",
+        &[],
+        &["command.register", "system.read"],
+        &p16_sysinfo_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!sysinfo\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(900));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("[MCDR] {"), "stdout={stdout}");
+    assert!(stdout.contains("\"hostname\":"), "stdout={stdout}");
+    assert!(stdout.contains("\"uptime_seconds\":"), "stdout={stdout}");
+    assert!(stdout.contains("\"node\":"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -82,6 +82,7 @@
 | 后台异步 HTTP / HTTPS | ✅（P11/P12） | `http_request_async` → `atlas.http_response` 直接投递；`https://` 经系统 `curl` |
 | 沙箱外文件（允许根目录内） | ✅（P12） | `file_*_external`（需 `files.external`；`file_allowed_roots`） |
 | CBOR 结构化事件载荷 | ✅（P15） | `EventPayload::Cbor`；`cbor_from_json`/`cbor_to_json`/`emit_event_cbor`（`event.listen`） |
+| 系统信息（`sysinfo` 库） | ✅（P16） | `sysinfo`（需 `system.read`；宿主 `sysinfo` 0.31 采集；约 100ms 阻塞） |
 | 库插件热加载（仅 RPC） | ✅（P13） | 仅需 `atlas_on_load` + `atlas_on_rpc`；`reload_changed`/`reload` 后重新导出 |
 | 查询权限等级 | ✅ | `permission_level`（需 `permission.read`） |
 | 结构化事件字段 | ✅ | `event_field`（事件回调内） |
@@ -459,6 +460,7 @@ loads: 1
 | `files.write` | `file_write` / `file_delete` | ✅ 生效（同上；写配额 `-5`） |
 | `files.external` | `file_*_external` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规；不在 `file_allowed_roots` 返回 `-5`） |
 | `player.manage` | `player_action` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
+| `system.read` | `sysinfo` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `event.listen` | `emit_event_cbor`（另：`register_event`/`emit_event`/`event_cancel`/`event_set_*`） | ✅ 生效（缺权限 `-3` + `permission` 违规） |
 | `http.request` | `http_request` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规；主机不在允许列表 `-5`） |
 | `rpc.call` | `call_plugin` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
@@ -575,6 +577,7 @@ config:
 | 读沙箱文件 | `file_read(path) -> Option<Vec<u8>>` / `file_read_string(path)` | `file_read(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 返回长度；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4`（含 >1 MiB） |
 | 删沙箱文件 | `file_delete(path) -> i32` | `file_delete(path_ptr, path_len) -> i32` | `files.write` | 仅删文件；`0` 成功、`-1` 缺失、`-2` 路径/目录、`-3`、`-4` |
 | 列沙箱目录 | `file_list(dir) -> Option<String>` | `file_list(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 空路径=根；单层 ≤256 项；JSON `[{"name","type":"file"|"dir","size"}]` 按名排序；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4` |
+| 系统信息 | `sysinfo() -> Option<String>` | `sysinfo(out_ptr, out_len) -> i32` | `system.read` | 宿主系统 JSON：`host`/`cpu`/`memory`/`uptime_seconds`/`load_average`/`processes`/`node`；约 100ms 阻塞；≤64 KiB；`-2`/`-3`/`-4` |
 | 玩家处置 | `player_action(action, player, reason) -> i32` / `player_kick`/`player_ban`/`player_unban` | `player_action(action_ptr, action_len, player_ptr, player_len, reason_ptr, reason_len) -> i32` | `player.manage` | `kick`/`ban`/`unban`；玩家名 `[A-Za-z0-9_]{1,32}`；原因 ≤128 无控制字符；转成 `/kick`/`/ban`/`/pardon` 入服务端写队列；`0`/`-2`/`-3` |
 | 玩家信息 | `player_info(name) -> Option<String>` | `player_info(name_ptr, name_len, out_ptr, out_len) -> i32` | — | JSON `{"name","uuid","online"}`；无权限；名称 1–32 无空白/控制字符（否则 `-2`）；UUID/在线大小写不敏感；`cmd` 为默认快照 |
 | RPC 导出方法 | `rpc_export(method) -> i32` | `rpc_export(method_ptr, method_len) -> i32` | `rpc.export` | 方法名 1–64 `[A-Za-z0-9_.:-]`；≤64 方法/回调；`0` 入队、`-2` 非法、`-3` 权限；配合 `atlas_on_rpc(method_handle, payload_handle) -> i32`（`atlas.reply` 返回结果） |
@@ -846,6 +849,7 @@ let reply = format!("{}：你好，{target}", command.name);
 - **库插件（P13）**：插件至少导出 `atlas_on_event`/`atlas_on_command`/`atlas_on_rpc` 之一；库插件可只导出 `atlas_on_load` + `atlas_on_rpc`；参与 `dependencies` 加载；`reload_changed`/`reload`/`reloadall` 后 RPC 方法重新导出；无组件模型/共享内存。
 - **玩家处置（P14）**：`player_action`（`player.manage`；`kick`/`ban`/`unban`）校验玩家名/原因后转 `/kick`/`/ban`/`/pardon` 放入服务端写入队列（与 `server_write` 共用；服务端未运行回显失败）；`player_kick`/`player_ban`/`player_unban` 便捷封装；玩家权限用 `permission_level(player)`；不直接改权限/封禁数据。
 - **SDK 模板工程**：`examples/plugin-template/`（`Cargo.toml`、`manifest.yml`、`src/lib.rs`、`README.md`）；演示事件订阅、`!!hello` 命令、配置默认值与日志/回复；构建 `cargo build --release --target wasm32-unknown-unknown`；已用 `cargo check --manifest-path examples/plugin-template/Cargo.toml --target wasm32-unknown-unknown` 验证；修复 SDK `PermissionLevel::as_u8`。
+- **系统信息（P16）**：`sysinfo`（`system.read`；`sysinfo` 0.31.4 `system` 特性）返回 JSON：`host`（hostname/os/os_version/kernel/distribution）、`cpu`（cores/global_usage_percent/brand）、`memory`（total/used/available/swap 字节）、`uptime_seconds`、`load_average`（one/five/fifteen）、`processes`、`node`（pid/os/arch/version）；每次调用重新采集，CPU 占用约 100ms 二次采样（同步阻塞）；为宿主机器整体值（非服务端进程单独统计）；Windows `load_average` 通常为 0；无缓存/异步/磁盘/网络/GPU/逐进程明细；`run`/`cmd` 可用。
 - **CBOR 结构化载荷（P15）**：`EventPayload::Cbor`；`cbor_from_json`/`cbor_to_json`（JSON 子集 ↔ CBOR；≤8192；`-2`/`-6`；字节串/非文本映射键不能转 JSON）；`emit_event_cbor`（`event.listen`；须先 `register_event`；CBOR 合法；≤8192；与文本自定义事件合计 ≤32/回调、≤64/轮）；字段 `kind=cbor`/`cbor.hex`/`cbor.byte_length`、payload 文本 `cbor:<hex>`；CLI 打印 `[event] name | cbor:<hex>`；SDK 同步 `EventPayload::Cbor` 与包装；CBOR 模块位于 `atlas-core::cbor`（`atlas-link::cbor` re-export 兼容）。
 - 夹具与测试（P11–P13）：`crates/atlas-plugin/tests/p11_features.rs`（2：异步回复事件、缺权限）；`p12_features.rs`（2：外部文件读写列删、越界与缺权限）；`p13_features.rs`（2：库插件依赖加载、热重载更新 RPC）；夹具 `p13_lib.wat`/`p13_lib_v2.wat`/`p13_client.wat`；CLI e2e `run_async_http_delivers_response_event`、`run_library_plugin_rpc_and_hot_reload`。
 
@@ -1118,6 +1122,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/p9_features.rs` | P9 HTTP 客户端测试（2 个）：本地 HTTP 响应/请求头、缺权限与允许列表拒绝 |
 | `crates/atlas-plugin/tests/{p10_features,p11_features,p12_features,p13_features,p14_features,p15_features}.rs` | P10–P15 集成测试：RPC、异步 HTTP、沙箱外文件、库插件热重载、玩家处置、CBOR 载荷 |
 | `crates/atlas-plugin/tests/fixtures/{p15_cbor,p15_reader}.wat` | P15 夹具：CBOR 编解码+派发、CBOR 字段读取 |
+| `crates/atlas-plugin/tests/fixtures/p16_sysinfo.wat` | P16 夹具：`!!sysinfo` 调用 `atlas.sysinfo` 回复 JSON |
+| `crates/atlas-plugin/tests/p16_features.rs` | P16 集成测试（2 个）：系统信息 JSON 字段、缺权限拒绝 |
 | `examples/plugin-template/` | Rust SDK 最小插件模板（wasm32 构建；事件/命令/配置示例） |
 | `crates/atlas-plugin/tests/fixtures/{p13_lib,p13_lib_v2,p13_client}.wat` | P13 库插件夹具（仅 RPC 的库、v2、调用方） |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |

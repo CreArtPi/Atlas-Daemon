@@ -11,6 +11,7 @@ wasm-runtime = ["dep:wasmtime"]
 [dependencies]
 atlas-core = { path = "../atlas-core" }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+sysinfo = { version = "0.31.4", default-features = false, features = ["system"] }
 wasmtime = { version = "51.0.1", default-features = false, features = [
     "cranelift",
     "runtime",

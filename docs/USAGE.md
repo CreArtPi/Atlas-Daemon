@@ -280,8 +280,8 @@ config:                      # 可选：插件配置默认值（加载时合并�
   enabled: true
 ```
 
-可声明权限（当前清单，原型草案，共 18 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`files.read`、`files.write`、`files.external`、`http.request`、`rpc.call`、`rpc.export`、`player.manage`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
-- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`storage.read`/`storage.write`（插件私有 KV）、`files.read`/`files.write`（沙箱文件）、`files.external`（允许根目录内沙箱外文件）、`http.request`（允许列表内 HTTP/HTTPS/异步）、`rpc.call`/`rpc.export`（插件间 RPC）、`player.manage`（玩家处置）、`rpc.call`/`rpc.export`（插件间 RPC）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性/周期定时任务）、`gate.decide`（阻塞型事件裁决）。
+可声明权限（当前清单，原型草案，共 19 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`files.read`、`files.write`、`files.external`、`http.request`、`rpc.call`、`rpc.export`、`player.manage`、`system.read`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
+- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`storage.read`/`storage.write`（插件私有 KV）、`files.read`/`files.write`（沙箱文件）、`files.external`（允许根目录内沙箱外文件）、`http.request`（允许列表内 HTTP/HTTPS/异步）、`rpc.call`/`rpc.export`（插件间 RPC）、`player.manage`（玩家处置）、`system.read`（系统信息）、`rpc.call`/`rpc.export`（插件间 RPC）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性/周期定时任务）、`gate.decide`（阻塞型事件裁决）。
 - 事件回调需要 `event.listen`；注册命令需要 `command.register`（未声明时的注册会被拒绝并记录 `stage="command"` 失败）；配置 API 未声明对应权限时调用返回 `-3` 并记录 `stage="permission"` 违规（不自动禁用）。
 - 依赖不变量：已加载插件的依赖必须已加载且版本满足；`unload`/`disable` 遇已加载依赖者拒绝；缺失/版本不符/循环依赖明确报错。
 - `config`：可选的插件配置默认值映射（标量/嵌套映射；不能为 null）；加载插件时合并进 `config/<plugin_id>/config.yml`（只补缺失键，已有值保留并写回），随后 `atlas_on_load` 即可读到；未启用配置存储时跳过。
@@ -322,6 +322,7 @@ config:                      # 可选：插件配置默认值（加载时合并�
 | `config_remove(key_ptr, key_len) -> i32` | 删除配置键（需 `config.write`）；`0` 成功、`-1` 不存在、`-2` 键非法、`-3` 权限、`-4` 存储 |
 | `event_cancel() -> i32` | **全局取消**当前事件：停止后续插件与后续事件总线监听器（含 CLI 打印/日志采集等；需 `event.listen`；仅事件回调内有效）；`0` 成功、`-1` 不在事件回调、`-3` 权限不足 |
 | `event_set_payload(ptr, len) -> i32` | 事件回调内把**生效载荷**替换为 `Text`（`len=0` → `None`；≤8192 字节；需 `event.listen`）；后续插件/总线监听器通过 `effective_payload` 看到新载荷；`0` 成功、`-1` 不在事件回调、`-2` 超长、`-3` 权限不足 |
+| `sysinfo(out_ptr, out_len) -> i32` | 宿主系统信息 JSON（需 `system.read`；`sysinfo` 0.31 采集；≤64 KiB；`out_ptr=0` 只查长度）；`host`（hostname/os/os_version/kernel/distribution）、`cpu`（cores/global_usage_percent/brand，采样约 100ms 阻塞）、`memory`（total/used/available/swap 字节）、`uptime_seconds`、`load_average`（one/five/fifteen）、`processes`、`node`（pid/os/arch/version）；`-2` 参数、`-3` 权限、`-4` 输出超限 |
 | `cbor_from_json(json_ptr, json_len, out_ptr, out_len) -> i32` | JSON 子集 → CBOR 字节（无权限；≤8192 字节；`out_ptr=0` 只查长度）；返回长度；`-2` JSON 非法/超限、`-6` 输出缓冲不足 |
 | `cbor_to_json(cbor_ptr, cbor_len, out_ptr, out_len) -> i32` | CBOR → JSON 文本（无权限；≤8192 字节；含字节串/非文本映射键 → `-2`）；返回长度；`-2` 非法、`-6` 缓冲不足 |
 | `emit_event_cbor(name_ptr, name_len, cbor_ptr, cbor_len) -> i32` | 派发 CBOR 自定义事件（需 `event.listen`；事件名须先 `register_event`；CBOR 须合法且 ≤8192 字节；单回调与文本自定义事件合计 ≤32 条）；`0` 入队、`-2` 非法、`-3` 权限；未注册时宿主记 `event` 失败 |
@@ -474,6 +475,7 @@ atlas::atlas_on_command!(|command| {
 - **玩家处置（P14）**：`player_action(action, player, reason)`（需 `player.manage`；`kick`/`ban`/`unban`；玩家名 `[A-Za-z0-9_]{1,32}`、原因 ≤128 无控制字符）；校验后转成 `/kick <player> [reason]`、`/ban <player> [reason]`、`/pardon <player>` 放入服务端写入队列（与 `server_write` 同一队列/上限；控制循环写入服务端 stdin；服务端未运行回显 `请求写服务端失败`）；不直接改 `permission.yml`/封禁文件（由服务端命令生效）；玩家权限查询用 `permission_level(player)`（`permission.read`，返回 0–4）；`player_info` 提供在线/UUID。
 - **SDK 模板工程**：`examples/plugin-template/`（Rust + `atlas-plugin-sdk`；`manifest.yml` + `src/lib.rs` + README）；构建：`rustup target add wasm32-unknown-unknown`、`cargo build --release --target wasm32-unknown-unknown`，产物复制为 `plugins/template_demo/plugin.wasm`；已用 `cargo check --manifest-path examples/plugin-template/Cargo.toml --target wasm32-unknown-unknown` 验证；同时修复 SDK `PermissionLevel::as_u8`（wasm32 构建失败）。
 - **CBOR 结构化载荷（P15）**：`cbor_from_json`/`cbor_to_json`（无权限；JSON 子集 ↔ CBOR；≤8192 字节；字节串/非文本映射键在 `cbor_to_json` 返回 `-2`）；`emit_event_cbor(name, cbor)`（需 `event.listen`；事件名须先 `register_event`；校验 CBOR 合法；经自定义事件总线派发，`EventPayload::Cbor`）；订阅/事件字段：`kind=cbor`、`cbor.hex`（小写十六进制）、`cbor.byte_length`、payload 文本 `cbor:<hex>`（CLI 打印 `[event] name | cbor:<hex>`；`event_field` 在事件回调内可读）；文本与 CBOR 自定义事件共用单回调 ≤32 条与单轮 ≤64 条上限；`cmd` 不派发。CBOR 子集编解码在 `atlas-core::cbor`（`atlas-link::cbor` 保持 re-export）。SDK `EventPayload::Cbor` 与 `cbor_from_json`/`cbor_to_json`/`emit_event_cbor`。
+- **系统信息（P16）**：`sysinfo(out, out_len)`（需 `system.read`；宿主 `sysinfo` 0.31 采集；返回 JSON，字段见上表）；CPU 全局占用为宿主节点机器整体值（非游戏服务端进程单独统计），需 ~100ms 二次采样（同步阻塞）；`load_average` 在 Windows 上通常为 0；`node.pid/version` 为 atlas-cli 宿主进程；`run`/`cmd` 均可用；每次调用重新采集（无缓存）；不含磁盘/网络/GPU/每进程明细（可按需扩展）。
 - **失败记录持久化**：`PluginHost::with_failure_store(path)`（CLI 固定为 `.atlas/state/plugin-failures.log`）。每行 `stage\tplugin_id\tmessage`（`\`/`\n`/`\r`/`\t` 转义），原子写回，最多保留最近 200 条；启动时加载历史记录并计入 `historical_failure_count()`，`run` 不重复打印/上报历史失败，但 `plugin info`/`!!help` 可见；`cmd` 每次运行同样加载并追加。
 
 ### 5.4 安装/使用一个插件（开发形态 → `.atlas`）
@@ -670,7 +672,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 317 个）
+# 工作区测试（当前 320 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -888,3 +890,11 @@ cargo test -p atlas-cli --test cli
 - 新增导入：`cbor_from_json`/`cbor_to_json`（JSON 子集 ↔ CBOR；≤8192 字节；无权限；`-2`/`-6`）、`emit_event_cbor(name, cbor)`（需 `event.listen`；须先 `register_event`；校验 CBOR 合法；≤8192 字节；文本/CBOR 自定义事件合计单回调 ≤32 条）；`cmd` 不派发。
 - CBOR 子集编解码从 `atlas-link` 迁至 `atlas-core::cbor`（`atlas-link` 增加 `atlas-core` 依赖并 re-export `cbor`，旧路径 `atlas_link::cbor` 兼容）。
 - JSON 桥限制：`cbor_to_json` 拒绝字节串与非文本映射键（`-2`）；非有限浮点转 `null`；裸 CBOR 事件可含字节串（仅 `cbor.hex` 可读）。
+
+### 11.20 P16 批次新增：系统信息 ABI（`sysinfo` 库）
+
+2026-12 P16 批次在宿主引入 `sysinfo = 0.31.4`（`default-features = false, features = ["system"]`），并向插件暴露只读系统信息；旧插件/旧 ABI 不受影响：
+
+- 新增权限：`system.read`（`KNOWN_PERMISSIONS` 共 19 项；旧 manifest 无需改动）。
+- 新增导入：`sysinfo(out_ptr, out_len) -> i32`；返回 JSON：`host`（hostname/os/os_version/kernel/distribution）、`cpu`（cores/global_usage_percent/brand）、`memory`（total/used/available/swap 字节）、`uptime_seconds`、`load_average`（one/five/fifteen）、`processes`、`node`（pid/os/arch/version）。
+- 语义/限制：每次调用重新采集（CPU 占用约 100ms 二次采样，同步阻塞）；CPU 占用/内存/进程数为宿主机器整体值（非游戏服务端进程单独统计）；Windows 上 `load_average` 通常为 0；输出 ≤64 KiB；无缓存/无异步；不含磁盘/网络/GPU/逐进程明细；`run`/`cmd` 均可用。
