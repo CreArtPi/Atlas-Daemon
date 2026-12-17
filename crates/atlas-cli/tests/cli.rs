@@ -4257,3 +4257,46 @@ fn run_custom_events_dispatch_through_bus() {
     assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&run_dir);
 }
+
+fn p4_files_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/p4_files.wat"
+    ))
+    .expect("valid p4_files WAT")
+}
+
+#[test]
+fn cmd_writes_plugin_sandbox_files() {
+    let dir = init_dir("p4-files-cmd");
+    write_dev_plugin_with_permissions(
+        &dir,
+        "p4files",
+        "1.0.0",
+        &[],
+        &["command.register", "files.read", "files.write"],
+        &p4_files_plugin_wasm(),
+    );
+
+    // `cmd`：`plugin reloadall` 触发 on_load → 写 `<node>/data/p4files/files/notes/a.txt`。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    let path = dir
+        .join("data")
+        .join("p4files")
+        .join("files")
+        .join("notes")
+        .join("a.txt");
+    assert_eq!(fs::read_to_string(&path).unwrap_or_default(), "hello file");
+
+    // 第二次 cmd：重跑保留（覆盖写入）。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    assert!(
+        out.status.success(),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "hello file");
+    let _ = fs::remove_dir_all(&dir);
+}

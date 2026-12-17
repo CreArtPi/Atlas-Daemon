@@ -353,8 +353,8 @@ fn manifest_validation_rejects_bad_input() {
         );
     }
 
-    // 已知权限清单本身：至少包含文档化的 11 项且无重复。
-    assert_eq!(KNOWN_PERMISSIONS.len(), 11);
+    // 已知权限清单本身：至少包含文档化的 13 项且无重复。
+    assert_eq!(KNOWN_PERMISSIONS.len(), 13);
     for permission in KNOWN_PERMISSIONS {
         assert!(PluginManifest::new(
             "p",

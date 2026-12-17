@@ -52,6 +52,9 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P4 新增（详见 USAGE §5.3.2/§11.7）：沙箱文件 API `file_write(path, data)` / `file_read(path, out, out_len)` /
+//!   `file_delete(path)` / `file_list(dir, out, out_len)`（根目录 `<data_dir>/<plugin_id>/files/`；需 `files.read`/`files.write`；
+//!   相对路径 1–8 段 `[A-Za-z0-9_.-]`、单文件 ≤1 MiB、≤512 文件、总量 ≤8 MiB（`-5`）；错误码同 KV）；
 //! - P3 新增（详见 USAGE §5.3.2/§11.6）：`register_event(name) -> i32`（注册自定义事件名，需 `event.listen`）、
 //!   `emit_event(name, payload) -> i32`（派发自定义事件，需 `event.listen`；payload ≤8192 字节；单回调 ≤32 条）；
 //!   事件名 1–64 字节 `[A-Za-z0-9_.:-]`，不得为内置 `mcdr.*` 或保留前缀 `mcdr.`/`atlas.`；未注册即派发记 `event` 失败；
@@ -205,6 +208,8 @@ struct WasmState {
     config_path: Option<PathBuf>,
     /// 本插件私有 KV 存储文件路径（`<data_dir>/<plugin_id>/store.json`）；未启用数据目录时为 `None`。
     data_path: Option<PathBuf>,
+    /// 本插件沙箱文件根目录（`<data_dir>/<plugin_id>/files/`）；未启用数据目录时为 `None`。
+    files_root: Option<PathBuf>,
     /// 本次回调中因未声明权限被拒绝的 host API 调用 `(capability, api)`。
     violations: Vec<(&'static str, &'static str)>,
     /// 权限快照（`atlas.permission_level` 查询用；宿主在权限变化后同步）。
@@ -319,6 +324,21 @@ fn read_guest_string(caller: &mut Caller<'_, WasmState>, ptr: i32, len: i32) -> 
         return None;
     }
     Some(String::from_utf8_lossy(&data[ptr..end]).into_owned())
+}
+
+/// 从 guest 线性内存读取原始字节。
+fn read_guest_bytes(caller: &mut Caller<'_, WasmState>, ptr: i32, len: i32) -> Option<Vec<u8>> {
+    if ptr < 0 || len < 0 {
+        return None;
+    }
+    let memory = caller.get_export("memory").and_then(Extern::into_memory)?;
+    let (ptr, len) = (ptr as usize, len as usize);
+    let end = ptr.checked_add(len)?;
+    let data = memory.data(&*caller);
+    if end > data.len() {
+        return None;
+    }
+    Some(data[ptr..end].to_vec())
 }
 
 /// 把字节写入 guest 线性内存；越界或内存不存在返回 `false`。
@@ -690,6 +710,77 @@ fn check_store_permission(
         return Err(-3);
     }
     Ok(())
+}
+
+/// 插件沙箱文件限制。
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_FILES_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILES_COUNT: usize = 512;
+const MAX_FILE_PATH_LEN: usize = 128;
+
+/// 校验沙箱相对路径：以 `/` 分隔的 1–8 段，每段 1–64 字节 `[A-Za-z0-9_.-]`，不得为 `.`/`..`。
+/// 空路径仅 `allow_empty`（用于 `file_list` 根目录）时合法。
+fn validate_sandbox_path(path: &str, allow_empty: bool) -> bool {
+    if path.is_empty() {
+        return allow_empty;
+    }
+    if path.len() > MAX_FILE_PATH_LEN || path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    let mut components = 0usize;
+    for component in path.split('/') {
+        components += 1;
+        if components > 8 {
+            return false;
+        }
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.len() > 64
+            || !component
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn sandbox_path(root: &Path, relative: &str) -> Option<PathBuf> {
+    if !validate_sandbox_path(relative, true) {
+        return None;
+    }
+    if relative.is_empty() {
+        return Some(root.to_path_buf());
+    }
+    Some(root.join(relative))
+}
+
+/// 递归统计沙箱文件数/总字节（用于写配额；忽略 IO 错误按 0 计）。
+fn sandbox_usage(dir: &Path) -> (usize, usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut files = 0usize;
+    let mut bytes = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let (nested_files, nested_bytes) = sandbox_usage(&path);
+            files += nested_files;
+            bytes += nested_bytes;
+        } else {
+            files += 1;
+            bytes += entry.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        }
+    }
+    (files, bytes)
+}
+
+/// 校验文件名（沙箱路径末段）用于列表/删除。
+fn validate_sandbox_entry_path(path: &str) -> bool {
+    !path.is_empty() && validate_sandbox_path(path, false)
 }
 
 /// 把配置值/JSON 写入 guest 输出缓冲（`server_status`/`online_players` 用；≤64 KiB）。
@@ -1769,6 +1860,242 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 emit_event", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "file_write",
+            |mut caller: Caller<'_, WasmState>,
+             path_ptr: i32,
+             path_len: i32,
+             data_ptr: i32,
+             data_len: i32|
+             -> i32 {
+                let Some(path) = read_guest_string(&mut caller, path_ptr, path_len) else {
+                    return -2;
+                };
+                if !validate_sandbox_entry_path(&path) {
+                    return -2;
+                }
+                let Some(data) = read_guest_bytes(&mut caller, data_ptr, data_len) else {
+                    return -2;
+                };
+                if data.len() > MAX_FILE_BYTES {
+                    return -2;
+                }
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) = check_store_permission(state, "files.write", "file_write") {
+                        return code;
+                    }
+                }
+                let Some(root) = caller.data().files_root.clone() else {
+                    return -4;
+                };
+                let Some(target) = sandbox_path(&root, &path) else {
+                    return -2;
+                };
+                let existing_size = std::fs::metadata(&target)
+                    .map(|meta| meta.len() as usize)
+                    .unwrap_or(0);
+                let (files, bytes) = sandbox_usage(&root);
+                let new_file = !target.exists();
+                if (files + usize::from(new_file)) > MAX_FILES_COUNT
+                    || (bytes - existing_size.min(bytes) + data.len()) > MAX_FILES_TOTAL_BYTES
+                {
+                    return -5;
+                }
+                if let Some(parent) = target.parent() {
+                    if std::fs::create_dir_all(parent).is_err() {
+                        caller.as_context_mut().set_epoch_deadline(deadline);
+                        return -4;
+                    }
+                }
+                let tmp = target.with_extension("tmp");
+                let saved =
+                    std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &target));
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                if saved.is_err() {
+                    return -4;
+                }
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 file_write", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "file_read",
+            |mut caller: Caller<'_, WasmState>,
+             path_ptr: i32,
+             path_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let Some(path) = read_guest_string(&mut caller, path_ptr, path_len) else {
+                    return -2;
+                };
+                if !validate_sandbox_entry_path(&path) {
+                    return -2;
+                }
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) = check_store_permission(state, "files.read", "file_read") {
+                        return code;
+                    }
+                }
+                let Some(root) = caller.data().files_root.clone() else {
+                    return -4;
+                };
+                let Some(target) = sandbox_path(&root, &path) else {
+                    return -2;
+                };
+                let result = std::fs::read(&target);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                match result {
+                    Ok(bytes) => {
+                        if bytes.len() > MAX_FILE_BYTES {
+                            return -4;
+                        }
+                        let len = bytes.len();
+                        if out_ptr != 0
+                            && (out_len as usize) >= len
+                            && !write_guest_bytes(&mut caller, out_ptr, &bytes)
+                        {
+                            return -2;
+                        }
+                        len.min(i32::MAX as usize) as i32
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => -1,
+                    Err(_) => -4,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 file_read", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "file_delete",
+            |mut caller: Caller<'_, WasmState>, path_ptr: i32, path_len: i32| -> i32 {
+                let Some(path) = read_guest_string(&mut caller, path_ptr, path_len) else {
+                    return -2;
+                };
+                if !validate_sandbox_entry_path(&path) {
+                    return -2;
+                }
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) = check_store_permission(state, "files.write", "file_delete") {
+                        return code;
+                    }
+                }
+                let Some(root) = caller.data().files_root.clone() else {
+                    return -4;
+                };
+                let Some(target) = sandbox_path(&root, &path) else {
+                    return -2;
+                };
+                let result = match std::fs::metadata(&target) {
+                    Ok(meta) if meta.is_dir() => Err(-2),
+                    Ok(_) => std::fs::remove_file(&target).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::NotFound {
+                            -1
+                        } else {
+                            -4
+                        }
+                    }),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(-1),
+                    Err(_) => Err(-4),
+                };
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                match result {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 file_delete", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "file_list",
+            |mut caller: Caller<'_, WasmState>,
+             path_ptr: i32,
+             path_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let Some(path) = read_guest_string(&mut caller, path_ptr, path_len) else {
+                    return -2;
+                };
+                if !validate_sandbox_path(&path, true) {
+                    return -2;
+                }
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) = check_store_permission(state, "files.read", "file_list") {
+                        return code;
+                    }
+                }
+                let Some(root) = caller.data().files_root.clone() else {
+                    return -4;
+                };
+                let Some(target) = sandbox_path(&root, &path) else {
+                    return -2;
+                };
+                let read_dir = std::fs::read_dir(&target);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                let Ok(entries) = read_dir else {
+                    return match std::fs::metadata(&target) {
+                        Ok(_) => -4,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => -1,
+                        Err(_) => -4,
+                    };
+                };
+                let mut items: Vec<(String, bool, u64)> = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let meta = entry.metadata();
+                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    let size = if is_dir {
+                        0
+                    } else {
+                        meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                    };
+                    items.push((name, is_dir, size));
+                }
+                items.sort_by(|left, right| left.0.cmp(&right.0));
+                items.truncate(256);
+                let value = ConfigValue::List(
+                    items
+                        .into_iter()
+                        .map(|(name, is_dir, size)| {
+                            ConfigValue::Map(vec![
+                                ("name".to_owned(), ConfigValue::Str(name)),
+                                (
+                                    "type".to_owned(),
+                                    ConfigValue::Str(
+                                        if is_dir { "dir" } else { "file" }.to_owned(),
+                                    ),
+                                ),
+                                ("size".to_owned(), ConfigValue::Int(size as i64)),
+                            ])
+                        })
+                        .collect(),
+                );
+                write_json_out(&mut caller, &value, out_ptr, out_len)
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 file_list", error))?;
     Ok(linker)
 }
 
@@ -1888,6 +2215,13 @@ impl WasmRuntime {
         self.data_dir
             .as_ref()
             .map(|dir| dir.join(plugin_id).join("store.json"))
+    }
+
+    /// 本插件的沙箱文件根目录（`<data_dir>/<plugin_id>/files/`）。
+    fn files_root_for(&self, plugin_id: &str) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|dir| dir.join(plugin_id).join("files"))
     }
 
     /// 把本次回调收集到的副作用并入运行时队列（供宿主在回调后 drain）。
@@ -2019,6 +2353,7 @@ impl WasmRuntime {
             permissions: permissions.to_vec(),
             config_path: self.config_path_for(plugin_id),
             data_path: self.data_path_for(plugin_id),
+            files_root: self.files_root_for(plugin_id),
             violations: Vec::new(),
             permission_file: self.permission_file.clone(),
             event_payload: None,
@@ -2311,6 +2646,7 @@ impl PluginRuntime for WasmRuntime {
         self.data_dir = Some(dir.clone());
         for (plugin_id, instance) in self.instances.iter_mut() {
             instance.store.data_mut().data_path = Some(dir.join(plugin_id).join("store.json"));
+            instance.store.data_mut().files_root = Some(dir.join(plugin_id).join("files"));
         }
     }
 

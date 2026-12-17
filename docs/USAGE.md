@@ -278,8 +278,8 @@ config:                      # 可选：插件配置默认值（加载时合并�
   enabled: true
 ```
 
-可声明权限（当前清单，原型草案，共 11 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
-- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`storage.read`/`storage.write`（插件私有 KV）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性/周期定时任务）、`gate.decide`（阻塞型事件裁决）。
+可声明权限（当前清单，原型草案，共 13 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`files.read`、`files.write`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
+- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`storage.read`/`storage.write`（插件私有 KV）、`files.read`/`files.write`（沙箱文件）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性/周期定时任务）、`gate.decide`（阻塞型事件裁决）。
 - 事件回调需要 `event.listen`；注册命令需要 `command.register`（未声明时的注册会被拒绝并记录 `stage="command"` 失败）；配置 API 未声明对应权限时调用返回 `-3` 并记录 `stage="permission"` 违规（不自动禁用）。
 - 依赖不变量：已加载插件的依赖必须已加载且版本满足；`unload`/`disable` 遇已加载依赖者拒绝；缺失/版本不符/循环依赖明确报错。
 - `config`：可选的插件配置默认值映射（标量/嵌套映射；不能为 null）；加载插件时合并进 `config/<plugin_id>/config.yml`（只补缺失键，已有值保留并写回），随后 `atlas_on_load` 即可读到；未启用配置存储时跳过。
@@ -328,7 +328,11 @@ config:                      # 可选：插件配置默认值（加载时合并�
 | `store_delete(key_ptr, key_len) -> i32` | 删插件私有 KV 键（需 `storage.write`）；`0` 成功、`-1` 不存在、`-2` 键非法、`-3` 权限、`-4` 存储不可用 |
 | `store_keys(out_ptr, out_len) -> i32` | 列出插件私有 KV 键 JSON 数组（按名排序；需 `storage.read`）；其余同 `store_get_json` |
 | `register_event(name_ptr, name_len) -> i32` | 注册自定义事件名（需 `event.listen`）；名称 1–64 字节 `[A-Za-z0-9_.:-]`，不得为内置 `mcdr.*` 或保留前缀 `mcdr.`/`atlas.`；`0` 入队、`-2` 名称非法、`-3` 权限不足；宿主校验失败记 `event` |
-| `emit_event(name_ptr, name_len, payload_ptr, payload_len) -> i32` | 派发自定义事件（需 `event.listen`；须先注册；payload 文本 ≤8192 字节；单回调 ≤32 条）；`0` 入队、`-2` 参数/数量超限、`-3` 权限不足；未注册时宿主记 `event` 失败并丢弃 |
+| `emit_event(name_ptr, name_len, payload_ptr, payload_len) -> i32` | 派发自定义事件（需 `event.listen`；须先注册；payload 文本 ≤8192 字节；单回调 ≤32 条）；`0` 入队、`-2` 参数/超限、`-3` 权限；未注册时宿主记 `event` 失败并丢弃 |
+| `file_write(path_ptr, path_len, data_ptr, data_len) -> i32` | 写沙箱文件（需 `files.write`）；相对路径（≤128 字节、≤8 段 `[A-Za-z0-9_.-]`、禁 `.`/`..`/绝对路径）、内容 ≤1 MiB；自动建父目录；`0` 成功、`-2` 路径/参数、`-3` 权限、`-4` 存储、`-5` 配额（>512 文件或总量 >8 MiB） |
+| `file_read(path_ptr, path_len, out_ptr, out_len) -> i32` | 读沙箱文件（需 `files.read`）；返回字节长度（`out_ptr=0` 只查长度）；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4`（含 >1 MiB） |
+| `file_delete(path_ptr, path_len) -> i32` | 删沙箱文件（需 `files.write`）；`0` 成功、`-1` 缺失、`-2` 路径非法/目标是目录、`-3` 权限、`-4` 存储 |
+| `file_list(path_ptr, path_len, out_ptr, out_len) -> i32` | 列沙箱目录（需 `files.read`；空路径 = 根目录；仅一层，最多 256 项）；返回 JSON 数组 `[{"name","type":"file"|"dir","size"}]`（按名排序；目录 size=0）；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4` |
 
 **导出**
 
@@ -437,6 +441,7 @@ atlas::atlas_on_command!(|command| {
 - **生命周期事件派发（P1）**：`mcdr.plugin_loaded` / `mcdr.plugin_unloaded` 在插件加载/卸载（含 reload、reconcile、disable、自动禁用）后派发给已加载插件，payload 为 `plugin:<id>`（`EventPayload::Plugin { id }`）；`mcdr.mcdr_start` 在 `run` 启动、插件加载与事件转发就绪后、服务端启动前经事件总线派发（payload `none`）。插件用 `atlas_on_event`/`subscribe` 接收；`atlas_on_load`/`atlas_on_unload` 仍是加载/卸载回调本身。自动禁用时先记录 `disable` 失败再派发 `mcdr.plugin_unloaded`（可能触发其他插件事件失败/自动禁用）。
 - **插件私有 KV 存储（P2）**：`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（权限 `storage.read`/`storage.write`）。落盘 `<node>/data/<plugin_id>/store.json`（JSON 对象；`PluginHost::with_data_dir`，CLI `run`/`cmd` 传 `<node>/data`）；键 `[A-Za-z0-9_.:-]{1,64}`；单值 ≤64 KiB；单插件 ≤256 键、总量 ≤1 MiB（超限 `-5`）；原子写（临时文件 + rename）；不存在视为空存储；文件损坏/IO 失败 `-4`。与 `config/<id>/config.yml` 独立（用户配置 vs 插件私有数据）；`cmd` 中同样可读写并持久化。**不提供**跨插件共享命名空间/文件访问/HTTP。
 - **自定义事件（P3）**：`register_event(name)`（需 `event.listen`）注册事件名；`emit_event(name, payload)`（需 `event.listen`）排队派发；宿主在回调后校验 `event` 阶段（内置/保留前缀/非法名/超过 256 个/未注册）并交控制循环经事件总线派发（`EventPayload::Text(payload)`；`event_field(text.value)`；payload 文本 `text:<payload>`）。事件总线对自定义事件使用**兜底监听器**（`EventBus::register_fallback`）：内置/`atlas.*` 事件只走定向监听器，自定义事件同时走定向监听器与兜底监听器（CLI 打印优先 1000，插件转发 2000）。单次回调最多入队 32 条、单轮控制循环最多派发 64 条（超出提示并丢弃）；插件事件互相派发会在同一轮内循环派发直至清空/上限。`atlas.event_cancel` 在自定义事件中同样只阻止后续插件；`cmd` 中 `emit_event` 不派发（`atlas-cli cmd: ... 自定义事件 ... 在 cmd 中不派发`）。事件名注册在进程内有效（不随插件卸载回收；上限 256）。
+- **沙箱文件（P4）**：`file_write`/`file_read`/`file_delete`/`file_list`（权限 `files.read`/`files.write`）；根目录 `<node>/data/<plugin_id>/files/`（与 KV 同 data 目录，`PluginHost::with_data_dir`，CLI `run`/`cmd` 注入 `<node>/data`）。路径为相对路径：以 `/` 分隔 1–8 段，每段 1–64 字节 `[A-Za-z0-9_.-]`，禁止 `.`/`..`/空段/绝对路径/反斜杠；`file_write` 原子写（`*.tmp` + rename）并自动建父目录；`file_delete` 仅删文件（目录返回 `-2`）；`file_list` 仅列一层、最多 256 项、按名排序，条目 `{"name","type":"file"|"dir","size"}`（目录 size=0）；单文件 ≤1 MiB、单插件 ≤512 文件、总量 ≤8 MiB（写配额 `-5`）；缺失/损坏/IO 分别 `-1`/`-4`；`cmd` 中同样可读写并持久化。**不提供**沙箱外文件系统访问、符号链接追踪或目录递归删除。
 - **失败记录持久化**：`PluginHost::with_failure_store(path)`（CLI 固定为 `.atlas/state/plugin-failures.log`）。每行 `stage\tplugin_id\tmessage`（`\`/`\n`/`\r`/`\t` 转义），原子写回，最多保留最近 200 条；启动时加载历史记录并计入 `historical_failure_count()`，`run` 不重复打印/上报历史失败，但 `plugin info`/`!!help` 可见；`cmd` 每次运行同样加载并追加。
 
 ### 5.4 安装/使用一个插件（开发形态 → `.atlas`）
@@ -618,7 +623,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅/取消（仅后续插件）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、异步/后台任务与线程、HTTP/文件 API、插件间调用/库插件/RPC 导出、玩家 UUID/玩家处置、权限变更事件、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
+- **插件 host API**：事件回调/订阅/取消（仅后续插件）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、异步/后台任务与线程、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、玩家 UUID/玩家处置、权限变更事件、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
 - **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）；`atlas.event_cancel` 只能阻止后续插件收到该事件（事件总线监听器已按优先级执行，内置监听器/模块上报不回滚）；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
 - **签名**：本地静态信任根与吊销列表；无在线吊销拉取/缓存、证书链/时间戳、独立密钥库与轮换；默认策略 `warn` 待定稿。
@@ -631,7 +636,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 280 个）
+# 工作区测试（当前 284 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -721,3 +726,13 @@ cargo test -p atlas-cli --test cli
 - 事件总线：新增 `EventBus::register_fallback(priority, owner, handler)`——仅对**非内置、非 Atlas 自有事件**（自定义事件）生效，与定向监听器按优先级/注册顺序一起执行；内置/`atlas.*` 事件不触发兜底监听器（不重复分发）。`SharedPluginHost::attach_to_bus` 与 CLI 打印均注册兜底监听器；`unregister_owner("atlas.plugins")` 现在同时移除兜底转发器（数量 +1）。
 - 事件语义：`atlas.emit_event(name, payload)` 以 `EventPayload::Text(payload)` 经 `EventBus::dispatch` 派发；订阅过滤、`event_time_ms`、`event_cancel`（仅后续插件）与 `event_field(text.value)` 均适用；单回调 ≤32 条、payload ≤8192 字节、单轮派发 ≤64 条；事件名注册在进程内有效（≤256 个）；`cmd` 不派发自定义事件。
 - 失败阶段：事件名非法/内置/保留前缀/超上限/派发未注册事件 → `stage="event"` 失败记录。
+
+### 11.7 P4 原生能力新增 ABI（向后兼容）
+
+2026-12 P4 批次新增插件沙箱文件 API，旧插件/旧 ABI 不受影响：
+
+- 新增权限：`files.read`、`files.write`（`KNOWN_PERMISSIONS` 共 13 项）；旧 manifest 无需改动。
+- 新增导入：`file_write`、`file_read`、`file_delete`、`file_list`；根目录 `<node>/data/<plugin_id>/files/`（`run`/`cmd` 均注入 `<node>/data`）。
+- 路径与配额：相对路径 1–8 段 `[A-Za-z0-9_.-]`（每段 ≤64、总长 ≤128），禁 `.`/`..`/绝对路径/反斜杠；单文件 ≤1 MiB、≤512 文件、总量 ≤8 MiB；`file_write` 原子写并建父目录；`file_delete` 仅删文件；`file_list` 单层 ≤256 项。
+- 错误码：`-1` 缺失、`-2` 路径/参数（含目标是目录）、`-3` 权限（记 `permission` 违规）、`-4` 存储不可用/读超限、`-5` 写配额。
+- 不提供沙箱外文件访问、符号链接处理或目录递归删除；HTTP 仍未支持。

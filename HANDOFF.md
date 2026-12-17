@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0/P1/P2 原生能力批次 + **P3 原生能力批次**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
-- 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0/P1/P2/P3 原生能力批次 + **P4 原生能力批次**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **280 通过 / 0 失败**（core 85、link 67、plugin 69、plugin-sdk 2、cli 57 = 18 单元 + 39 集成）。
+- 测试：`cargo test --workspace` → **284 通过 / 0 失败**（core 85、link 67、plugin 72、plugin-sdk 2、cli 58 = 18 单元 + 40 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P4 原生能力批次**（USAGE §5.3.2 / §11.7、PLUGIN_DEV §8.4）：插件沙箱文件 API `atlas.file_write`/`file_read`/`file_delete`/`file_list`（新权限 `files.read`/`files.write`，`KNOWN_PERMISSIONS` 13 项；根目录 `<node>/data/<plugin_id>/files/`；相对路径校验；单文件 ≤1 MiB、≤512 文件、总量 ≤8 MiB；`file_list` JSON）；夹具 `p4_files.wat`/`p4_files_bad.wat`、`p4_features.rs`（3）、CLI e2e `cmd_writes_plugin_sandbox_files`。
 - **P3 原生能力批次**（USAGE §5.3.2 / §11.6、PLUGIN_DEV §8.4）：自定义事件注册/派发（`atlas.register_event`/`emit_event`，需 `event.listen`；`EventPayload::Text`；未注册/内置/保留前缀记 `event` 失败；单回调 ≤32、单轮 ≤64）；`EventBus::register_fallback` 自定义事件兜底监听（内置事件不走兜底；`SharedPluginHost::attach_to_bus` 与 CLI 打印注册兜底；`unregister_owner` 数量 +1）；CLI `cmd` 不派发自定义事件；夹具 `p3_events.wat`/`p3_events_bad.wat`、`p3_features.rs`（3）、CLI e2e `run_custom_events_dispatch_through_bus`、core fallback 测试。
 - **P2 原生能力批次**（USAGE §5.3.2 / §11.5、PLUGIN_DEV §8.4）：插件私有 KV 存储 `atlas.store_get_json`/`store_set_json`/`store_delete`/`store_keys`（新权限 `storage.read`/`storage.write`，`KNOWN_PERMISSIONS` 11 项；落盘 `<node>/data/<plugin_id>/store.json`；≤256 键、单值 ≤64 KiB、总量 ≤1 MiB；`-5` 配额）；CLI `run`/`cmd` 注入 `data/`；夹具 `p2_store.wat`、`p2_features.rs`、CLI e2e `cmd_creates_plugin_kv_store_under_data_dir`。
 - **P1 原生能力批次**（USAGE §5.3.2 / §11.4、PLUGIN_DEV §8.4）：周期性定时任务（`atlas.schedule_every` + `atlas.cancel`，复用 `atlas_on_timer`）、运行时快照（`atlas.server_status` / `atlas.online_players`，`run` 每轮同步）、事件时间（`atlas.event_time_ms`）、生命周期事件派发（`mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start`）。夹具 `{p1_repeat,p1_info,event_logger,minimal_listener}.wat`、`p1_features.rs`、CLI e2e `run_dispatches_mcdr_start_lifecycle_and_runtime_snapshot`。
@@ -39,7 +40,7 @@ docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atl
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 280 通过
+cargo test --workspace                      # 当前 284 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -71,17 +72,17 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 
 **插件宿主 / ABI**
 - 沙箱：core WASM、无 WASI、每插件独立 `Store`/`Instance`/线性内存/句柄表；无文件/网络/进程/环境变量/时钟；只可调 `atlas.*` 导入；权限+配额（内存 64 MiB、fuel 50M/回调、epoch 5ms+4、栈 512 KiB、句柄 64）。
-- 权限：`event.listen`、`command.register`、`config.read/write`、`storage.read/write`、`permission.read/write`、`server.write`、`task.spawn`、`gate.decide`（11 项均已生效）；违规记 `stage="permission"`，不自动禁用；命令/事件失败按阶段记录，事件连续失败默认 3 次自动禁用；卸载/禁用/重载清理命令。
+- 权限：`event.listen`、`command.register`、`config.read/write`、`storage.read/write`、`files.read/write`、`permission.read/write`、`server.write`、`task.spawn`、`gate.decide`（13 项均已生效）；违规记 `stage="permission"`，不自动禁用；命令/事件失败按阶段记录，事件连续失败默认 3 次自动禁用；卸载/禁用/重载清理命令。
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：异步/后台任务、HTTP/文件 API、插件间调用/库插件/RPC 导出、事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、玩家 UUID/玩家处置、权限变更事件、CLI 交互式 Tab 补全（私有 KV、自定义事件已落地）。
+- 仍缺：异步/后台任务、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、玩家 UUID/玩家处置、权限变更事件、CLI 交互式 Tab 补全（私有 KV、自定义事件、沙箱文件已落地）。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 280，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 284，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -119,7 +120,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 > P0 批次（时钟/server_write/permission_set/一次性定时任务/动态补全/事件取消与裁决/配置 JSON/失败持久化）已落地；以下为剩余项按优先级：
 1. **异步/后台任务**：周期任务已支持；剩余异步回调/后台执行/任务队列（需设计执行模型与 fuel/epoch 边界）。
 2. **玩家/服务端查询扩展**：快照已支持在线玩家名/运行状态/PID；剩余 UUID/权限查询（可接 `usercache`）与玩家处置（谨慎设计）。
-3. **HTTP/文件**（设计取舍）：私有 KV 已落地；HTTP/文件若开放走受控能力 + 新权限，避免为单插件加专用 API；可考虑通用 RPC/组件模型。
+3. **HTTP API**（设计取舍）：私有 KV 与沙箱文件已落地；HTTP 若开放需受控域名/配额/新权限，避免为单插件加专用 API；可考虑通用 RPC/组件模型。
 4. **插件间调用/库插件**：可选导出 + 通用 RPC（`atlas_on_rpc`）或组件模型 WIT。
 5. **事件增强**：事件修改/全局取消（需事件总线支持；当前 `event_cancel` 仅阻止后续插件）；事件时间、生命周期事件与自定义事件已支持。
 6. **`preference` 子命令**、CLI 交互式 Tab 补全、`cmd` 插件命令（当前不加载插件）。
@@ -148,6 +149,10 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P4 沙箱文件易错点：
+  - 路径必须相对、`/` 分隔 1–8 段、每段 `[A-Za-z0-9_.-]` 且非 `.`/`..`；`file_write` 不允许空路径；`file_list("")` 表示根目录；`file_delete` 只能删文件（目录 `-2`，无递归删除）；读取 >1 MiB 返回 `-4`。
+  - 配额在写入时统计整个 `files/` 目录：>512 文件或 >8 MiB 返回 `-5`；`file_write` 先写 `*.tmp` 再 rename；父目录自动创建。
+  - 根目录来自 `with_data_dir`（`<node>/data/<id>/files/`）；未配置 data 目录返回 `-4`；`cmd` 与 `run` 均注入 `<node>/data`。
 - P3 自定义事件易错点：
   - 事件名必须 1–64 字节 `[A-Za-z0-9_.:-]`，不得为内置 `mcdr.*` 或 `mcdr.`/`atlas.` 前缀；进程内最多 256 个，注册不随卸载回收；未注册即 `emit_event` 记 `event` 失败并丢弃。
   - `emit_event` 只是入队：由 `NodeController::drain_plugin_actions` 经 `runtime.bus.dispatch` 派发（`tick`/命令处理后）；`cmd` 不派发（仅提示）。
@@ -169,7 +174,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
   - `gate.decide` 缺失时 `atlas_on_gate` 不会被调用；组合 gate 先问模块/默认 gate，插件只能追加拒绝；`gate`/`task` 失败进入 `event_failure_lines` 与 `!!help` 的“插件任务/裁决失败”摘要。
   - `event_cancel` 仅阻止**后续插件**收到事件；不撤销已执行的内置监听器/模块上报。
   - 失败记录持久化：`.atlas/state/plugin-failures.log`（每行 `stage\tplugin_id\tmessage`）；`historical_failure_count()` 区分历史，`run` 只对新增失败打印/上报；`cmd` 也会加载/追加。
-  - 新增权限 `permission.write`/`gate.decide`（P0）与 `storage.read`/`storage.write`（P2）在 `KNOWN_PERMISSIONS`（11 项）；改权限清单需同步 `crates/atlas-plugin/tests/plugin.rs` 数量断言与文档。
+  - 新增权限 `permission.write`/`gate.decide`（P0）、`storage.read`/`storage.write`（P2）与 `files.read`/`files.write`（P4）在 `KNOWN_PERMISSIONS`（13 项）；改权限清单需同步 `crates/atlas-plugin/tests/plugin.rs` 数量断言与文档。
 - `!!atlas pb` 不会执行插件 `!!pb`；`!!MCDR pb` 报未知命令；`@FOO`/`!!PB` 大小写敏感不匹配。
 - 注册 `!!atlas`/`!!atlas foo`/`!!help`/`!!MCDR`/`!!mcdr` 必被拒并记 `stage="command"`；`!!status` 等现在允许注册。
 - `!!help` 与 `plugin info` 的期望文案（等级格式 `需要 guest (0)`、插件 id 反引号、失败摘要行）已被测试锁定，改文案需同步测试+文档。
@@ -178,18 +183,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（280）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（284）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 280 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 284 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
-## 10. 最近一次大改（P3/P2/P1/P0 批次 + `be873d6`）摘要
+## 10. 最近一次大改（P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
+
+**P4 原生能力批次（本轮）**：沙箱文件 API `file_write`/`file_read`/`file_delete`/`file_list`（权限 `files.read`/`files.write`，`KNOWN_PERMISSIONS` 13 项；根目录 `<node>/data/<plugin_id>/files/`；路径校验；单文件 ≤1 MiB、≤512 文件、总量 ≤8 MiB；`file_list` JSON 按名排序）；测试 +4（plugin 72、cli 58，合计 284）；文档更新 README/USAGE §11.7/PLUGIN_DEV §8.4/HANDOFF。
 
 **P3 原生能力批次（本轮）**：自定义事件 `register_event`/`emit_event`（`event.listen`；`EventPayload::Text`；校验/限额/`event` 失败）；`EventBus::register_fallback` 兜底监听（自定义事件；内置不触发；`shared::attach_to_bus` 与 CLI 打印各注册一个；`unregister_owner` 13→14）；控制循环 `drain_plugin_actions` 派发自定义事件（单轮 ≤64，插件互发同轮循环）；`cmd` 不派发并提示；测试 +5（core 85、plugin 69、cli 57，合计 280）；文档更新 README/USAGE §11.6/PLUGIN_DEV §8.4/HANDOFF。
 
@@ -226,3 +233,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 新增导入：`register_event`、`emit_event`（均需 `event.listen`；无新增权限，`KNOWN_PERMISSIONS` 仍 11 项）。
 - 事件总线：`EventBus::register_fallback`；自定义事件同时走定向监听器与兜底监听器；内置/`atlas.*` 事件不走兜底。
 - 测试：280（core 85、link 67、plugin 69、sdk 2、cli 57）；新增 `p3_features.rs`（3）、CLI e2e `run_custom_events_dispatch_through_bus`、core fallback 测试、夹具 `p3_events.wat`/`p3_events_bad.wat`。
+
+---
+
+## 附：P4 批次变更（2026-12-17 追加）
+
+- 新增导入：`file_write`、`file_read`、`file_delete`、`file_list`；新权限 `files.read`/`files.write`（`KNOWN_PERMISSIONS` 13 项）。
+- 存储：`<node>/data/<plugin_id>/files/`；相对路径 1–8 段；单文件 ≤1 MiB、≤512 文件、总量 ≤8 MiB；错误码 `-1`/`-2`/`-3`/`-4`/`-5`。
+- 测试：284（core 85、link 67、plugin 72、sdk 2、cli 58）；新增 `p4_features.rs`（3）、CLI e2e `cmd_writes_plugin_sandbox_files`、夹具 `p4_files.wat`/`p4_files_bad.wat`。
