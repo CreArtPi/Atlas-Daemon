@@ -252,6 +252,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
             .with_signature_policy(signature_policy, trust_store)
             .with_config_dir(runtime.layout.config_dir())
+            .with_failure_store(runtime.layout.state_dir().join("plugin-failures.log"))
             .with_permissions(runtime.permissions.clone()),
     );
     let plugin_startup = plugin_host.plugin_reloadall();
@@ -335,6 +336,12 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         gate = Box::new(link_gate);
         link_handle = Some(handle);
     }
+    // 插件阻塞型事件裁决（`atlas_on_gate`）：模块/默认 gate 放行后仍可被插件拒绝；
+    // 插件不能绕过模块的拒绝（先问 inner，再问插件）。
+    gate = Box::new(PluginAwareGate {
+        inner: gate,
+        plugins: plugin_observer.clone(),
+    });
 
     // 启动时加载的派生权限文件 → `perm.applied@v1`（load_method=restart；effective_time 取实际加载时刻，
     // write_time 取文件头部记录的落盘时刻，不使用加载时刻代替）。手工维护文件无派生元数据，不回报。
@@ -394,8 +401,10 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
     }
 
     let mut console_closed = false;
-    let mut printed_plugin_failures = 0usize;
-    let mut reported_plugin_failures = 0usize;
+    // 持久化失败记录中启动时加载的历史条数：不重复打印/上报，只处理本次运行新增的失败。
+    let mut printed_plugin_failures =
+        plugin_observer.with_host(|host| host.historical_failure_count());
+    let mut reported_plugin_failures = printed_plugin_failures;
     let mut handled_signals = 0u32;
     loop {
         let now = now_ms();
@@ -1291,6 +1300,24 @@ fn spawn_console_thread() -> Receiver<String> {
 }
 
 /// 执行一条 `!!atlas` / `!!help` 内置命令（非内置命令返回退出码 2）。
+/// 组合 gate：先问原 gate（模块/默认），放行后再问插件裁决（`atlas_on_gate`）；
+/// 插件只能追加拒绝，不能绕过模块拒绝。插件裁决失败按 `gate` 失败记录并沿用原结果。
+struct PluginAwareGate {
+    inner: Box<dyn GateDecider>,
+    plugins: SharedPluginHost,
+}
+
+impl GateDecider for PluginAwareGate {
+    fn decide(&mut self, event: &str, context: &str, now_ms: u64) -> bool {
+        if !self.inner.decide(event, context, now_ms) {
+            return false;
+        }
+        self.plugins
+            .with_host(|host| host.gate_decide(event, context))
+            .unwrap_or(true)
+    }
+}
+
 fn cmd_builtin(args: &[String]) -> i32 {
     let dir = dir_arg(args);
     let player = flag_arg(args, "--as-player");
@@ -1338,11 +1365,41 @@ fn cmd_builtin(args: &[String]) -> i32 {
     let mut plugin_host = PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
         .with_signature_policy(signature_policy, trust_store)
         .with_config_dir(runtime.layout.config_dir())
+        .with_failure_store(runtime.layout.state_dir().join("plugin-failures.log"))
         .with_permissions(runtime.permissions.clone());
     let outcome =
         commands.execute_with_plugins(&mut runtime, &line, source, Some(&mut plugin_host));
     for log in plugin_host.take_logs() {
         print_plugin_log(&log.plugin_id, log.level, &log.message);
+    }
+    // 插件副作用（如 `plugin reloadall` 时 on_load 调用）：`cmd` 无控制循环/服务端，权限修改直接落盘，
+    // 服务端写入给出明确失败提示；定时任务与事件裁决在 `cmd` 中不执行。
+    for update in plugin_host.take_permission_updates() {
+        if let Some(level) = PermissionLevel::from_u8(update.level) {
+            runtime.permissions.set_level(&update.player, level);
+            match std::fs::write(
+                runtime.layout.permission_yml(),
+                runtime.permissions.to_yaml(),
+            ) {
+                Ok(()) => println!(
+                    "[MCDR] 插件 `{}` 设置 {} 的权限等级为 {} ({})，并写入 permission.yml",
+                    update.plugin_id,
+                    update.player,
+                    level.name(),
+                    level.as_u8()
+                ),
+                Err(error) => eprintln!(
+                    "atlas-cli cmd: 插件 `{}` 设置 {} 权限失败：{error}",
+                    update.plugin_id, update.player
+                ),
+            }
+        }
+    }
+    for write in plugin_host.take_server_writes() {
+        eprintln!(
+            "atlas-cli cmd: 插件 `{}` 请求写服务端失败：`cmd` 不运行服务端（`{}`）",
+            write.plugin_id, write.line
+        );
     }
     match outcome {
         CommandOutcome::NotBuiltin => {

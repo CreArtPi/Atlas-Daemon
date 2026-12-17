@@ -12,7 +12,9 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use atlas_core::event::{events, Event, EventBus, EventError, Handler};
-use atlas_core::plugin::{PluginControl, PluginControlOutcome};
+use atlas_core::plugin::{
+    PluginControl, PluginControlOutcome, PluginPermissionUpdate, PluginServerWrite,
+};
 
 use crate::host::{PluginFailure, PluginHost};
 
@@ -157,5 +159,25 @@ impl PluginControl for SharedPluginHost {
     ) -> Option<PluginControlOutcome> {
         self.lock()
             .execute_command(name, args, source_level, source)
+    }
+
+    fn plugin_take_server_writes(&mut self) -> Vec<PluginServerWrite> {
+        self.lock().take_server_writes()
+    }
+
+    fn plugin_take_permission_updates(&mut self) -> Vec<PluginPermissionUpdate> {
+        self.lock().take_permission_updates()
+    }
+
+    fn plugin_poll_timers(&mut self, now_ms: u64) -> Vec<String> {
+        self.lock().poll_timers(now_ms)
+    }
+
+    fn plugin_gate_decide(&mut self, event: &str, context: &str) -> Option<bool> {
+        self.lock().gate_decide(event, context)
+    }
+
+    fn plugin_take_cancelled_events(&mut self) -> Vec<(String, String)> {
+        self.lock().take_cancelled_events()
     }
 }

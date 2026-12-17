@@ -547,6 +547,23 @@ fn merge_into(target: &mut Vec<(String, ConfigValue)>, defaults: &[(String, Conf
     changed
 }
 
+fn remove_in(map: &mut Vec<(String, ConfigValue)>, parts: &[&str]) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        if let Some(position) = map.iter().position(|(key, _)| key.as_str() == *first) {
+            map.remove(position);
+            return true;
+        }
+        return false;
+    }
+    match map.iter_mut().find(|(key, _)| key.as_str() == *first) {
+        Some((_, ConfigValue::Map(entries))) => remove_in(entries, rest),
+        _ => false,
+    }
+}
+
 fn set_in(map: &mut Vec<(String, ConfigValue)>, parts: &[&str], value: ConfigValue) {
     let Some((first, rest)) = parts.split_first() else {
         return;
@@ -663,6 +680,15 @@ impl Config {
 
     pub fn get_list(&self, path: &str) -> Option<&[ConfigValue]> {
         self.get(path).and_then(ConfigValue::as_list)
+    }
+
+    /// 按点分路径删除值（返回是否删除成功；父路径不存在/非映射时返回 `false`）。
+    pub fn remove(&mut self, path: &str) -> bool {
+        let parts: Vec<&str> = path.split('.').collect();
+        let ConfigValue::Map(entries) = &mut self.root else {
+            return false;
+        };
+        remove_in(entries, &parts)
     }
 
     /// 按点分路径设置值；中间缺失的映射会自动创建。

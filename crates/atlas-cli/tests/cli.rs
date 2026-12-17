@@ -1144,11 +1144,42 @@ fn logging_plugin_wasm() -> Vec<u8> {
 
 /// 在 `dir/plugins/<id>/` 写一个开发形态插件（wasmtime 执行器会真正实例化 `plugin.wasm`）。
 fn write_dev_plugin(dir: &PathBuf, id: &str, version: &str, deps: &[&str], payload: &[u8]) {
+    write_dev_plugin_with_permissions(
+        dir,
+        id,
+        version,
+        deps,
+        &[
+            "event.listen",
+            "command.register",
+            "config.read",
+            "config.write",
+            "permission.read",
+        ],
+        payload,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_dev_plugin_with_permissions(
+    dir: &PathBuf,
+    id: &str,
+    version: &str,
+    deps: &[&str],
+    permissions: &[&str],
+    payload: &[u8],
+) {
     let plugin_dir = dir.join("plugins").join(id);
     fs::create_dir_all(&plugin_dir).unwrap();
-    let mut yaml = format!(
-        "id: {id}\nversion: {version}\nentry: plugin.wasm\npermissions:\n  - event.listen\n  - command.register\n  - config.read\n  - config.write\n  - permission.read\n"
-    );
+    let mut yaml = format!("id: {id}\nversion: {version}\nentry: plugin.wasm\n");
+    if permissions.is_empty() {
+        yaml.push_str("permissions: []\n");
+    } else {
+        yaml.push_str("permissions:\n");
+        for permission in permissions {
+            yaml.push_str(&format!("  - {permission}\n"));
+        }
+    }
     if deps.is_empty() {
         yaml.push_str("dependencies: []\n");
     } else {
@@ -3755,5 +3786,230 @@ fn cmd_rejects_retired_root_and_plugin_commands_without_run_loop() {
     assert!(out.status.success(), "stdout={stdout}");
     assert!(stdout.contains("!!atlas ..."), "stdout={stdout}");
     assert!(stdout.contains("!!help"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// P0 ABI 批次：时钟 / 配置 JSON / server_write / permission_set / 定时任务 / 动态补全 /
+// 事件取消 / gate 裁决 / 失败记录持久化（CLI 端到端部分）。
+// ---------------------------------------------------------------------------
+
+fn p0_ops_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!("../../atlas-plugin/tests/fixtures/p0_ops.wat"))
+        .expect("valid p0_ops WAT")
+}
+
+fn gate_deny_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/gate_deny.wat"
+    ))
+    .expect("valid gate_deny WAT")
+}
+
+#[test]
+fn run_p0_plugin_ops_timers_writes_and_permission() {
+    let run_dir = temp_dir("p0-ops-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &run_dir,
+        "p0ops",
+        "1.0.0",
+        &[],
+        &[
+            "command.register",
+            "config.read",
+            "config.write",
+            "permission.write",
+            "server.write",
+            "task.spawn",
+        ],
+        &p0_ops_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!ops\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    stdin.write_all(b"!!atlas permission query Bob\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(600));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 定时任务：on_load 的 0ms 任务触发（timer-ok）；被取消的 1000ms 任务（never）不触发。
+    assert!(
+        stdout.contains("[plugin:p0ops] timer-ok"),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("[plugin:p0ops] never"), "stdout={stdout}");
+    // 时钟：命令回调里 now_ms>0 → clock-ok。
+    assert!(
+        stdout.contains("[plugin:p0ops] clock-ok"),
+        "stdout={stdout}"
+    );
+    // 配置 JSON：命令读 obj 回复 JSON、删除 obj；落盘文件中 obj 已被移除。
+    assert!(
+        stdout.contains(r#"[MCDR] {"a":[1,2],"b":"x"}"#),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("[MCDR] removed"), "stdout={stdout}");
+    assert!(stdout.contains("[MCDR] ops-done"), "stdout={stdout}");
+    let config_text =
+        fs::read_to_string(run_dir.join("config").join("p0ops").join("config.yml")).unwrap();
+    assert!(!config_text.contains("obj:"), "config={config_text}");
+    // server.write：命令写入 `say hi` → 假服务端回显 echo say hi。
+    assert!(stdout.contains("echo say hi"), "stdout={stdout}");
+    // permission_set：on_load 与命令各设置一次 Bob=admin（3），写入 permission.yml。
+    assert!(
+        stdout
+            .contains("[MCDR] 插件 `p0ops` 设置 Bob 的权限等级为 admin (3)，并写入 permission.yml"),
+        "stdout={stdout}"
+    );
+    let permission_text = fs::read_to_string(run_dir.join("permission.yml")).unwrap();
+    assert!(permission_text.contains("- Bob"), "perm={permission_text}");
+    assert!(
+        stdout.contains("Bob 的权限等级为 admin (3)"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn run_gate_plugin_can_deny_server_start() {
+    let run_dir = temp_dir("gate-deny-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &run_dir,
+        "gate",
+        "1.0.0",
+        &[],
+        &["gate.decide"],
+        &gate_deny_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("启动被拒绝：mcdr.server_start_pre 未放行"),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("服务端已启动"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn cmd_applies_p0_plugin_side_effects_and_failure_store() {
+    let dir = init_dir("p0-cmd");
+    write_dev_plugin_with_permissions(
+        &dir,
+        "p0ops",
+        "1.0.0",
+        &[],
+        &[
+            "command.register",
+            "config.read",
+            "config.write",
+            "permission.write",
+            "server.write",
+            "task.spawn",
+        ],
+        &p0_ops_plugin_wasm(),
+    );
+
+    // `cmd` 中 `plugin reloadall` 触发 on_load：permission_set 直接落盘并回显；server_write 无服务端提示。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout
+            .contains("[MCDR] 插件 `p0ops` 设置 Bob 的权限等级为 admin (3)，并写入 permission.yml"),
+        "stdout={stdout}"
+    );
+    let permission_text = fs::read_to_string(dir.join("permission.yml")).unwrap();
+    assert!(permission_text.contains("- Bob"), "perm={permission_text}");
+    let _ = fs::remove_dir_all(&dir);
+
+    // 失败记录持久化：缺权限插件在 `cmd` 中记录 permission 失败 → 写入 `.atlas/state/plugin-failures.log`；
+    // 下一次 `cmd` 仍可见（`plugin info` 的 `失败记录`/`最近错误`）。
+    let dir = init_dir("p0-cmd-failures");
+    write_dev_plugin_with_permissions(
+        &dir,
+        "p0ops",
+        "1.0.0",
+        &[],
+        &["command.register", "config.read", "config.write"],
+        &p0_ops_plugin_wasm(),
+    );
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    assert!(
+        out.status.success(),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let store = dir.join(".atlas").join("state").join("plugin-failures.log");
+    let saved = fs::read_to_string(&store).unwrap();
+    assert!(saved.contains("permission"), "store={saved}");
+    assert!(saved.contains("task.spawn"), "store={saved}");
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "info", "p0ops"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(stdout.contains("失败记录："), "stdout={stdout}");
+    assert!(stdout.contains("最近错误：[permission]"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&dir);
 }

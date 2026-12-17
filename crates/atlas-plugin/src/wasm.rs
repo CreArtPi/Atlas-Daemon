@@ -47,7 +47,11 @@
 //!   返回 `1`/`0`；缺失 `-1`、类型不符/参数非法 `-2`、权限 `-3`、存储 `-4`；
 //! - `config_set_int(key_ptr, key_len, value: i64) -> i32` / `config_set_bool(key_ptr, key_len, value: i32)`：
 //!   写入带类型的配置值（`Int` / `Bool`）；成功 `0`、错误码同上（`-2` 含 value 非 0/1）。
-//!   manifest 可声明 `config` 默认值映射；加载时合并进 `<config>/<plugin_id>/config.yml`（仅补缺失键）。
+//!   manifest 可声明 `config` 默认值映射；加载时合并进 `<config>/<plugin_id>/config.yml`（仅补缺失键）；
+//! - P0 新增（详见 USAGE §5.3.2）：`now_ms() -> i64`；`schedule(delay_ms, payload) -> i32` / `cancel(task_id) -> i32`
+//!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
+//!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
+//!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）。
 //!
 //! 导出：
 //! - `atlas_on_event(name_handle: i64, payload_handle: i64) -> i32`：事件回调；`payload_handle` 为载荷文本：
@@ -56,7 +60,10 @@
 //!   命令回调（`name` 为**完整触发词**，如 `!!pb`、`@foo`、`@@bar`；`args` 为触发词之后的原始参数文本；
 //!   `level` 为调用者权限等级（0–4），`source` 为 `console` 或玩家名）；
 //! - `atlas_on_event` 与 `atlas_on_command` **至少导出其一**；`atlas_on_load`/`atlas_on_unload` 可选；
-//!   返回 `0` 表示成功，非零为插件错误码。
+//!   返回 `0` 表示成功，非零为插件错误码；
+//! - P0 可选导出：`atlas_on_complete(name_handle, args_handle) -> i32`（动态补全，候选经 `reply`）、
+//!   `atlas_on_timer(task_id: i32, payload_handle: i64) -> i32`（定时任务）、
+//!   `atlas_on_gate(name_handle, context_handle) -> i32`（阻塞型事件裁决：0=放行/1=拒绝/2=弃权，需 `gate.decide`）。
 //!
 //! 句柄在**单次回调内**有效（每次回调前清空）；事件回调占 2 个句柄（name、payload），命令回调占 3 个
 //! （name、args、source）；配置 API 直接用线性内存指针/长度。
@@ -67,12 +74,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atlas_core::command::{CommandSource, PermissionResolver};
 use atlas_core::config::{Config as PluginConfig, ConfigValue};
 use atlas_core::event::{Event, EventPayload, InfoSource};
 use atlas_core::permission::PermissionFile;
+use atlas_core::plugin::{PluginPermissionUpdate, PluginServerWrite};
 use wasmtime::{
     AsContextMut, Caller, Config, Engine, Extern, Instance, Linker, Module, Store, StoreLimits,
     StoreLimitsBuilder, Trap, TypedFunc, WasmParams, WasmResults,
@@ -80,8 +88,8 @@ use wasmtime::{
 
 use crate::command_args;
 use crate::host::{
-    CapabilityViolation, CommandArgsUpdate, CommandRegistration, PluginLogLine, PluginRuntime,
-    SubscriptionUpdate,
+    CancelledTask, CapabilityViolation, CommandArgsUpdate, CommandRegistration, PluginLogLine,
+    PluginRuntime, ScheduledTask, SubscriptionUpdate,
 };
 use crate::manifest::{PluginError, PluginManifest};
 
@@ -194,6 +202,18 @@ struct WasmState {
     subscriptions: Vec<String>,
     /// `atlas.set_command_args(_with_prefix)` 暂存的命令参数规格 `(prefix, name, 规格文本)`。
     command_args: Vec<(String, String, String)>,
+    /// `atlas.server_write` 暂存的服务端控制台命令（一次回调内累积）。
+    server_writes: Vec<String>,
+    /// `atlas.permission_set` 暂存的权限修改 `(玩家名, 等级)`。
+    permission_updates: Vec<(String, u8)>,
+    /// 定时任务自增 ID（`atlas.schedule` 返回）。
+    next_task_id: i32,
+    /// `atlas.schedule` 暂存的定时任务 `(task_id, delay_ms, payload)`。
+    scheduled_tasks: Vec<(i32, i64, String)>,
+    /// `atlas.cancel` 暂存的任务取消 ID。
+    cancelled_tasks: Vec<i32>,
+    /// 当前事件回调中是否调用了 `atlas.event_cancel`。
+    event_cancelled: bool,
     /// epoch deadline 增量（宿主内做阻塞 I/O 后据此重新布防，避免 I/O 耗时触发 Interrupt）。
     epoch_deadline_ticks: u64,
     limits: StoreLimits,
@@ -207,6 +227,9 @@ struct WasmInstance {
     on_load: Option<TypedFunc<(), i32>>,
     on_unload: Option<TypedFunc<(), i32>>,
     on_command: Option<TypedFunc<(i64, i64, i32, i64), i32>>,
+    on_complete: Option<TypedFunc<(i64, i64), i32>>,
+    on_timer: Option<TypedFunc<(i32, i64), i32>>,
+    on_gate: Option<TypedFunc<(i64, i64), i32>>,
     needs_rebuild: bool,
 }
 
@@ -524,6 +547,74 @@ fn config_write_value(
         return Err(-4);
     }
     Ok(())
+}
+
+/// 删除插件配置键（权限/键校验/存储/epoch 重布）；`Err(code)` 为错误返回码，`Ok(false)` 键不存在。
+fn config_remove_value(
+    caller: &mut Caller<'_, WasmState>,
+    key_ptr: i32,
+    key_len: i32,
+    capability: &'static str,
+    api: &'static str,
+) -> Result<bool, i32> {
+    let Some(key) = read_guest_string(caller, key_ptr, key_len) else {
+        return Err(-2);
+    };
+    if validate_config_key(&key).is_err() {
+        return Err(-2);
+    }
+    let deadline_ticks = caller.data().epoch_deadline_ticks;
+    let state = caller.data_mut();
+    if !state.permissions.iter().any(|p| p == capability) {
+        state.violations.push((capability, api));
+        return Err(-3);
+    }
+    let Some(path) = state.config_path.clone() else {
+        return Err(-4);
+    };
+    let loaded = load_plugin_config(&path);
+    caller.as_context_mut().set_epoch_deadline(deadline_ticks);
+    let Ok(mut config) = loaded else {
+        return Err(-4);
+    };
+    if !config.remove(&key) {
+        return Ok(false);
+    }
+    let saved = save_plugin_config(&path, &config);
+    caller.as_context_mut().set_epoch_deadline(deadline_ticks);
+    if saved.is_err() {
+        return Err(-4);
+    }
+    Ok(true)
+}
+
+/// 一次回调期间累积在 [`WasmState`] 中的副作用（回调结束后取出并释放实例借用，再并入运行时队列）。
+#[derive(Default)]
+struct SideEffects {
+    logs: Vec<LogEntry>,
+    registrations: Vec<(String, String, String, u8)>,
+    command_args: Vec<(String, String, String)>,
+    violations: Vec<(&'static str, &'static str)>,
+    subscriptions: Vec<String>,
+    server_writes: Vec<String>,
+    permission_updates: Vec<(String, u8)>,
+    scheduled_tasks: Vec<(i32, i64, String)>,
+    cancelled_tasks: Vec<i32>,
+}
+
+fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
+    let state = store.data_mut();
+    SideEffects {
+        logs: std::mem::take(&mut state.logs),
+        registrations: std::mem::take(&mut state.registrations),
+        command_args: std::mem::take(&mut state.command_args),
+        violations: std::mem::take(&mut state.violations),
+        subscriptions: state.subscriptions.clone(),
+        server_writes: std::mem::take(&mut state.server_writes),
+        permission_updates: std::mem::take(&mut state.permission_updates),
+        scheduled_tasks: std::mem::take(&mut state.scheduled_tasks),
+        cancelled_tasks: std::mem::take(&mut state.cancelled_tasks),
+    }
 }
 
 fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
@@ -1001,6 +1092,227 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 set_command_args_with_prefix", error))?;
+    linker
+        .func_wrap("atlas", "now_ms", |_caller: Caller<'_, WasmState>| -> i64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0)
+        })
+        .map_err(|error| wasm_error("注册宿主函数 now_ms", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "schedule",
+            |mut caller: Caller<'_, WasmState>,
+             delay_ms: i64,
+             payload_ptr: i32,
+             payload_len: i32|
+             -> i32 {
+                let Some(payload) = read_guest_string(&mut caller, payload_ptr, payload_len) else {
+                    return -2;
+                };
+                if !(0..=86_400_000).contains(&delay_ms) || payload.len() > 4096 {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "task.spawn") {
+                    state.violations.push(("task.spawn", "schedule"));
+                    return -3;
+                }
+                if state.scheduled_tasks.len() >= 32 {
+                    return -2;
+                }
+                state.next_task_id = state.next_task_id.wrapping_add(1).max(1);
+                let task_id = state.next_task_id;
+                state.scheduled_tasks.push((task_id, delay_ms, payload));
+                task_id
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 schedule", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "cancel",
+            |mut caller: Caller<'_, WasmState>, task_id: i32| -> i32 {
+                if task_id <= 0 {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "task.spawn") {
+                    state.violations.push(("task.spawn", "cancel"));
+                    return -3;
+                }
+                state.cancelled_tasks.push(task_id);
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 cancel", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "server_write",
+            |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i32 {
+                let Some(line) = read_guest_string(&mut caller, ptr, len) else {
+                    return -2;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty()
+                    || line.len() > 1024
+                    || line.contains('\n')
+                    || line.contains('\r')
+                {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "server.write") {
+                    state.violations.push(("server.write", "server_write"));
+                    return -3;
+                }
+                state.server_writes.push(trimmed.to_owned());
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 server_write", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "permission_set",
+            |mut caller: Caller<'_, WasmState>, name_ptr: i32, name_len: i32, level: i32| -> i32 {
+                let Some(player) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                let valid_name = !player.is_empty()
+                    && player.len() <= 64
+                    && !player
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control());
+                if !valid_name || !(0..=4).contains(&level) {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "permission.write") {
+                    state
+                        .violations
+                        .push(("permission.write", "permission_set"));
+                    return -3;
+                }
+                state.permission_updates.push((player, level as u8));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 permission_set", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_get_json",
+            |mut caller: Caller<'_, WasmState>,
+             key_ptr: i32,
+             key_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                match config_read_value(
+                    &mut caller,
+                    key_ptr,
+                    key_len,
+                    "config.read",
+                    "config_get_json",
+                ) {
+                    Err(code) => code,
+                    Ok(None) => -1,
+                    Ok(Some(value)) => {
+                        let text = crate::json::to_json(&value);
+                        let bytes = text.as_bytes();
+                        if bytes.len() > 64 * 1024 {
+                            return -4;
+                        }
+                        let len = bytes.len();
+                        if out_ptr != 0
+                            && (out_len as usize) >= len
+                            && !write_guest_bytes(&mut caller, out_ptr, bytes)
+                        {
+                            return -2;
+                        }
+                        len.min(i32::MAX as usize) as i32
+                    }
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_get_json", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_set_json",
+            |mut caller: Caller<'_, WasmState>,
+             key_ptr: i32,
+             key_len: i32,
+             value_ptr: i32,
+             value_len: i32|
+             -> i32 {
+                let Some(value_text) = read_guest_string(&mut caller, value_ptr, value_len) else {
+                    return -2;
+                };
+                if value_text.len() > 64 * 1024 {
+                    return -2;
+                }
+                let Ok(value) = crate::json::parse_json(&value_text) else {
+                    return -2;
+                };
+                match config_write_value(
+                    &mut caller,
+                    key_ptr,
+                    key_len,
+                    value,
+                    "config.write",
+                    "config_set_json",
+                ) {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_set_json", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_remove",
+            |mut caller: Caller<'_, WasmState>, key_ptr: i32, key_len: i32| -> i32 {
+                match config_remove_value(
+                    &mut caller,
+                    key_ptr,
+                    key_len,
+                    "config.write",
+                    "config_remove",
+                ) {
+                    Err(code) => code,
+                    Ok(false) => -1,
+                    Ok(true) => 0,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_remove", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "event_cancel",
+            |mut caller: Caller<'_, WasmState>| -> i32 {
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "event.listen") {
+                    state.violations.push(("event.listen", "event_cancel"));
+                    return -3;
+                }
+                if state.event_payload.is_none() {
+                    return -1;
+                }
+                state.event_cancelled = true;
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 event_cancel", error))?;
     Ok(linker)
 }
 
@@ -1051,6 +1363,11 @@ pub struct WasmRuntime {
     pending_subscriptions: Vec<SubscriptionUpdate>,
     pending_command_args: Vec<CommandArgsUpdate>,
     pending_violations: Vec<CapabilityViolation>,
+    pending_server_writes: Vec<PluginServerWrite>,
+    pending_permission_updates: Vec<PluginPermissionUpdate>,
+    pending_scheduled_tasks: Vec<ScheduledTask>,
+    pending_cancelled_tasks: Vec<CancelledTask>,
+    pending_cancelled_events: Vec<(String, String)>,
     config_dir: Option<PathBuf>,
     permission_file: Option<PermissionFile>,
     stats: WasmRuntimeStats,
@@ -1083,6 +1400,11 @@ impl WasmRuntime {
             pending_subscriptions: Vec::new(),
             pending_command_args: Vec::new(),
             pending_violations: Vec::new(),
+            pending_server_writes: Vec::new(),
+            pending_permission_updates: Vec::new(),
+            pending_scheduled_tasks: Vec::new(),
+            pending_cancelled_tasks: Vec::new(),
+            pending_cancelled_events: Vec::new(),
             config_dir: None,
             permission_file: None,
             stats: WasmRuntimeStats::default(),
@@ -1097,15 +1419,80 @@ impl WasmRuntime {
             .map(|dir| dir.join(plugin_id).join("config.yml"))
     }
 
-    /// 收集本次回调产生的权限违规（未声明权限的 host API 调用）。
-    fn drain_violations(&mut self, plugin_id: &str, store: &mut Store<WasmState>) {
-        for (capability, api) in std::mem::take(&mut store.data_mut().violations) {
+    /// 把本次回调收集到的副作用并入运行时队列（供宿主在回调后 drain）。
+    fn apply_side_effects(&mut self, plugin_id: &str, effects: SideEffects) {
+        for entry in effects.logs {
+            self.logs.push(PluginLog {
+                plugin_id: plugin_id.to_owned(),
+                level: entry.level,
+                message: entry.message,
+            });
+        }
+        for (prefix, name, description, level) in effects.registrations {
+            self.pending_registrations.push(CommandRegistration {
+                plugin_id: plugin_id.to_owned(),
+                prefix,
+                name,
+                description,
+                level,
+            });
+        }
+        for (prefix, name, spec) in effects.command_args {
+            self.pending_command_args.push(CommandArgsUpdate {
+                plugin_id: plugin_id.to_owned(),
+                prefix,
+                name,
+                spec,
+            });
+        }
+        for (capability, api) in effects.violations {
             self.pending_violations.push(CapabilityViolation {
                 plugin_id: plugin_id.to_owned(),
                 capability,
                 api,
             });
         }
+        if !effects.subscriptions.is_empty() {
+            self.pending_subscriptions.push(SubscriptionUpdate {
+                plugin_id: plugin_id.to_owned(),
+                patterns: effects.subscriptions,
+            });
+        }
+        for line in effects.server_writes {
+            self.pending_server_writes.push(PluginServerWrite {
+                plugin_id: plugin_id.to_owned(),
+                line,
+            });
+        }
+        for (player, level) in effects.permission_updates {
+            self.pending_permission_updates
+                .push(PluginPermissionUpdate {
+                    plugin_id: plugin_id.to_owned(),
+                    player,
+                    level,
+                });
+        }
+        for (task_id, delay_ms, payload) in effects.scheduled_tasks {
+            self.pending_scheduled_tasks.push(ScheduledTask {
+                plugin_id: plugin_id.to_owned(),
+                task_id,
+                delay_ms,
+                payload,
+            });
+        }
+        for task_id in effects.cancelled_tasks {
+            self.pending_cancelled_tasks.push(CancelledTask {
+                plugin_id: plugin_id.to_owned(),
+                task_id,
+            });
+        }
+    }
+
+    /// 收集本次回调的全部副作用（日志/命令注册/参数规格/权限违规/订阅/服务端写入/权限修改/定时任务/
+    /// 任务取消）并入运行时队列（供宿主在回调后 drain）。
+    fn drain_side_effects(&mut self, plugin_id: &str, store: &mut Store<WasmState>) {
+        let effects = collect_side_effects(store);
+        self.apply_side_effects(plugin_id, effects);
     }
 
     pub fn config(&self) -> &WasmRuntimeConfig {
@@ -1150,6 +1537,12 @@ impl WasmRuntime {
             event_payload: None,
             subscriptions: Vec::new(),
             command_args: Vec::new(),
+            server_writes: Vec::new(),
+            permission_updates: Vec::new(),
+            next_task_id: 0,
+            scheduled_tasks: Vec::new(),
+            cancelled_tasks: Vec::new(),
+            event_cancelled: false,
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
             limits,
         };
@@ -1173,6 +1566,10 @@ impl WasmRuntime {
             &mut store,
             "atlas_on_command",
         )?;
+        let on_complete =
+            optional_export::<(i64, i64), i32>(&instance, &mut store, "atlas_on_complete")?;
+        let on_timer = optional_export::<(i32, i64), i32>(&instance, &mut store, "atlas_on_timer")?;
+        let on_gate = optional_export::<(i64, i64), i32>(&instance, &mut store, "atlas_on_gate")?;
         // 允许只处理命令或只处理事件的插件，但两者至少导出其一。
         if on_event.is_none() && on_command.is_none() {
             return Err(PluginError::Io(
@@ -1187,6 +1584,9 @@ impl WasmRuntime {
             on_load,
             on_unload,
             on_command,
+            on_complete,
+            on_timer,
+            on_gate,
             needs_rebuild: false,
         };
         if let Some(on_load) = wasm_instance.on_load.as_ref() {
@@ -1225,17 +1625,6 @@ impl WasmRuntime {
         Ok(())
     }
 
-    /// 报告当前订阅快照（仅在非空时上报；空表示接收全部事件）。
-    fn report_subscriptions(&mut self, plugin_id: &str, store: &mut Store<WasmState>) {
-        let patterns = store.data().subscriptions.clone();
-        if !patterns.is_empty() {
-            self.pending_subscriptions.push(SubscriptionUpdate {
-                plugin_id: plugin_id.to_owned(),
-                patterns,
-            });
-        }
-    }
-
     /// 确认插件实例存在；trap 后惰性重建实例（保留 Store 与宿主状态约定，重建后为新 Store/实例）。
     fn ensure_instance(&mut self, plugin_id: &str) -> Result<(), PluginError> {
         let Some(existing) = self.instances.get(plugin_id) else {
@@ -1245,22 +1634,11 @@ impl WasmRuntime {
             let module = existing.module.clone();
             let permissions = existing.store.data().permissions.clone();
             let mut fresh = self.instantiate(&module, plugin_id, &permissions)?;
-            self.drain_violations(plugin_id, &mut fresh.store);
-            self.report_subscriptions(plugin_id, &mut fresh.store);
+            self.drain_side_effects(plugin_id, &mut fresh.store);
             self.instances.insert(plugin_id.to_owned(), fresh);
             self.stats.rebuilds += 1;
         }
         Ok(())
-    }
-
-    fn drain_logs(&mut self, plugin_id: &str, store: &mut Store<WasmState>) {
-        for entry in std::mem::take(&mut store.data_mut().logs) {
-            self.logs.push(PluginLog {
-                plugin_id: plugin_id.to_owned(),
-                level: entry.level,
-                message: entry.message,
-            });
-        }
     }
 }
 
@@ -1281,41 +1659,8 @@ impl PluginRuntime for WasmRuntime {
             self.apply_config_defaults(&plugin_id, &defaults)?;
         }
         let mut instance = self.instantiate(&module, &plugin_id, &permissions)?;
-        // `atlas_on_load` 期间写入 Store 内的日志/违规并入运行时队列（供宿主取走）。
-        for entry in std::mem::take(&mut instance.store.data_mut().logs) {
-            self.logs.push(PluginLogLine {
-                plugin_id: plugin_id.clone(),
-                level: entry.level,
-                message: entry.message,
-            });
-        }
-        for (prefix, name, description, level) in
-            std::mem::take(&mut instance.store.data_mut().registrations)
-        {
-            self.pending_registrations.push(CommandRegistration {
-                plugin_id: plugin_id.clone(),
-                prefix,
-                name,
-                description,
-                level,
-            });
-        }
-        for (prefix, name, spec) in std::mem::take(&mut instance.store.data_mut().command_args) {
-            self.pending_command_args.push(CommandArgsUpdate {
-                plugin_id: plugin_id.clone(),
-                prefix,
-                name,
-                spec,
-            });
-        }
-        for (capability, api) in std::mem::take(&mut instance.store.data_mut().violations) {
-            self.pending_violations.push(CapabilityViolation {
-                plugin_id: plugin_id.clone(),
-                capability,
-                api,
-            });
-        }
-        self.report_subscriptions(&plugin_id, &mut instance.store);
+        // `atlas_on_load` 期间写入 Store 内的日志/注册/违规/服务端写入等并入运行时队列（供宿主取走）。
+        self.drain_side_effects(&plugin_id, &mut instance.store);
         self.instances.insert(plugin_id, instance);
         self.stats.loads += 1;
         Ok(())
@@ -1336,14 +1681,7 @@ impl PluginRuntime for WasmRuntime {
         } else {
             Ok(0)
         };
-        self.drain_logs(plugin_id, &mut instance.store);
-        for (capability, api) in std::mem::take(&mut instance.store.data_mut().violations) {
-            self.pending_violations.push(CapabilityViolation {
-                plugin_id: plugin_id.to_owned(),
-                capability,
-                api,
-            });
-        }
+        self.drain_side_effects(plugin_id, &mut instance.store);
         instance.store.data_mut().registrations.clear();
         instance.store.data_mut().replies.clear();
         match result {
@@ -1379,6 +1717,7 @@ impl PluginRuntime for WasmRuntime {
             state.handles.push(name);
             state.handles.push(payload);
             state.event_payload = Some(event.payload.clone());
+            state.event_cancelled = false;
         }
         let armed = arm(&mut instance.store, &self.config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
@@ -1391,49 +1730,20 @@ impl PluginRuntime for WasmRuntime {
             },
             Err(error) => Err((None, error.to_string())),
         };
-        // 收集本次回调产生的插件日志/命令注册（`atlas` 宿主函数写入 Store 内的状态）。
-        for entry in std::mem::take(&mut instance.store.data_mut().logs) {
-            self.logs.push(PluginLog {
-                plugin_id: plugin_id.to_owned(),
-                level: entry.level,
-                message: entry.message,
-            });
-        }
-        for (prefix, name, description, level) in
-            std::mem::take(&mut instance.store.data_mut().registrations)
+        // 收集本次回调产生的全部副作用（日志/注册/违规/服务端写入/定时任务/取消等）。
+        let cancelled = instance.store.data().event_cancelled;
+        let effects = collect_side_effects(&mut instance.store);
         {
-            self.pending_registrations.push(CommandRegistration {
-                plugin_id: plugin_id.to_owned(),
-                prefix,
-                name,
-                description,
-                level,
-            });
+            let state = instance.store.data_mut();
+            state.replies.clear();
+            state.event_payload = None;
+            state.event_cancelled = false;
         }
-        for (prefix, name, spec) in std::mem::take(&mut instance.store.data_mut().command_args) {
-            self.pending_command_args.push(CommandArgsUpdate {
-                plugin_id: plugin_id.to_owned(),
-                prefix,
-                name,
-                spec,
-            });
+        self.apply_side_effects(plugin_id, effects);
+        if cancelled {
+            self.pending_cancelled_events
+                .push((plugin_id.to_owned(), event.name.clone()));
         }
-        for (capability, api) in std::mem::take(&mut instance.store.data_mut().violations) {
-            self.pending_violations.push(CapabilityViolation {
-                plugin_id: plugin_id.to_owned(),
-                capability,
-                api,
-            });
-        }
-        let subscriptions = instance.store.data().subscriptions.clone();
-        if !subscriptions.is_empty() {
-            self.pending_subscriptions.push(SubscriptionUpdate {
-                plugin_id: plugin_id.to_owned(),
-                patterns: subscriptions,
-            });
-        }
-        instance.store.data_mut().replies.clear();
-        instance.store.data_mut().event_payload = None;
         match outcome {
             Ok(0) => {
                 self.stats.events_ok += 1;
@@ -1505,6 +1815,201 @@ impl PluginRuntime for WasmRuntime {
         std::mem::take(&mut self.pending_violations)
     }
 
+    fn take_server_writes(&mut self) -> Vec<PluginServerWrite> {
+        std::mem::take(&mut self.pending_server_writes)
+    }
+
+    fn take_permission_updates(&mut self) -> Vec<PluginPermissionUpdate> {
+        std::mem::take(&mut self.pending_permission_updates)
+    }
+
+    fn take_scheduled_tasks(&mut self) -> Vec<ScheduledTask> {
+        std::mem::take(&mut self.pending_scheduled_tasks)
+    }
+
+    fn take_cancelled_tasks(&mut self) -> Vec<CancelledTask> {
+        std::mem::take(&mut self.pending_cancelled_tasks)
+    }
+
+    fn take_cancelled_events(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_cancelled_events)
+    }
+
+    fn on_complete(
+        &mut self,
+        plugin_id: &str,
+        trigger: &str,
+        args_prefix: &str,
+    ) -> Result<Option<Vec<String>>, PluginError> {
+        self.ensure_instance(plugin_id)?;
+        let Some(instance) = self.instances.get_mut(plugin_id) else {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
+        };
+        let Some(on_complete) = instance.on_complete.as_ref() else {
+            return Ok(None);
+        };
+        {
+            let state = instance.store.data_mut();
+            state.handles.clear();
+            state.handles.push(trigger.as_bytes().to_vec());
+            state.handles.push(args_prefix.as_bytes().to_vec());
+            state.replies.clear();
+        }
+        let armed = arm(&mut instance.store, &self.config);
+        let outcome: Result<i32, (Option<String>, String)> = match armed {
+            Ok(()) => match on_complete.call(&mut instance.store, (0, 1)) {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    let kind = trap_kind(&error);
+                    Err((kind, error.to_string()))
+                }
+            },
+            Err(error) => Err((None, error.to_string())),
+        };
+        let replies = std::mem::take(&mut instance.store.data_mut().replies);
+        let effects = collect_side_effects(&mut instance.store);
+        self.apply_side_effects(plugin_id, effects);
+        match outcome {
+            Ok(0) => Ok(Some(replies)),
+            Ok(code) => Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 动态补全 `{trigger}` 返回错误码 {code}"
+            ))),
+            Err((kind, message)) => {
+                if kind.is_some() {
+                    self.stats.traps += 1;
+                    if let Some(instance) = self.instances.get_mut(plugin_id) {
+                        instance.needs_rebuild = true;
+                    }
+                }
+                match kind {
+                    Some(kind) => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 动态补全 `{trigger}` trap：{kind}（{message}）"
+                    ))),
+                    None => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 动态补全 `{trigger}` 执行失败：{message}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn on_timer(
+        &mut self,
+        plugin_id: &str,
+        task_id: i32,
+        payload: &str,
+    ) -> Result<(), PluginError> {
+        self.ensure_instance(plugin_id)?;
+        let Some(instance) = self.instances.get_mut(plugin_id) else {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
+        };
+        let Some(on_timer) = instance.on_timer.as_ref() else {
+            return Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 未导出 `atlas_on_timer(task_id: i32, payload: i64) -> i32`（无法执行定时任务 `{task_id}`）"
+            )));
+        };
+        {
+            let state = instance.store.data_mut();
+            state.handles.clear();
+            state.handles.push(payload.as_bytes().to_vec());
+            state.replies.clear();
+        }
+        let armed = arm(&mut instance.store, &self.config);
+        let outcome: Result<i32, (Option<String>, String)> = match armed {
+            Ok(()) => match on_timer.call(&mut instance.store, (task_id, 0)) {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    let kind = trap_kind(&error);
+                    Err((kind, error.to_string()))
+                }
+            },
+            Err(error) => Err((None, error.to_string())),
+        };
+        let effects = collect_side_effects(&mut instance.store);
+        instance.store.data_mut().replies.clear();
+        self.apply_side_effects(plugin_id, effects);
+        match outcome {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 定时任务 `{task_id}` 返回错误码 {code}"
+            ))),
+            Err((kind, message)) => {
+                if kind.is_some() {
+                    self.stats.traps += 1;
+                    if let Some(instance) = self.instances.get_mut(plugin_id) {
+                        instance.needs_rebuild = true;
+                    }
+                }
+                match kind {
+                    Some(kind) => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 定时任务 `{task_id}` trap：{kind}（{message}）"
+                    ))),
+                    None => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 定时任务 `{task_id}` 执行失败：{message}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn on_gate(
+        &mut self,
+        plugin_id: &str,
+        event: &str,
+        context: &str,
+    ) -> Result<Option<i32>, PluginError> {
+        self.ensure_instance(plugin_id)?;
+        let Some(instance) = self.instances.get_mut(plugin_id) else {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
+        };
+        let Some(on_gate) = instance.on_gate.as_ref() else {
+            return Ok(None);
+        };
+        {
+            let state = instance.store.data_mut();
+            state.handles.clear();
+            state.handles.push(event.as_bytes().to_vec());
+            state.handles.push(context.as_bytes().to_vec());
+            state.replies.clear();
+        }
+        let armed = arm(&mut instance.store, &self.config);
+        let outcome: Result<i32, (Option<String>, String)> = match armed {
+            Ok(()) => match on_gate.call(&mut instance.store, (0, 1)) {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    let kind = trap_kind(&error);
+                    Err((kind, error.to_string()))
+                }
+            },
+            Err(error) => Err((None, error.to_string())),
+        };
+        let effects = collect_side_effects(&mut instance.store);
+        instance.store.data_mut().replies.clear();
+        self.apply_side_effects(plugin_id, effects);
+        match outcome {
+            Ok(code) if (0..=2).contains(&code) => Ok(Some(code)),
+            Ok(code) => Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 裁决 `{event}` 返回非法码 {code}（期望 0=放行/1=拒绝/2=弃权）"
+            ))),
+            Err((kind, message)) => {
+                if kind.is_some() {
+                    self.stats.traps += 1;
+                    if let Some(instance) = self.instances.get_mut(plugin_id) {
+                        instance.needs_rebuild = true;
+                    }
+                }
+                match kind {
+                    Some(kind) => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 裁决 `{event}` trap：{kind}（{message}）"
+                    ))),
+                    None => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 裁决 `{event}` 执行失败：{message}"
+                    ))),
+                }
+            }
+        }
+    }
+
     fn on_command(
         &mut self,
         plugin_id: &str,
@@ -1552,46 +2057,8 @@ impl PluginRuntime for WasmRuntime {
             Err(error) => Err((None, error.to_string())),
         };
         let replies = std::mem::take(&mut instance.store.data_mut().replies);
-        for (prefix, name, description, level) in
-            std::mem::take(&mut instance.store.data_mut().registrations)
-        {
-            self.pending_registrations.push(CommandRegistration {
-                plugin_id: plugin_id.to_owned(),
-                prefix,
-                name,
-                description,
-                level,
-            });
-        }
-        for (prefix, name, spec) in std::mem::take(&mut instance.store.data_mut().command_args) {
-            self.pending_command_args.push(CommandArgsUpdate {
-                plugin_id: plugin_id.to_owned(),
-                prefix,
-                name,
-                spec,
-            });
-        }
-        for entry in std::mem::take(&mut instance.store.data_mut().logs) {
-            self.logs.push(PluginLog {
-                plugin_id: plugin_id.to_owned(),
-                level: entry.level,
-                message: entry.message,
-            });
-        }
-        for (capability, api) in std::mem::take(&mut instance.store.data_mut().violations) {
-            self.pending_violations.push(CapabilityViolation {
-                plugin_id: plugin_id.to_owned(),
-                capability,
-                api,
-            });
-        }
-        let subscriptions = instance.store.data().subscriptions.clone();
-        if !subscriptions.is_empty() {
-            self.pending_subscriptions.push(SubscriptionUpdate {
-                plugin_id: plugin_id.to_owned(),
-                patterns: subscriptions,
-            });
-        }
+        let effects = collect_side_effects(&mut instance.store);
+        self.apply_side_effects(plugin_id, effects);
         match outcome {
             Ok(0) => {
                 self.stats.commands_ok += 1;

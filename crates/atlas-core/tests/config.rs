@@ -225,3 +225,23 @@ fn utf8_bom_is_tolerated() {
     let plain = Config::parse("id: demo\n").unwrap();
     assert_eq!(plain.get_str("id"), Some("demo"));
 }
+
+#[test]
+fn remove_deletes_nested_keys_and_reports_missing() {
+    let mut config = Config::parse("a:\n  b: 1\n  c:\n    - x\n    - y\nd: 2\n").unwrap();
+    assert!(config.get("a.b").is_some());
+    assert!(config.remove("a.b"));
+    assert!(config.get("a.b").is_none());
+    assert!(config.get("a.c").is_some());
+    assert!(config.remove("a.c"));
+    assert!(config.get("a.c").is_none());
+    // 删除缺失键/父路径非映射 → false，且不影响其它键。
+    assert!(!config.remove("a.b"));
+    assert!(!config.remove("a.c.0"));
+    assert!(!config.remove("d.x"));
+    assert!(config.get("d").is_some());
+    // 渲染可往返。
+    let text = config.to_yaml();
+    let reparsed = Config::parse(&text).unwrap();
+    assert_eq!(reparsed.get_i64("d"), Some(2));
+}

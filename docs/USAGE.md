@@ -278,8 +278,8 @@ config:                      # 可选：插件配置默认值（加载时合并�
   enabled: true
 ```
 
-可声明权限（当前清单，原型草案）：`event.listen`、`command.register`、`config.read`、`config.write`、`permission.read`、`server.write`、`task.spawn`。
-- **已生效**：`event.listen`（事件回调）、`command.register`（注册命令）、`config.read`/`config.write`（配置 API）、`permission.read`（权限查询 API）；`server.write`/`task.spawn` 为预留。
+可声明权限（当前清单，原型草案）：`event.listen`、`command.register`、`config.read`、`config.write`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
+- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性定时任务）、`gate.decide`（阻塞型事件裁决）。
 - 事件回调需要 `event.listen`；注册命令需要 `command.register`（未声明时的注册会被拒绝并记录 `stage="command"` 失败）；配置 API 未声明对应权限时调用返回 `-3` 并记录 `stage="permission"` 违规（不自动禁用）。
 - 依赖不变量：已加载插件的依赖必须已加载且版本满足；`unload`/`disable` 遇已加载依赖者拒绝；缺失/版本不符/循环依赖明确报错。
 - `config`：可选的插件配置默认值映射（标量/嵌套映射；不能为 null）；加载插件时合并进 `config/<plugin_id>/config.yml`（只补缺失键，已有值保留并写回），随后 `atlas_on_load` 即可读到；未启用配置存储时跳过。
@@ -310,6 +310,15 @@ config:                      # 可选：插件配置默认值（加载时合并�
 | `subscribe(pattern_ptr, pattern_len) -> i32` | 声明只接收匹配的事件（需 `event.listen`）；`pattern` 为精确事件名、`*`（全部）或尾部通配（`mcdr.*`、`mcdr.player_*`）；可多次调用累加；返回 0/`-2`/`-3`（记 `permission` 违规） |
 | `permission_level(name_ptr, name_len) -> i32` | 查询来源权限等级（需 `permission.read`）；`name`：`console`、`plugin:<id>`、`remote:<principal>` 或玩家名；返回 0–4；`-1` 参数非法、`-2` 权限不足（记 `permission` 违规）、`-3` 尚无权限快照 |
 | `event_field(field_ptr, field_len, out_ptr, out_len) -> i32` | 读取当前事件的结构化字段（事件回调内有效）；返回值长度（`out_ptr != 0 && out_len >= 长度` 时写入）；字段缺失/不在事件回调中 `-1`、参数非法 `-2` |
+| `now_ms() -> i64` | 当前 Unix 时间（毫秒）；无权限要求 |
+| `schedule(delay_ms: i64, payload_ptr: i32, payload_len: i32) -> i32` | 注册一次性定时任务（需 `task.spawn`）；`delay_ms` `0..=86_400_000`、payload ≤4096 字节、每次回调最多 32 个；返回任务 ID（>0）或 `-2`/`-3`；到点调用 `atlas_on_timer` |
+| `cancel(task_id: i32) -> i32` | 取消尚未触发的定时任务（需 `task.spawn`）；`0` 已受理、`-2` 参数非法、`-3` 权限不足（尽力而为：已触发则无效） |
+| `server_write(ptr: i32, len: i32) -> i32` | 排队一行服务端控制台命令（需 `server.write`）；非空、≤1024 字节、不含换行；`0` 已入队、`-2` 参数非法、`-3` 权限不足；由控制循环写入服务端 stdin |
+| `permission_set(name_ptr: i32, name_len: i32, level: i32) -> i32` | 排队修改玩家权限（需 `permission.write`）；名 1–64 字节、无空白/控制字符；`level` 0–4；`0` 已入队、`-2` 参数非法、`-3` 权限不足；由控制循环写回 `permission.yml` 并同步快照（`cmd` 中直接落盘） |
+| `config_get_json(key_ptr, key_len, out_ptr, out_len) -> i32` | 读任意配置值（含对象/数组）并返回 JSON 文本（需 `config.read`）；≤64 KiB；缺失 `-1`、参数非法 `-2`、权限 `-3`、存储 `-4` |
+| `config_set_json(key_ptr, key_len, value_ptr, value_len) -> i32` | 用 JSON 文本写配置值（对象/数组/字符串/数字/布尔/null；需 `config.write`）；≤64 KiB、嵌套 ≤32 层；`0` 成功、`-2` JSON/键/参数非法、`-3` 权限、`-4` 存储 |
+| `config_remove(key_ptr, key_len) -> i32` | 删除配置键（需 `config.write`）；`0` 成功、`-1` 不存在、`-2` 键非法、`-3` 权限、`-4` 存储 |
+| `event_cancel() -> i32` | 取消当前事件对**后续插件**的分发（需 `event.listen`；仅事件回调内有效）；`0` 成功、`-1` 不在事件回调、`-3` 权限不足 |
 
 **导出**
 
@@ -318,9 +327,12 @@ config:                      # 可选：插件配置默认值（加载时合并�
 | `atlas_on_event(name_handle: i64, payload_handle: i64) -> i32` | 事件回调；`name`=事件 ID（如 `mcdr.general_info`），`payload`=载荷文本。返回 0 成功、非 0 为插件错误码 |
 | `atlas_on_command(name_handle: i64, args_handle: i64, level: i32, source_handle: i64) -> i32` | 命令回调；`name`=**完整触发词**（如 `!!pb`、`@foo`、`@@bar`），`args`=触发词之后的原始参数文本，`level`=调用者权限等级，`source`=`console` 或玩家名。返回 0/非 0 同上 |
 | `atlas_on_load() -> i32`、`atlas_on_unload() -> i32` | 可选：加载/卸载回调 |
+| `atlas_on_complete(name_handle: i64, args_handle: i64) -> i32` | 可选：动态命令补全；`name`=完整触发词、`args`=触发词之后的参数前缀；候选经 `reply` 返回；导出时优先于静态 spec 候选（返回空 = 明确无候选），未导出/失败回退 spec |
+| `atlas_on_timer(task_id: i32, payload_handle: i64) -> i32` | 可选：定时任务回调（`atlas.schedule`）；`payload` 为注册时传入文本；返回 0 成功，非 0/失败记 `stage="task"` |
+| `atlas_on_gate(name_handle: i64, context_handle: i64) -> i32` | 可选：阻塞型事件裁决（需 manifest `gate.decide`）；`0` 放行、`1` 拒绝、`2` 弃权，其它值按失败（`stage="gate"`）；仅在模块/默认 gate 放行后追加裁决，任一插件拒绝即拒绝 |
 
 - `atlas_on_event` 与 `atlas_on_command` **至少导出其一**（纯事件或纯命令插件皆可）；都没有则加载失败。
-- **句柄**在单次回调内有效（每次回调前清空）：事件回调占 2 个（0=name、1=payload），命令回调占 3 个（0=name=完整触发词、1=args、2=source）。大 payload 可经 `handle_read` 分块读取，不必一次拷入。
+- **句柄**在单次回调内有效（每次回调前清空）：事件回调占 2 个（0=name、1=payload），命令回调占 3 个（0=name=完整触发词、1=args、2=source），动态补全占 2 个（0=trigger、1=args_prefix），定时任务占 1 个（0=payload），裁决占 2 个（0=event、1=context）。大 payload 可经 `handle_read` 分块读取，不必一次拷入。
 - 事件载荷文本（兼容原型）：`none`、`info:<message>`、`player:<name>`、`text:<text>`、`plugin:<id>`。**新插件请用 `atlas.event_field` 读取结构化字段**（见下），不必解析前缀。
 - **完整触发词与命名空间**：触发词 = `prefix + name`；`prefix` 1–16 字节、非空、无空白/控制字符（允许任意其它字符，如 `!!`、`@`、`@@`、`#`）；`name` `[a-z][a-z0-9_]*`、1–32；触发词 ≤64 字节；**大小写敏感、整词精确**（触发词后须为空白或行尾）。保留命名空间：`!!atlas*`（含 `!!atlas`、`!!atlasfoo`）、旧根 `!!MCDR` 及其大小写变体（`!!MCDR*`/`!!mcdr*`）、精确 `!!help`；`!!` 前缀下的其它内置顶层名（`status`/`reload`/`permission`/`plugin`/`server` 等）**不再保留**（内置只认 `!!atlas <子命令>`）。重名按完整触发词：`@foo` 与 `@@foo`、`!!pb` 与 `@@bar`、`!!pb` 与 `!!atlas` 互不冲突（后者不可注册）。
 - **结构化事件字段**（`atlas.event_field`）：在 `atlas_on_event` 回调中读取当前事件载荷——`kind`（`none`/`info`/`player`/`plugin`/`text`）、`info.raw`、`info.message`、`info.source`（`server`/`user`）、`info.player`（Info 关联玩家，无则 `-1`）、`player.name`、`plugin.id`、`text.value`；与载荷类型不匹配的字段返回 `-1`；事件回调外（如 `atlas_on_load`）一律 `-1`。读取方式与 `config_get` 相同（可先 `out_ptr=0,out_len=0` 查长度；缓冲不足不写入仅返回长度）。
@@ -328,9 +340,9 @@ config:                      # 可选：插件配置默认值（加载时合并�
 - **事件订阅**（`atlas.subscribe`）：在 `atlas_on_load`（或任意回调）中声明订阅模式——精确事件名（如 `mcdr.general_info`）、`*`（全部）或尾部通配（`mcdr.*`、`mcdr.player_*`）；多次调用累加（最多 64 个）。**未调用 `subscribe` 的插件接收全部事件**（向后兼容）；声明后，宿主只把匹配的事件分发给该插件（未匹配不计数、不调用回调）。`plugin info` 显示 `订阅：...` 或 `订阅：全部事件`。需 manifest 声明 `event.listen`，否则返回 `-3` 并记违规。
 - **配置类型化值**：`config_get_int`/`config_get_bool`/`config_set_int`/`config_set_bool` 读写 YAML `Int`/`Bool`（`config_set` 仍写字符串）；`config_get_int` 也接受可解析为整数的字符串、`config_get_bool` 也接受 `"true"`/`"false"`；写入带类型的值会替换原键值类型（例如字符串 `"42"` 变为整数 `42`）。
 - **配置默认值**：manifest 的 `config:` 映射在加载时合并进 `config/<plugin_id>/config.yml`（仅补缺失键、已有值保留并写回）；合并发生在 `atlas_on_load` 之前；读写/解析失败会使加载失败。
-- **配置存储**：每插件配置在 `config/<plugin_id>/config.yml`（MCDR 原位插件数据目录；YAML 子集，原子写，由 `atlas-cli` 自动注入配置根）。键为点分路径（每段 `[A-Za-z0-9_-]+`、最多 8 层、总长 ≤128），值为 UTF-8 字符串（≤64 KiB，写入即持久化）；`config_get` 可先以 `out_ptr=0, out_len=0` 查询长度再二次读取（缓冲不足不写入）。`config.get("nested.host")` 这类嵌套键会被写成嵌套映射；读取只返回标量（字符串/数字/布尔文本），对象/数组返回 `-1`。未声明 `config.read`/`config.write` 的调用返回 `-3` 并记 `stage="permission"` 违规（`plugin info`/`[plugin]`/`node.error@v1` 的 `NP.node.plugin_permission_denied` 可见；不触发自动禁用）。
+- **配置存储**：每插件配置在 `config/<plugin_id>/config.yml`（MCDR 原位插件数据目录；YAML 子集，原子写，由 `atlas-cli` 自动注入配置根）。键为点分路径（每段 `[A-Za-z0-9_-]+`、最多 8 层、总长 ≤128），值为 UTF-8 字符串（≤64 KiB，写入即持久化）；`config_get` 可先以 `out_ptr=0, out_len=0` 查询长度再二次读取（缓冲不足不写入）。`config.get("nested.host")` 这类嵌套键会被写成嵌套映射；`config_get`/`config_get_int`/`config_get_bool` 读取标量（对象/数组/`Null` 返回 `-1`）；对象/数组用 `config_get_json`/`config_set_json` 读写、`config_remove` 删除。未声明 `config.read`/`config.write` 的调用返回 `-3` 并记 `stage="permission"` 违规（`plugin info`/`[plugin]`/`node.error@v1` 的 `NP.node.plugin_permission_denied` 可见；不触发自动禁用）。
 - 命令权限：调用者等级 ≥ 注册时声明的 `level` 才执行；**控制台=owner(4)**，游戏内玩家按 `permission.yml`（`level` 等级与内置命令一致：`guest`/`user`/`helper`/`admin`/`owner`）。权限不足时回复 `[MCDR] 权限不足：命令 `<trigger>` 需要 <level> (<n>) 权限`（`<trigger>` 为完整触发词，如 `@@bar`）。插件命令不经过 `!!atlas` 根 admin 门：level 0–2 的插件命令低权限玩家可用。
-- **命令参数规格与补全**（`atlas.set_command_args_with_prefix(prefix, name, spec)`；旧 ABI `set_command_args(name, spec)` 默认前缀 `!!`）：在 `register_command*` 之后调用，声明形如 `<player> [count:1|2|3]` 的规格——`<name>` 必填、`[name]` 可选、`name:a|b|c` 为带补全候选（候选仅作建议，**不强制校验取值**；参数按空白分隔，不支持引号/转义）。宿主据此：按完整触发词校验归属/存在性；校验参数数量（过少/过多 → `参数错误：...；用法 `<trigger> <usage>``，不调用回调）；在 `!!help` 与 `plugin info` 显示完整触发词与用法（如 `@foo <who> [times]`、`!!give <player> [count]`）；`PluginControl::plugin_suggest(trigger, args_prefix)` 返回当前输入位置的候选；`BuiltinCommands::suggest_with_plugins`：输入 `!!` 补 `!!pb` 等完整触发词（含内置 `!!atlas`）、`@`/`@@` 补对应前缀触发词、`!!atlas ` 只补内置子命令不出现插件子命令、触发词后接空白/参数补参数候选（CLI 当前无交互式 Tab 补全，API 供宿主/前端/测试使用）。非法规格 ABI 返回 `-2`（插件侧可处理）；语法合法但命令未注册或不属于该插件时，宿主记录 `stage="command"` 失败并忽略该规格。
+- **命令参数规格与补全**（`atlas.set_command_args_with_prefix(prefix, name, spec)`；旧 ABI `set_command_args(name, spec)` 默认前缀 `!!`）：在 `register_command*` 之后调用，声明形如 `<player> [count:1|2|3]` 的规格——`<name>` 必填、`[name]` 可选、`name:a|b|c` 为带补全候选（候选仅作建议，**不强制校验取值**；参数按空白分隔，不支持引号/转义）。宿主据此：按完整触发词校验归属/存在性；校验参数数量（过少/过多 → `参数错误：...；用法 `<trigger> <usage>``，不调用回调）；在 `!!help` 与 `plugin info` 显示完整触发词与用法（如 `@foo <who> [times]`、`!!give <player> [count]`）；`PluginControl::plugin_suggest(trigger, args_prefix)` 返回当前输入位置的候选；`BuiltinCommands::suggest_with_plugins`：输入 `!!` 补 `!!pb` 等完整触发词（含内置 `!!atlas`）、`@`/`@@` 补对应前缀触发词、`!!atlas ` 只补内置子命令不出现插件子命令、触发词后接空白/参数补参数候选；插件导出 `atlas_on_complete` 时优先用动态候选（为空/失败回退静态 spec；CLI 当前无交互式 Tab 补全，API 供宿主/前端/测试使用）。非法规格 ABI 返回 `-2`（插件侧可处理）；语法合法但命令未注册或不属于该插件时，宿主记录 `stage="command"` 失败并忽略该规格。
 - 回复行由内置命令层加 `[MCDR] ` 前缀输出/回给玩家（游戏内经 `tell`）。
 - 配额与故障（默认占位值，可通过 `WasmRuntimeConfig` 调整，CLI 目前用默认值）：内存 64 MiB、fuel 50,000,000/次、epoch tick 5 ms + deadline 4、栈 512 KiB、句柄 64；实例化阶段同额度。trap（`OutOfFuel`/`Interrupt`/`StackOverflow`/`UnreachableCodeReached` 等）或非零返回码 → 记录失败；**trap 后下一次回调前惰性重建实例**；**连续 3 次事件失败自动卸载（禁用）**（`FailurePolicy` 默认 3，`plugin load`/`reload` 可重试）。
 - Rust 特别注意：`panic!` 在 wasm32 上以 `unreachable` trap 结束（`UnreachableCodeReached`，含 backtrace），由宿主隔离；不要依赖 unwind。`std`（`format!`/`Vec` 等）可用；Rust cdylib 的 `(start)` 构造器由宿主在实例化阶段执行（已有 fuel 预算）。
@@ -391,11 +403,25 @@ atlas::atlas_on_command!(|command| {
 });
 ```
 
-- 导出宏：`atlas_on_event!`/`atlas_on_command!`/`atlas_on_load!`/`atlas_on_unload!`（生成 `atlas_on_*` 导出并返回 0；闭包不捕获外部变量，需要状态用 `static`）。
+- 导出宏：`atlas_on_event!`/`atlas_on_command!`/`atlas_on_load!`/`atlas_on_unload!`/`atlas_on_complete!`/`atlas_on_timer!`/`atlas_on_gate!`（生成 `atlas_on_*` 导出；前五个返回 0，`atlas_on_gate!` 返回 0/1/2；闭包不捕获外部变量，需要状态用 `static`）。
 - 类型：`Event`/`EventPayload`/`Info`/`InfoSource`/`Command`/`PermissionLevel`/`LogLevel`；`EventPayload::describe()` 输出兼容文本格式（`none`/`info:<msg>`/…）。
-- 函数：`log`/`log_info`/`log_warn`/`log_error`、`register_command(prefix, name, description, level)`、`set_command_args(prefix, name, spec)`、`reply`、`config_get`/`config_set`/`config_get_int`/`config_get_bool`/`config_set_int`/`config_set_bool`、`permission_level`、`event_field`、`subscribe`、`read_handle`/`read_handle_string`。`Command.name` 为**完整触发词**（如 `!!pb`、`@foo`），`Command.args` 为触发词之后的原始参数文本。
+- 函数：`log`/`log_info`/`log_warn`/`log_error`、`register_command(prefix, name, description, level)`、`set_command_args(prefix, name, spec)`、`reply`、`config_get`/`config_set`/`config_get_int`/`config_get_bool`/`config_set_int`/`config_set_bool`/`config_get_json`/`config_set_json`/`config_remove`、`permission_level`/`permission_set`、`event_field`、`subscribe`/`event_cancel`、`now_ms`、`schedule`/`cancel_task`、`server_write`、`read_handle`/`read_handle_string`。`Command.name` 为**完整触发词**（如 `!!pb`、`@foo`），`Command.args` 为触发词之后的原始参数文本。
 - 构建：`cargo build --target wasm32-unknown-unknown --release`（SDK 自身也可在宿主机 `cargo test -p atlas-plugin-sdk` 运行纯逻辑单元测试）。
 - 仍可直接使用裸 ABI（`#[link(wasm_import_module = "atlas")]` + `#[no_mangle] extern "C"` 导出）；SDK 只是薄封装，不改变 ABI。
+
+### 5.3.2 P0 原生能力（时钟/服务端写入/权限写入/定时任务/事件取消与裁决/配置 JSON/动态补全/失败持久化）
+
+以下能力为 2026-12 新增（**只新增导入/导出与权限，旧插件不受影响**）；错误码约定：`-1` 缺失/不在上下文、`-2` 参数/格式非法、`-3` 权限不足（记录 `stage="permission"` 违规）、`-4` 存储/IO 不可用。
+
+- **时钟**：`atlas.now_ms() -> i64`（Unix 毫秒，无权限）。无单调时钟/时区；测试可容忍范围断言。
+- **服务端写入**：`atlas.server_write(line)`（需 `server.write`）。仅入队（`0`）；控制循环在命令/事件/定时任务后把队列写入服务端 stdin；服务端未运行/写入失败回显 `[MCDR] 插件 `<id>` 请求写服务端失败：...`；不产生 `mcdr.user_info`。
+- **权限写入**：`atlas.permission_set(player, level)`（需 `permission.write`）。仅入队；控制循环更新权限并写回 `permission.yml`，回显 `[MCDR] 插件 `<id>` 设置 <player> 的权限等级为 <level> (<n>)，并写入 permission.yml`；`atlas-cli cmd` 中直接落盘并回显。写回与 `!!atlas permission set` 使用同一文件与格式（派生文件元数据行为一致）。
+- **一次性定时任务**：`atlas.schedule(delay_ms, payload)`（需 `task.spawn`）→ 返回任务 ID；到期由控制循环 `tick` 调用 `atlas_on_timer(task_id, payload)`；`atlas.cancel(task_id)` 取消尚未触发的任务（尽力而为）。约束：`delay_ms` 0–86,400,000、payload ≤4096 字节、单次回调 ≤32 个、单插件待触发 ≤64；**一次性**（无周期/异步/线程）；回调失败/panic 记 `stage="task"`（计入 `event_failure_lines`、`!!help` 的 `插件任务/裁决失败` 摘要、`[plugin]` 与 `node.error@v1`）；插件卸载/禁用/重载时清理其任务。
+- **动态命令补全**：插件导出 `atlas_on_complete(name_handle, args_handle) -> i32`，在回调中用 `atlas.reply` 返回候选。`suggest_with_plugins` 调用 `plugin_suggest` → 宿主优先使用动态候选（`Some(vec![])` = 明确无候选）；未导出时回退静态 spec 候选；回调失败记 `stage="command"` 并回退 spec。
+- **事件取消**：`atlas.event_cancel()`（需 `event.listen`，仅事件回调内有效）。取消当前事件对**后续插件**的分发（已执行的内置监听器、日志采集、模块上报不会回滚），控制循环回显 `[MCDR] 插件 `<id>` 取消了事件 `<event>` 的后续插件分发`；`plugin info`/`!!help` 不把取消计为失败。
+- **阻塞型事件裁决**：插件导出 `atlas_on_gate(name_handle, context_handle) -> i32` 并声明 `gate.decide`；`0` 放行、`1` 拒绝、`2` 弃权。`run` 的组合 gate 先询问原 gate（模块 `LinkGate` 或默认 `AlwaysAllow`）：原 gate 拒绝 → 直接拒绝；原 gate 放行后按加载顺序询问插件，任一拒绝 → 拒绝；全部放行/弃权 → 放行。插件**不能绕过模块拒绝**。非法返回码/失败/panic 记 `stage="gate"` 并沿用原 gate 结果；未声明 `gate.decide` 的插件 `atlas_on_gate` 不会被调用。`context` 为 `server_start_command=...` 等原 gate 上下文。
+- **配置 JSON/删除**：`config_get_json` 返回任意值为 JSON 文本（≤64 KiB）；`config_set_json` 接受 JSON 子集（对象/数组/字符串/数字/布尔/null；≤64 KiB、嵌套 ≤32 层）；`config_remove` 删路径键（`0` 成功、`-1` 不存在）。`config_get` 等标量接口保持原语义（对象/数组返回 `-1`）；JSON 非有限浮点序列化为 `null`。
+- **失败记录持久化**：`PluginHost::with_failure_store(path)`（CLI 固定为 `.atlas/state/plugin-failures.log`）。每行 `stage\tplugin_id\tmessage`（`\`/`\n`/`\r`/`\t` 转义），原子写回，最多保留最近 200 条；启动时加载历史记录并计入 `historical_failure_count()`，`run` 不重复打印/上报历史失败，但 `plugin info`/`!!help` 可见；`cmd` 每次运行同样加载并追加。
 
 ### 5.4 安装/使用一个插件（开发形态 → `.atlas`）
 
@@ -552,6 +578,12 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 | `!!MCDR status` 报未知命令 | 旧根已停用：改 `!!atlas status`（`!!MCDR`/`!!mcdr`/`!!MCDRfoo` 均不再有效，默认无兼容开关）；`!!atlas` 只走内置树，插件命令不挂在它下面 |
 | `!!atlas pb` 没有执行插件 `!!pb` | 预期行为：`!!atlas` 后续 token 永不进入插件命令表；请直接使用插件完整触发词 `!!pb` |
 | 插件命令没出现在 `!!help` / 补全里 | 命令是否注册成功：`!!help` 末尾会显示 `插件命令注册/执行失败：N 条` 与 `最近命令失败：...` 摘要；`plugin info` 看 `失败记录`/`最近错误`（保留命名空间/重复/未声明 `command.register`/名称非法）；`!!help` 不按调用者权限过滤，低权限可见但执行会被拒 |
+| `atlas.server_write` 没生效 | 未声明 `server.write`（`plugin info` 有 permission 失败）；命令为空/含换行/超 1024 字节（`-2`，无提示）；服务端未运行（`[MCDR] 插件 `<id>` 请求写服务端失败：服务端未运行`）；`cmd` 无服务端（`atlas-cli cmd: ... cmd 不运行服务端`） |
+| `atlas.permission_set` 没落盘 | 未声明 `permission.write`；玩家名含空白/超 64 字节或 `level` 不在 0–4（`-2`）；`permission.yml` 写失败（提示"写入 permission.yml 失败"） |
+| 定时任务不触发 | 未声明 `task.spawn`；`delay_ms` 超范围/payload 超 4096/单次 >32 或单插件待触发 >64（`-2` 或 `task` 失败）；未导出 `atlas_on_timer`（`task` 失败）；被 `cancel` 或插件已卸载/重载；`cmd` 无控制循环不轮询定时任务 |
+| 动态补全没生效 | 未导出 `atlas_on_complete`（回退静态 spec）；回调 return 非 0/失败（`command` 失败并回退）；插件返回空候选（明确无候选）；补全只在 `suggest_with_plugins`/`plugin_suggest` 中触发（CLI 无交互式 Tab） |
+| 插件裁决/事件取消无效 | `atlas_on_gate` 未声明 `gate.decide`（不会调用）；返回非 0/1/2 或失败（`gate` 失败，沿用原 gate）；模块已拒绝时插件无法放行；`atlas.event_cancel` 只阻止**后续插件**收到事件，不撤销已运行的内置监听器/模块上报 |
+| 失败记录重启后还在/重复上报 | 预期：持久化在 `.atlas/state/plugin-failures.log`（最多 200 条）；`plugin info`/`!!help` 可见历史；`run` 不重复打印/上报历史记录（`historical_failure_count`），仅新失败进入 `[plugin]`/`node.error@v1`；删除该文件可清空历史 |
 | 游戏内 `!!` 无回复 | `handler` 非 `vanilla`；玩家等级不足（看 `permission.yml` / `--as-player` 测试）；日志行不是 `<player> !!...`；服务端不支持 `tell` |
 | 控制台输入没有转发给服务端 | 以 `!!`/`@` 开头、或首个 token 命中已注册插件触发词、或匹配已注册非字母数字前缀的行被视为命令意图（未命中给未知命令提示，不转发）；普通文本仅在服务端运行中转发 |
 | 插件日志/事件看不到 | 插件需调用 `atlas.log`/`atlas_on_event`；日志在 `run` 控制台与 `cmd` 输出为 `[plugin:<id>] ...`；未落盘/未上报模块 |
@@ -570,11 +602,11 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/校验/补全、配置读写（含默认值与 `Int`/`Bool` 类型化值）、权限查询（`atlas.permission_level`）、结构化事件字段（`atlas.event_field`）、`atlas-plugin-sdk` 薄封装已可用；配置对象/数组值、自定义事件扩展载荷/CBOR、manifest 逐插件收严配额与时间窗禁用、CLI 交互式 Tab 补全未做（下一步）。
-- **事件载荷**为文本格式（`info:`/`player:` 等）原型；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出）。
+- **插件 host API**：事件回调/订阅/取消（仅后续插件）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、权限查询/写入、`server.write`、一次性定时任务（`schedule`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、结构化事件字段（`event_field`）、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：自定义事件扩展载荷/CBOR、周期/异步任务与后台线程、在线玩家/服务端状态查询、KV/HTTP/文件 API、插件间调用/库插件/RPC 导出、事件修改/取消全局传播（当前仅后续插件）、权限变更事件、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
+- **事件载荷**为文本格式（`info:`/`player:` 等）原型；`atlas.event_cancel` 只能阻止后续插件收到该事件（事件总线监听器已按优先级执行，内置监听器/模块上报不回滚）；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
 - **签名**：本地静态信任根与吊销列表；无在线吊销拉取/缓存、证书链/时间戳、独立密钥库与轮换；默认策略 `warn` 待定稿。
-- **日志**：插件日志已输出控制台并写入本地运行日志（`logs/MCDR.log`，`[plugin:<id>] ...`）与上报 `log.entry@v1`；插件失败可查（`plugin info`/`[plugin]`）但未持久化，重启丢失；节点 `[link]`/`[gate]` 日志未入本地日志与上报；CAP-02 仅运行日志（跨服追踪/审计日志未落盘、无后台清理、未 fsync）。
+- **日志/失败**：插件日志已输出控制台并写入本地运行日志（`logs/MCDR.log`，`[plugin:<id>] ...`）与上报 `log.entry@v1`；插件失败可查（`plugin info`/`[plugin]`/`!!help` 摘要）并持久化到 `.atlas/state/plugin-failures.log`（最多 200 条；无时间戳/时间窗）；节点 `[link]`/`[gate]` 日志未入本地日志与上报；CAP-02 仅运行日志（跨服追踪/审计日志未落盘、无后台清理、未 fsync）。
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
 - 文档：`docs/atlas/` 为线上权威源的本地补丁稿，尚未同步飞书。
 
@@ -583,7 +615,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 257 个）
+# 工作区测试（当前 268 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -636,3 +668,13 @@ cargo test -p atlas-cli --test cli
   2. 若要自定义前缀（`@foo`、`@@bar`、`!!pb` 等）：改用 `register_command_with_prefix` / `set_command_args_with_prefix`（SDK：`register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)`）。
   3. 更新调用方/文档中的 `!!MCDR ...`：内置命令改 `!!atlas ...`；插件命令改用完整触发词。
 - 示例与文档：`examples/minimal-node`（旧 ABI 注册 `ping`/`adm` → 触发词 `!!ping`/`!!adm`；`walkthrough.py` 已更新并实测 `WALKTHROUGH OK`）、`spike/rust-plugin`（SDK 注册 `("!!", "hello", ...)` → `!!hello`；harness 已更新）已同步；`docs/atlas/`（需求/架构工作副本）与 `spike/rust-plugin/REPORT.md`（历史实验报告，已加历史说明）保留当时的 `!!MCDR` 字样，不属于用户可见的当前命令入口。
+
+### 11.3 P0 原生能力新增 ABI（向后兼容）
+
+2026-12 P0 批次只**新增**导入/导出函数与 manifest 权限，不改变既有 ABI 语义：
+
+- 新增权限：`permission.write`、`gate.decide`（`server.write`/`task.spawn` 从预留转为生效）；旧 manifest 无需修改即可继续加载。
+- 新增导入：`now_ms`、`schedule`、`cancel`、`server_write`、`permission_set`、`config_get_json`、`config_set_json`、`config_remove`、`event_cancel`；新增可选导出：`atlas_on_complete`、`atlas_on_timer`、`atlas_on_gate`。旧插件未导入/导出这些符号时行为不变。
+- 新失败阶段：`task`（定时任务回调失败/panic/非法）、`gate`（裁决失败/非法码/panic）；`permission` 违规覆盖新 API；失败记录写入 `.atlas/state/plugin-failures.log`（重启可见，历史不计入本次 `[plugin]`/`node.error@v1` 增量）。
+- `atlas.event_cancel` 的取消仅作用于**后续插件**分发；`atlas_on_gate` 仅在 `run` 组合 gate 且模块/默认 gate 放行后追加裁决。
+- 旧 ABI（`register_command(name, desc, level)` 默认前缀 `!!`）与命令模型不变；`!!help` 新增 `插件任务/裁决失败：N 条` 摘要（存在对应失败时）。

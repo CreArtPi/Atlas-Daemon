@@ -49,6 +49,21 @@ pub struct PluginCommandInfo {
     pub usage: Option<String>,
 }
 
+/// 插件请求写入服务端控制台的一行（`atlas.server_write`；需 `server.write` 权限）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginServerWrite {
+    pub plugin_id: String,
+    pub line: String,
+}
+
+/// 插件请求修改的权限条目（`atlas.permission_set`；需 `permission.write` 权限）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPermissionUpdate {
+    pub plugin_id: String,
+    pub player: String,
+    pub level: u8,
+}
+
 /// 插件控制入口（`atlas-plugin::PluginHost` 实现；测试可用替身）。
 pub trait PluginControl {
     /// `!!atlas plugin list`。
@@ -113,5 +128,37 @@ pub trait PluginControl {
     ) -> Option<PluginControlOutcome> {
         let _ = (trigger, args, source_level, source);
         None
+    }
+
+    /// 取走插件经 `atlas.server_write` 排队的服务端控制台命令（控制循环负责写入服务端 stdin）。
+    /// 默认空实现；`atlas-plugin::PluginHost` 提供实现。
+    fn plugin_take_server_writes(&mut self) -> Vec<PluginServerWrite> {
+        Vec::new()
+    }
+
+    /// 取走插件经 `atlas.permission_set` 排队的权限修改（控制循环负责落盘并同步权限快照）。
+    /// 默认空实现；`atlas-plugin::PluginHost` 提供实现。
+    fn plugin_take_permission_updates(&mut self) -> Vec<PluginPermissionUpdate> {
+        Vec::new()
+    }
+
+    /// 触发到期的插件定时任务（`atlas.schedule` / `atlas_on_timer`）；返回需回显的失败/提示行。
+    /// 默认空实现；`atlas-plugin::PluginHost` 提供实现。
+    fn plugin_poll_timers(&mut self, now_ms: u64) -> Vec<String> {
+        let _ = now_ms;
+        Vec::new()
+    }
+
+    /// 阻塞型事件裁决（`atlas_on_gate`）：`Some(true)` 放行、`Some(false)` 拒绝、`None` 无插件裁决。
+    /// 默认无裁决；`atlas-plugin::PluginHost` 提供实现（任一插件拒绝即拒绝）。
+    fn plugin_gate_decide(&mut self, event: &str, context: &str) -> Option<bool> {
+        let _ = (event, context);
+        None
+    }
+
+    /// 取走被插件取消的后续事件分发记录 `(plugin_id, event_name)`（`atlas.event_cancel`）。
+    /// 默认空实现；`atlas-plugin::PluginHost` 提供实现。
+    fn plugin_take_cancelled_events(&mut self) -> Vec<(String, String)> {
+        Vec::new()
     }
 }

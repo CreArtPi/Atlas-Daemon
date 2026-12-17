@@ -13,10 +13,14 @@
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use atlas_core::event::Event;
 use atlas_core::permission::{PermissionFile, PermissionLevel};
-use atlas_core::plugin::{PluginCommandInfo, PluginControl, PluginControlOutcome};
+use atlas_core::plugin::{
+    PluginCommandInfo, PluginControl, PluginControlOutcome, PluginPermissionUpdate,
+    PluginServerWrite,
+};
 
 use crate::command_args::{self, ArgSpec};
 use crate::manifest::{PluginError, PluginManifest, MANIFEST_FILE_NAME};
@@ -75,6 +79,58 @@ pub trait PluginRuntime: Send {
         let _ = (plugin_id, name, args, source_level, source);
         Err(PluginError::Io("执行器不支持插件命令".to_owned()))
     }
+    /// 动态命令补全（可选导出 `atlas_on_complete(name, args_prefix) -> i32`，候选经 `reply` 返回）；
+    /// 未导出时返回 `Ok(None)`（宿主回退静态 spec 候选）。
+    fn on_complete(
+        &mut self,
+        plugin_id: &str,
+        trigger: &str,
+        args_prefix: &str,
+    ) -> Result<Option<Vec<String>>, PluginError> {
+        let _ = (plugin_id, trigger, args_prefix);
+        Ok(None)
+    }
+    /// 定时任务回调（可选导出 `atlas_on_timer(task_id, payload) -> i32`）。
+    fn on_timer(
+        &mut self,
+        plugin_id: &str,
+        task_id: i32,
+        payload: &str,
+    ) -> Result<(), PluginError> {
+        let _ = (plugin_id, task_id, payload);
+        Err(PluginError::Io("执行器不支持定时任务".to_owned()))
+    }
+    /// 阻塞型事件裁决（可选导出 `atlas_on_gate(name, context) -> i32`：0=放行、1=拒绝、2=弃权）；
+    /// 未导出时返回 `Ok(None)`。
+    fn on_gate(
+        &mut self,
+        plugin_id: &str,
+        event: &str,
+        context: &str,
+    ) -> Result<Option<i32>, PluginError> {
+        let _ = (plugin_id, event, context);
+        Ok(None)
+    }
+    /// 取走执行器排队的 `atlas.server_write` 命令；默认空实现。
+    fn take_server_writes(&mut self) -> Vec<PluginServerWrite> {
+        Vec::new()
+    }
+    /// 取走执行器排队的 `atlas.permission_set` 修改；默认空实现。
+    fn take_permission_updates(&mut self) -> Vec<PluginPermissionUpdate> {
+        Vec::new()
+    }
+    /// 取走执行器排队的 `atlas.schedule` 定时任务；默认空实现。
+    fn take_scheduled_tasks(&mut self) -> Vec<ScheduledTask> {
+        Vec::new()
+    }
+    /// 取走执行器排队的 `atlas.cancel` 定时任务取消；默认空实现。
+    fn take_cancelled_tasks(&mut self) -> Vec<CancelledTask> {
+        Vec::new()
+    }
+    /// 取走执行器记录的事件取消 `(plugin_id, event_name)`（`atlas.event_cancel`）；默认空实现。
+    fn take_cancelled_events(&mut self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// 执行器报告的插件命令注册（`atlas.register_command*`；由宿主校验 manifest 权限、前缀/名称与
@@ -109,6 +165,22 @@ pub struct CommandArgsUpdate {
 
 /// 执行器报告的能力违规：插件调用了 manifest 未声明的能力（FR-PLG-11）。
 ///
+/// 执行器报告的定时任务（`atlas.schedule`；宿主按到达时间触发 `atlas_on_timer`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledTask {
+    pub plugin_id: String,
+    pub task_id: i32,
+    pub delay_ms: i64,
+    pub payload: String,
+}
+
+/// 执行器报告的定时任务取消（`atlas.cancel`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelledTask {
+    pub plugin_id: String,
+    pub task_id: i32,
+}
+
 /// 调用本身返回权限拒绝码，宿主记入 `failures`（`stage="permission"`）并可经
 /// `node.error@v1`（`NP.node.plugin_permission_denied`）上报。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,6 +509,86 @@ fn scan(plugin_dirs: &[PathBuf]) -> Vec<InstalledEntry> {
     entries
 }
 
+/// 失败记录持久化上限（保留最近 N 条；历史记录加载后计入 `historical_failure_count`）。
+const MAX_PERSISTED_FAILURES: usize = 200;
+/// 单插件待触发定时任务上限（`atlas.schedule`）。
+const MAX_PENDING_TIMERS_PER_PLUGIN: usize = 64;
+
+/// 当前 Unix 毫秒（`atlas.now_ms` 与定时任务时钟）。
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 宿主内的待触发定时任务（`atlas.schedule` → `atlas_on_timer`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PluginTimer {
+    plugin_id: String,
+    task_id: i32,
+    due_ms: u64,
+    payload: String,
+}
+
+fn escape_failure_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_failure_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn failure_to_line(failure: &PluginFailure) -> String {
+    format!(
+        "{}\t{}\t{}",
+        escape_failure_field(&failure.stage),
+        escape_failure_field(&failure.plugin_id),
+        escape_failure_field(&failure.message)
+    )
+}
+
+fn failure_from_line(line: &str) -> Option<PluginFailure> {
+    let mut parts = line.splitn(3, '\t');
+    let stage = parts.next()?;
+    let plugin_id = parts.next()?;
+    let message = parts.next()?;
+    Some(PluginFailure {
+        plugin_id: unescape_failure_field(plugin_id),
+        stage: Box::leak(unescape_failure_field(stage).into_boxed_str()),
+        message: unescape_failure_field(message),
+    })
+}
+
 /// 插件宿主（注册表 + 生命周期）。
 pub struct PluginHost {
     plugin_dirs: Vec<PathBuf>,
@@ -449,6 +601,16 @@ pub struct PluginHost {
     trust_store: TrustStore,
     logs: Vec<PluginLogLine>,
     commands: BTreeMap<String, PluginCommand>,
+    /// 失败记录持久化文件（`with_failure_store`；`None` = 仅内存）。
+    failure_store: Option<PathBuf>,
+    /// 启动时从持久化文件加载的历史失败条数（CLI 据此避免重启后重复上报历史失败）。
+    historical_failures: usize,
+    /// 待触发定时任务（`atlas.schedule`）。
+    timers: Vec<PluginTimer>,
+    /// 被插件取消的后续事件分发记录（`atlas.event_cancel`；待控制循环取走）。
+    cancelled_events: Vec<(String, String)>,
+    /// 最近一次已知时钟（毫秒；`poll_timers` 更新，用于计算 `atlas.schedule` 到期时间）。
+    now_ms: u64,
 }
 
 impl PluginHost {
@@ -464,6 +626,11 @@ impl PluginHost {
             trust_store: TrustStore::default(),
             logs: Vec::new(),
             commands: BTreeMap::new(),
+            failure_store: None,
+            historical_failures: 0,
+            timers: Vec::new(),
+            cancelled_events: Vec::new(),
+            now_ms: unix_now_ms(),
         }
     }
 
@@ -487,6 +654,56 @@ impl PluginHost {
     /// 运行时更新插件配置存储根目录（已有实例同步更新路径）。
     pub fn set_config_dir(&mut self, dir: impl Into<PathBuf>) {
         self.runtime.set_config_dir(dir.into());
+    }
+
+    /// 启用失败记录持久化（文件为每行 `stage\tplugin_id\tmessage` 的文本；启动时加载历史记录，
+    /// 之后每次记录失败即原子写回，最多保留最近 200 条）。
+    ///
+    /// 历史记录计入 [`Self::failures`]（`!!help`/`plugin info` 可见），但可通过
+    /// [`Self::historical_failure_count`] 区分，避免控制循环重启后把旧失败当作新失败重复上报。
+    pub fn with_failure_store(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let loaded: Vec<PluginFailure> = text.lines().filter_map(failure_from_line).collect();
+            self.historical_failures = loaded.len();
+            self.failures = loaded;
+        }
+        self.failure_store = Some(path);
+        self
+    }
+
+    /// 启动时加载的历史失败条数（`with_failure_store` 之前记录的不含在内）。
+    pub fn historical_failure_count(&self) -> usize {
+        self.historical_failures
+    }
+
+    /// 最近一次已知时钟（毫秒）；`atlas.schedule` 的相对延迟以此为基准，测试可据此推算轮询时间。
+    pub fn clock_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    fn save_failures(&self) {
+        let Some(path) = &self.failure_store else {
+            return;
+        };
+        let start = self.failures.len().saturating_sub(MAX_PERSISTED_FAILURES);
+        let mut text = String::new();
+        for failure in &self.failures[start..] {
+            text.push_str(&failure_to_line(failure));
+            text.push('\n');
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("log.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    fn push_failure(&mut self, failure: PluginFailure) {
+        self.failures.push(failure);
+        self.save_failures();
     }
 
     /// 设置插件可见的权限快照（`atlas.permission_level` 查询用；CLI 在权限变化后同步）。
@@ -570,6 +787,182 @@ impl PluginHost {
                 ),
             );
         }
+        self.sync_tasks();
+    }
+
+    /// 把执行器上报的 `atlas.schedule` / `atlas.cancel` 并入宿主定时任务表。
+    fn sync_tasks(&mut self) {
+        for task in self.runtime.take_scheduled_tasks() {
+            // 注意：`atlas_on_load` 期间排队的任务此时插件尚未加入 `loaded`（`try_load` 返回后才推入），
+            // 因此这里不按 loaded 过滤；未成功加载插件的残留任务在 `poll_timers` 中清理。
+            let pending = self
+                .timers
+                .iter()
+                .filter(|timer| timer.plugin_id == task.plugin_id)
+                .count();
+            if pending >= MAX_PENDING_TIMERS_PER_PLUGIN {
+                self.record_failure(
+                    &task.plugin_id,
+                    "task",
+                    format!(
+                        "待触发定时任务已达上限 {MAX_PENDING_TIMERS_PER_PLUGIN}，忽略任务 `{}`",
+                        task.task_id
+                    ),
+                );
+                continue;
+            }
+            let due_ms = self.now_ms.saturating_add(task.delay_ms.max(0) as u64);
+            self.timers.push(PluginTimer {
+                plugin_id: task.plugin_id,
+                task_id: task.task_id,
+                due_ms,
+                payload: task.payload,
+            });
+        }
+        for cancelled in self.runtime.take_cancelled_tasks() {
+            self.timers.retain(|timer| {
+                !(timer.plugin_id == cancelled.plugin_id && timer.task_id == cancelled.task_id)
+            });
+        }
+    }
+
+    /// 取走插件经 `atlas.server_write` 排队的服务端控制台命令。
+    pub fn take_server_writes(&mut self) -> Vec<PluginServerWrite> {
+        self.runtime.take_server_writes()
+    }
+
+    /// 取走插件经 `atlas.permission_set` 排队的权限修改。
+    pub fn take_permission_updates(&mut self) -> Vec<PluginPermissionUpdate> {
+        self.runtime.take_permission_updates()
+    }
+
+    /// 取走插件经 `atlas.event_cancel` 取消的后续事件分发记录 `(plugin_id, event_name)`。
+    pub fn take_cancelled_events(&mut self) -> Vec<(String, String)> {
+        let mut out = std::mem::take(&mut self.cancelled_events);
+        out.extend(self.runtime.take_cancelled_events());
+        out
+    }
+
+    /// 触发到期的定时任务（`atlas.schedule` → `atlas_on_timer`）；返回本次失败的可读行。
+    ///
+    /// `now_ms` 同时作为宿主时钟基准（供后续 `atlas.schedule` 计算到期时间）；未加载插件的残留
+    /// 定时任务在轮询开始时清理。
+    pub fn poll_timers(&mut self, now_ms: u64) -> Vec<String> {
+        self.now_ms = now_ms;
+        self.sync_tasks();
+        self.timers.retain(|timer| {
+            self.loaded
+                .iter()
+                .any(|plugin| plugin.id == timer.plugin_id)
+        });
+        let mut due: Vec<PluginTimer> = self
+            .timers
+            .iter()
+            .filter(|timer| timer.due_ms <= now_ms)
+            .cloned()
+            .collect();
+        due.sort_by_key(|timer| (timer.due_ms, timer.task_id));
+        if due.is_empty() {
+            return Vec::new();
+        }
+        let due_ids: Vec<(String, i32)> = due
+            .iter()
+            .map(|timer| (timer.plugin_id.clone(), timer.task_id))
+            .collect();
+        self.timers.retain(|timer| {
+            !due_ids
+                .iter()
+                .any(|(id, task_id)| timer.plugin_id == *id && timer.task_id == *task_id)
+        });
+        let mut lines = Vec::new();
+        for timer in due {
+            if !self
+                .loaded
+                .iter()
+                .any(|plugin| plugin.id == timer.plugin_id)
+            {
+                continue;
+            }
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                self.runtime
+                    .on_timer(&timer.plugin_id, timer.task_id, &timer.payload)
+            }));
+            self.drain_runtime_logs();
+            self.drain_registrations();
+            self.drain_subscriptions();
+            self.drain_command_args();
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.record_failure(
+                        &timer.plugin_id,
+                        "task",
+                        format!("定时任务 `{}` 回调失败：{error}", timer.task_id),
+                    );
+                    if let Some(failure) = self.failures.last() {
+                        lines.push(format_failure(failure));
+                    }
+                }
+                Err(_) => {
+                    self.record_failure(
+                        &timer.plugin_id,
+                        "task",
+                        format!("定时任务 `{}` 回调 panic（已隔离）", timer.task_id),
+                    );
+                    if let Some(failure) = self.failures.last() {
+                        lines.push(format_failure(failure));
+                    }
+                }
+            }
+        }
+        lines
+    }
+
+    /// 阻塞型事件裁决（`atlas_on_gate`）：按加载顺序询问声明了 `gate.decide` 权限的插件；
+    /// 任一插件拒绝（返回 `1`）即返回 `Some(false)`；有插件明确放行（`0`）则 `Some(true)`；
+    /// 全部弃权/未导出/失败则 `None`（由控制循环沿用原 gate 结果）。失败记 `stage="gate"`。
+    pub fn gate_decide(&mut self, event: &str, context: &str) -> Option<bool> {
+        let ids: Vec<String> = self.loaded.iter().map(|plugin| plugin.id.clone()).collect();
+        let mut decided: Option<bool> = None;
+        for id in ids {
+            let Some(plugin) = self.loaded.iter().find(|plugin| plugin.id == id) else {
+                continue;
+            };
+            if !plugin.manifest.has_permission("gate.decide") {
+                continue;
+            }
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                self.runtime.on_gate(&id, event, context)
+            }));
+            self.drain_runtime_logs();
+            self.drain_registrations();
+            self.drain_subscriptions();
+            self.drain_command_args();
+            match result {
+                Ok(Ok(Some(0))) => {
+                    if decided.is_none() {
+                        decided = Some(true);
+                    }
+                }
+                Ok(Ok(Some(1))) => return Some(false),
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    self.record_failure(
+                        &id,
+                        "gate",
+                        format!("阻塞事件 `{event}` 裁决失败：{error}"),
+                    );
+                }
+                Err(_) => {
+                    self.record_failure(
+                        &id,
+                        "gate",
+                        format!("阻塞事件 `{event}` 裁决 panic（已隔离）"),
+                    );
+                }
+            }
+        }
+        decided
     }
 
     /// 把执行器报告的命令注册并入宿主命令表：校验插件已声明 `command.register` 权限、
@@ -771,9 +1164,43 @@ impl PluginHost {
     /// 插件命令参数补全候选（当前输入位置；`trigger` 为完整触发词，`args_prefix` 为触发词之后的
     /// 原始参数文本；候选不含触发词本身）。
     pub fn suggest_args(&mut self, trigger: &str, args_prefix: &str) -> Vec<String> {
-        let Some(command) = self.commands.get(trigger) else {
+        let Some(command) = self.commands.get(trigger).cloned() else {
             return Vec::new();
         };
+        // 动态补全：插件导出 `atlas_on_complete` 时优先使用其候选（可为空 = 明确无候选）；
+        // 未导出（`None`）或调用失败时回退到静态 spec 候选。
+        if self
+            .loaded
+            .iter()
+            .any(|plugin| plugin.id == command.plugin_id)
+        {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                self.runtime
+                    .on_complete(&command.plugin_id, trigger, args_prefix)
+            }));
+            self.drain_runtime_logs();
+            self.drain_registrations();
+            self.drain_subscriptions();
+            self.drain_command_args();
+            match result {
+                Ok(Ok(Some(candidates))) => return candidates,
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    self.record_failure(
+                        &command.plugin_id,
+                        "command",
+                        format!("动态补全 `{trigger}` 失败：{error}"),
+                    );
+                }
+                Err(_) => {
+                    self.record_failure(
+                        &command.plugin_id,
+                        "command",
+                        format!("动态补全 `{trigger}` panic（已隔离）"),
+                    );
+                }
+            }
+        }
         let Some(spec) = command.spec.as_ref() else {
             return Vec::new();
         };
@@ -788,6 +1215,8 @@ impl PluginHost {
                 failure.stage == "event"
                     || failure.stage == "disable"
                     || failure.stage == "permission"
+                    || failure.stage == "task"
+                    || failure.stage == "gate"
             })
             .map(format_failure)
             .collect()
@@ -805,7 +1234,7 @@ impl PluginHost {
     }
 
     fn record_failure(&mut self, plugin_id: &str, stage: &'static str, message: String) {
-        self.failures.push(PluginFailure {
+        self.push_failure(PluginFailure {
             plugin_id: plugin_id.to_owned(),
             stage,
             message,
@@ -1292,6 +1721,7 @@ impl PluginHost {
         }
         let unload_result = self.runtime.unload(plugin_id);
         self.drain_runtime_logs();
+        self.timers.retain(|timer| timer.plugin_id != plugin_id);
         self.remove_commands_of(plugin_id);
         match unload_result {
             Ok(()) => {
@@ -1595,11 +2025,20 @@ impl PluginHost {
             self.drain_registrations();
             self.drain_subscriptions();
             self.drain_command_args();
+            let cancelled_here = {
+                let cancelled = self.runtime.take_cancelled_events();
+                let any = !cancelled.is_empty();
+                self.cancelled_events.extend(cancelled);
+                any
+            };
             let failure = match result {
                 Ok(Ok(())) => {
                     if let Some(loaded) = self.loaded.iter_mut().find(|plugin| plugin.id == id) {
                         loaded.events_delivered += 1;
                         loaded.consecutive_failures = 0;
+                    }
+                    if cancelled_here {
+                        break;
                     }
                     continue;
                 }
@@ -1614,7 +2053,7 @@ impl PluginHost {
                     message: format!("事件 `{}` 回调 panic（已隔离）", event.name),
                 },
             };
-            self.failures.push(failure.clone());
+            self.push_failure(failure.clone());
             new_failures.push(failure);
 
             // 连续失败计数；达到阈值则自动卸载（禁用），并记录 `disable` 失败。
@@ -1641,8 +2080,11 @@ impl PluginHost {
                     stage: "disable",
                     message,
                 };
-                self.failures.push(failure.clone());
+                self.push_failure(failure.clone());
                 new_failures.push(failure);
+                if cancelled_here {
+                    break;
+                }
             }
         }
         new_failures
@@ -1721,7 +2163,24 @@ impl PluginHost {
                     ));
                 }
             }
-            let other_count = failures.len() - command_count;
+            let task_gate_count = failures
+                .iter()
+                .filter(|failure| failure.stage == "task" || failure.stage == "gate")
+                .count();
+            if task_gate_count > 0 {
+                let mut plugin_ids: Vec<&str> = failures
+                    .iter()
+                    .filter(|failure| failure.stage == "task" || failure.stage == "gate")
+                    .map(|failure| failure.plugin_id.as_str())
+                    .collect();
+                plugin_ids.sort_unstable();
+                plugin_ids.dedup();
+                lines.push(format!(
+                    "插件任务/裁决失败：{task_gate_count} 条（阶段 task/gate；涉及插件：{}；用 `!!atlas plugin info <id>` 查看最近错误）",
+                    plugin_ids.join(", ")
+                ));
+            }
+            let other_count = failures.len() - command_count - task_gate_count;
             if other_count > 0 {
                 lines.push(format!(
                     "其他插件失败：{other_count} 条（阶段 event/load/permission 等；用 `!!atlas plugin info <id>` 查看）"
@@ -1810,5 +2269,25 @@ impl PluginControl for PluginHost {
 
     fn plugin_suggest(&mut self, name: &str, args_prefix: &str) -> Vec<String> {
         self.suggest_args(name, args_prefix)
+    }
+
+    fn plugin_take_server_writes(&mut self) -> Vec<PluginServerWrite> {
+        self.take_server_writes()
+    }
+
+    fn plugin_take_permission_updates(&mut self) -> Vec<PluginPermissionUpdate> {
+        self.take_permission_updates()
+    }
+
+    fn plugin_poll_timers(&mut self, now_ms: u64) -> Vec<String> {
+        self.poll_timers(now_ms)
+    }
+
+    fn plugin_gate_decide(&mut self, event: &str, context: &str) -> Option<bool> {
+        self.gate_decide(event, context)
+    }
+
+    fn plugin_take_cancelled_events(&mut self) -> Vec<(String, String)> {
+        self.take_cancelled_events()
     }
 }

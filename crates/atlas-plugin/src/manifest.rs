@@ -32,14 +32,16 @@ pub const MANIFEST_FILE_NAME: &str = "manifest.yml";
 /// 插件 ID 最大长度。
 pub const MAX_PLUGIN_ID_LEN: usize = 64;
 /// 可声明权限清单（原型草案，待 M0 按 FR-PLG-11 定稿）。
-pub const KNOWN_PERMISSIONS: [&str; 7] = [
+pub const KNOWN_PERMISSIONS: [&str; 9] = [
     "event.listen",
     "command.register",
     "config.read",
     "config.write",
     "permission.read",
+    "permission.write",
     "server.write",
     "task.spawn",
+    "gate.decide",
 ];
 
 /// 插件域错误（manifest 校验、包读取、依赖求解共用）。

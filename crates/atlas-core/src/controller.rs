@@ -14,11 +14,14 @@
 //! - `exit`：服务端未运行时走 `mcdr.mcdr_stop` 并退出；运行中提示先停止；
 //! - 服务端**自然退出**（非上述命令造成）：走 `mcdr.mcdr_stop`；放行则节点退出且退出码取服务端
 //!   退出码，被拒绝则节点继续运行（可再次 `server start` 或 `exit`）；
-//! - 控制台非 `!!` 输入：运行中转发到服务端 stdin，否则提示；`!!` 开头但非内置命令给出明确
-//!   提示（插件命令尚未接入），不转发给服务端；
-//! - **游戏内命令**：`handler: vanilla` 时从服务端日志提取 `<player> message`；`message` 以 `!!`
-//!   开头则按 [`CommandSource::Player`] 交内置命令树，输出既回显控制台也经 `tell <player> <text>`
-//!   发回玩家；普通聊天不处理（D31/D42：M0 由模块从节点日志条目提取与中继）。
+//! - 控制台非命令输入：运行中转发到服务端 stdin，否则提示；命令意图行（`!!`/`@`/已注册前缀/
+//!   插件触发词）按命令匹配，未命中给未知命令提示，不转发给服务端；
+//! - **游戏内命令**：`handler: vanilla` 时从服务端日志提取 `<player> message`，逐行按命令匹配
+//!   （`!!help`、`!!atlas ...`、插件完整触发词如 `!!pb`/`@foo`/`@@bar`）；命中则回显控制台并经
+//!   `tell <player> <text>` 发回玩家；普通聊天不处理（D31/D42）。
+//! - **插件副作用**：`atlas.server_write`（写入服务端 stdin）、`atlas.permission_set`（落盘并同步
+//!   权限快照）、`atlas.event_cancel`（记录取消）由 [`NodeController::drain_plugin_actions`] 统一处理；
+//!   定时任务（`atlas.schedule`）由 [`NodeController::poll_plugin_timers`] 在 `tick` 中触发。
 
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
@@ -31,6 +34,7 @@ use crate::node::{
     GateDecider, NodeError, NodeRuntime, BLOCKING_MCDR_STOP, BLOCKING_SERVER_START_PRE,
     BLOCKING_SERVER_STOP,
 };
+use crate::permission::PermissionLevel;
 use crate::plugin::PluginControl;
 use crate::process::ProcessSession;
 
@@ -163,6 +167,8 @@ impl NodeController {
         }
         self.drain_server_output();
         let mut messages = self.drain_player_chat(gate, now_ms);
+        messages.extend(self.poll_plugin_timers(now_ms));
+        messages.extend(self.drain_plugin_actions());
         match self.finish_server_if_exited() {
             None => messages,
             Some(status) => {
@@ -255,24 +261,98 @@ impl NodeController {
                 if let Some(command) = server {
                     out.extend(self.execute_server_command(command, gate, now_ms));
                 }
+                out.extend(self.drain_plugin_actions());
                 return out;
             }
             CommandOutcome::NotBuiltin => {}
         }
-        if !is_console {
-            // 玩家普通聊天不在此转发（由日志事件链路处理）。
-            return Vec::new();
+        let mut out = Vec::new();
+        if is_console {
+            match self.session.as_ref() {
+                Some(session) => {
+                    if !session.send_line(trimmed) {
+                        out.push("[MCDR] 发送到服务端失败".to_owned());
+                    }
+                }
+                None => out.push("[MCDR] 服务端未运行，控制台输入未转发".to_owned()),
+            }
         }
-        match self.session.as_ref() {
-            Some(session) => {
-                if session.send_line(trimmed) {
-                    Vec::new()
-                } else {
-                    vec!["[MCDR] 发送到服务端失败".to_owned()]
+        // 玩家普通聊天不在此转发（由日志事件链路处理）；仍取走插件副作用（如事件取消）。
+        out.extend(self.drain_plugin_actions());
+        out
+    }
+
+    /// 触发到期插件定时任务（`atlas.schedule` → `atlas_on_timer`）；返回失败/提示行。
+    fn poll_plugin_timers(&mut self, now_ms: u64) -> Vec<String> {
+        self.plugins
+            .as_deref_mut()
+            .map(|plugins| plugins.plugin_poll_timers(now_ms))
+            .unwrap_or_default()
+    }
+
+    /// 处理插件侧异步副作用并返回需要回显的消息：
+    /// - `atlas.server_write`：写入服务端 stdin（未运行/写入失败给出明确提示）；
+    /// - `atlas.permission_set`：修改权限、写回 `permission.yml` 并同步插件权限快照（下一轮主循环同步）；
+    /// - `atlas.event_cancel`：记录"取消后续插件分发"提示行。
+    fn drain_plugin_actions(&mut self) -> Vec<String> {
+        let mut messages = Vec::new();
+        let writes = self
+            .plugins
+            .as_deref_mut()
+            .map(|plugins| plugins.plugin_take_server_writes())
+            .unwrap_or_default();
+        for write in writes {
+            match self.session.as_ref() {
+                None => messages.push(format!(
+                    "[MCDR] 插件 `{}` 请求写服务端失败：服务端未运行（`{}`）",
+                    write.plugin_id, write.line
+                )),
+                Some(session) => {
+                    if !session.send_line(&write.line) {
+                        messages.push(format!(
+                            "[MCDR] 插件 `{}` 请求写服务端失败：写入服务端 stdin 失败（`{}`）",
+                            write.plugin_id, write.line
+                        ));
+                    }
                 }
             }
-            None => vec!["[MCDR] 服务端未运行，控制台输入未转发".to_owned()],
         }
+        let updates = self
+            .plugins
+            .as_deref_mut()
+            .map(|plugins| plugins.plugin_take_permission_updates())
+            .unwrap_or_default();
+        for update in updates {
+            let Some(level) = PermissionLevel::from_u8(update.level) else {
+                continue;
+            };
+            self.runtime.permissions.set_level(&update.player, level);
+            let path = self.runtime.layout.permission_yml();
+            match std::fs::write(&path, self.runtime.permissions.to_yaml()) {
+                Ok(()) => messages.push(format!(
+                    "[MCDR] 插件 `{}` 设置 {} 的权限等级为 {} ({})，并写入 permission.yml",
+                    update.plugin_id,
+                    update.player,
+                    level.name(),
+                    level.as_u8()
+                )),
+                Err(error) => messages.push(format!(
+                    "[MCDR] 插件 `{}` 设置 {} 的权限等级失败（写入 permission.yml 失败：{error}）",
+                    update.plugin_id, update.player
+                )),
+            }
+        }
+        let cancelled = self
+            .plugins
+            .as_deref_mut()
+            .map(|plugins| plugins.plugin_take_cancelled_events())
+            .unwrap_or_default();
+        for (plugin_id, event) in cancelled {
+            messages.push(format!(
+                "[MCDR] 插件 `{plugin_id}` 取消了事件 `{event}` 的后续插件分发"
+            ));
+        }
+        messages
     }
 
     /// 执行一条内置命令（控制台来源）并返回 `(ok, 消息)`，供模块下发动作使用
@@ -312,6 +392,7 @@ impl NodeController {
                     }
                     out.extend(server_messages);
                 }
+                out.extend(self.drain_plugin_actions());
                 (ok, out)
             }
             CommandOutcome::NotBuiltin => (

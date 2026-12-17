@@ -26,7 +26,8 @@
 //! ## 提供的能力
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
-//! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply`；
+//! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
+//! - 能力：`now_ms`、`schedule(cancel_task)` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`event_cancel` + `atlas_on_gate!`（`gate.decide`）；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -37,7 +38,8 @@
 //! ## 约定
 //!
 //! - 导出宏在 wasm 目标上生成 `atlas_on_event` / `atlas_on_command` / `atlas_on_load` / `atlas_on_unload`
-//!   （`extern "C"`）；`atlas_on_event` 与 `atlas_on_command` 至少生成其一。每个回调返回 0；
+//!   以及 P0 的 `atlas_on_complete` / `atlas_on_timer` / `atlas_on_gate`（`extern "C"`）；
+//!   `atlas_on_event` 与 `atlas_on_command` 至少生成其一。除 `atlas_on_gate` 返回裁决码外，其余宏固定返回 0；
 //!   需要返回错误码或自定义 ABI 的插件可绕过宏直接写 `#[no_mangle] extern "C"` 导出。
 //! - 导出宏的回调闭包必须不捕获外部变量（转换为函数指针）；需要共享状态时用 `static`/`thread_local!`。
 //! - 本 SDK 只覆盖 `atlas-plugin` 当前的原型 ABI；ABI 变更以宿主为准。
@@ -270,6 +272,30 @@ mod abi {
         pub fn permission_level(name_ptr: i32, name_len: i32) -> i32;
         pub fn event_field(field_ptr: i32, field_len: i32, out_ptr: i32, out_len: i32) -> i32;
         pub fn subscribe(pattern_ptr: i32, pattern_len: i32) -> i32;
+        /// 当前 Unix 时间（毫秒）；无权限要求。
+        pub fn now_ms() -> i64;
+        /// 注册一次性定时任务（需 `task.spawn`）：`delay_ms` 后调用 `atlas_on_timer(task_id, payload)`；
+        /// 返回任务 ID（>0）或负错误码（`-2` 参数非法/上限、`-3` 权限不足）。
+        pub fn schedule(delay_ms: i64, payload_ptr: i32, payload_len: i32) -> i32;
+        /// 取消尚未触发的定时任务（需 `task.spawn`）；`0` 已受理、`-2` 参数非法、`-3` 权限不足。
+        pub fn cancel(task_id: i32) -> i32;
+        /// 向服务端控制台写入一行（需 `server.write`）；`0` 已入队、`-2` 空/超 1024 字节/含换行、
+        /// `-3` 权限不足。
+        pub fn server_write(ptr: i32, len: i32) -> i32;
+        /// 修改玩家权限（需 `permission.write`）；`level` 0–4；`0` 已入队、`-2` 参数非法、
+        /// `-3` 权限不足。
+        pub fn permission_set(name_ptr: i32, name_len: i32, level: i32) -> i32;
+        /// 读任意配置值并返回 JSON 文本（需 `config.read`）；错误码同 `config_get`。
+        pub fn config_get_json(key_ptr: i32, key_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        /// 用 JSON 文本写配置值（对象/数组/字符串/数字/布尔/null；需 `config.write`）；
+        /// `0` 成功、`-2` JSON/键非法、`-3` 权限不足、`-4` 存储不可用。
+        pub fn config_set_json(key_ptr: i32, key_len: i32, value_ptr: i32, value_len: i32) -> i32;
+        /// 删除配置键（需 `config.write`）；`0` 成功、`-1` 键不存在、`-2` 键非法、`-3` 权限不足、
+        /// `-4` 存储不可用。
+        pub fn config_remove(key_ptr: i32, key_len: i32) -> i32;
+        /// 取消当前事件的后续插件分发（需 `event.listen`；仅在事件回调内有效）；
+        /// `0` 成功、`-1` 不在事件回调、`-3` 权限不足。
+        pub fn event_cancel() -> i32;
     }
 }
 
@@ -488,6 +514,77 @@ mod wasm_api {
         unsafe { abi::subscribe(pattern.as_ptr() as i32, pattern.len() as i32) }
     }
 
+    /// 当前 Unix 时间（毫秒）。
+    pub fn now_ms() -> i64 {
+        unsafe { abi::now_ms() }
+    }
+
+    /// 注册一次性定时任务（需 `task.spawn`）；`delay_ms` 后调用 `atlas_on_timer(task_id, payload)`；
+    /// 返回任务 ID（>0）或负错误码。
+    pub fn schedule(delay_ms: i64, payload: &str) -> i32 {
+        unsafe {
+            abi::schedule(
+                delay_ms,
+                payload.as_ptr() as i32,
+                payload.len().min(i32::MAX as usize) as i32,
+            )
+        }
+    }
+
+    /// 取消尚未触发的定时任务（需 `task.spawn`）；`0` 已受理。
+    pub fn cancel_task(task_id: i32) -> i32 {
+        unsafe { abi::cancel(task_id) }
+    }
+
+    /// 向服务端控制台写入一行（需 `server.write`）；`0` 已入队。
+    pub fn server_write(command: &str) -> i32 {
+        unsafe { abi::server_write(command.as_ptr() as i32, command.len() as i32) }
+    }
+
+    /// 修改玩家权限（需 `permission.write`）；`0` 已入队。
+    pub fn permission_set(player: &str, level: PermissionLevel) -> i32 {
+        unsafe {
+            abi::permission_set(
+                player.as_ptr() as i32,
+                player.len() as i32,
+                i32::from(level.as_u8()),
+            )
+        }
+    }
+
+    /// 读任意配置值并返回 JSON 文本（需 `config.read`）。
+    pub fn config_get_json(key: &str) -> Option<String> {
+        read_field(
+            key.as_ptr() as i32,
+            key.len() as i32,
+            |key_ptr, key_len, out_ptr, out_len| unsafe {
+                abi::config_get_json(key_ptr, key_len, out_ptr, out_len)
+            },
+        )
+    }
+
+    /// 用 JSON 文本写配置值（对象/数组/字符串/数字/布尔/null；需 `config.write`）。
+    pub fn config_set_json(key: &str, value_json: &str) -> i32 {
+        unsafe {
+            abi::config_set_json(
+                key.as_ptr() as i32,
+                key.len() as i32,
+                value_json.as_ptr() as i32,
+                value_json.len() as i32,
+            )
+        }
+    }
+
+    /// 删除配置键（需 `config.write`）；`0` 成功、`-1` 不存在。
+    pub fn config_remove(key: &str) -> i32 {
+        unsafe { abi::config_remove(key.as_ptr() as i32, key.len() as i32) }
+    }
+
+    /// 取消当前事件的后续插件分发（需 `event.listen`；仅在事件回调内有效）。
+    pub fn event_cancel() -> i32 {
+        unsafe { abi::event_cancel() }
+    }
+
     /// 从事件句柄构造 `Event`（优先结构化字段；回退旧文本载荷）。
     pub fn event_from_handles(name_handle: i64, payload_handle: i64) -> Event {
         let name = read_handle_string(name_handle).unwrap_or_default();
@@ -624,6 +721,54 @@ macro_rules! atlas_on_unload {
             let handler: fn() = $handler;
             handler();
             0
+        }
+    };
+}
+
+/// 生成 `atlas_on_complete` 导出（动态命令补全）：`(name, args_prefix) -> Vec<String>`；
+/// 每行经 `reply` 返回候选；覆盖该命令的静态参数候选。
+#[macro_export]
+macro_rules! atlas_on_complete {
+    ($handler:expr) => {
+        #[no_mangle]
+        pub extern "C" fn atlas_on_complete(name_handle: i64, args_handle: i64) -> i32 {
+            let name = $crate::read_handle_string(name_handle).unwrap_or_default();
+            let args_prefix = $crate::read_handle_string(args_handle).unwrap_or_default();
+            let handler: fn(&str, &str) -> Vec<String> = $handler;
+            for line in handler(&name, &args_prefix) {
+                $crate::reply(&line);
+            }
+            0
+        }
+    };
+}
+
+/// 生成 `atlas_on_timer` 导出（一次性定时任务回调）：`(task_id, payload)`；
+/// 返回 0 成功，非 0 记为 `task` 失败。
+#[macro_export]
+macro_rules! atlas_on_timer {
+    ($handler:expr) => {
+        #[no_mangle]
+        pub extern "C" fn atlas_on_timer(task_id: i32, payload_handle: i64) -> i32 {
+            let payload = $crate::read_handle_string(payload_handle).unwrap_or_default();
+            let handler: fn(i32, &str) = $handler;
+            handler(task_id, &payload);
+            0
+        }
+    };
+}
+
+/// 生成 `atlas_on_gate` 导出（阻塞型事件裁决）：`(event_name, context) -> i32`
+/// （0=放行、1=拒绝、2=弃权/无意见；其它值按失败处理）；需 manifest 声明 `gate.decide`。
+#[macro_export]
+macro_rules! atlas_on_gate {
+    ($handler:expr) => {
+        #[no_mangle]
+        pub extern "C" fn atlas_on_gate(name_handle: i64, context_handle: i64) -> i32 {
+            let name = $crate::read_handle_string(name_handle).unwrap_or_default();
+            let context = $crate::read_handle_string(context_handle).unwrap_or_default();
+            let handler: fn(&str, &str) -> i32 = $handler;
+            handler(&name, &context)
         }
     };
 }

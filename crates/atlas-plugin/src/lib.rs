@@ -28,6 +28,7 @@
 
 mod command_args;
 pub mod host;
+pub mod json;
 pub mod manifest;
 pub mod package;
 pub mod resolve;
