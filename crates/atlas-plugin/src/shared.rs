@@ -200,4 +200,8 @@ impl PluginControl for SharedPluginHost {
     fn plugin_take_emitted_events(&mut self) -> Vec<PluginEmittedEvent> {
         self.lock().take_emitted_events()
     }
+
+    fn plugin_take_permission_events(&mut self) -> Vec<String> {
+        self.lock().take_permission_events()
+    }
 }

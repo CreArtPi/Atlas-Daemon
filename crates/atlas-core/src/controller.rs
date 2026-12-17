@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::builtin::{BuiltinCommands, CommandOutcome, ServerCommand};
 use crate::command::CommandSource;
+use crate::event::events;
 use crate::event::events::SERVER_START;
 use crate::event::{Event, EventPayload};
 use crate::node::{
@@ -351,6 +352,23 @@ impl NodeController {
             messages.push(format!(
                 "[MCDR] 插件 `{plugin_id}` 取消了事件 `{event}` 的后续插件分发"
             ));
+        }
+        // 权限变更事件（`atlas.permission_changed`）：每次权限快照变化一条（由宿主 `set_permissions` 生成）。
+        let permission_events = self
+            .plugins
+            .as_deref_mut()
+            .map(|plugins| plugins.plugin_take_permission_events())
+            .unwrap_or_default();
+        for payload in permission_events.into_iter().take(32) {
+            let event = Event::new(events::PERMISSION_CHANGED, EventPayload::Text(payload));
+            let report = self.runtime.bus.dispatch(&event);
+            if report.failed > 0 {
+                messages.push(format!(
+                    "[MCDR] 事件 `{}` 有 {} 个监听器异常",
+                    events::PERMISSION_CHANGED,
+                    report.failed
+                ));
+            }
         }
         // 自定义事件（`atlas.emit_event`）：经事件总线派发（插件兜底转发 + CLI 打印 + 订阅过滤）；
         // 单轮最多派发 64 条，避免插件事件互相触发形成无限循环。

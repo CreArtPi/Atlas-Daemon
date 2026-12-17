@@ -175,4 +175,10 @@ pub trait PluginControl {
     fn plugin_take_emitted_events(&mut self) -> Vec<PluginEmittedEvent> {
         Vec::new()
     }
+
+    /// 取走待派发的权限变更事件载荷（`atlas.permission_changed` 的 JSON 文本；控制循环经总线派发）。
+    /// 默认空实现；`atlas-plugin::PluginHost` 提供实现。
+    fn plugin_take_permission_events(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }

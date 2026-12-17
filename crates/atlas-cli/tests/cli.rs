@@ -4392,3 +4392,88 @@ fn run_player_info_reads_usercache_and_online_list() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn p6_permission_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/p6_permission.wat"
+    ))
+    .expect("valid p6_permission WAT")
+}
+
+#[test]
+fn run_emits_permission_changed_event() {
+    let dir = temp_dir("p6-perm-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // 插件加载时 permission_set("Alice", 2=helper) → 主循环应用后权限快照变化 → 派发事件。
+    write_dev_plugin_with_permissions(
+        &dir,
+        "p6perm",
+        "1.0.0",
+        &[],
+        &["permission.write"],
+        &p6_permission_plugin_wasm(),
+    );
+    write_dev_plugin_with_permissions(
+        &dir,
+        "obs",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &event_logger_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 完整载荷经 CLI 打印机输出；观察者插件收到事件名与截断的载荷前缀。
+    assert!(
+        stdout.contains(
+            "[event] atlas.permission_changed | {\"default_level\":\"user\",\"default_changed\":false,\"players\":[{\"name\":\"Alice\",\"level\":\"helper\"}]}"
+        ),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[plugin:obs] atlas.permission_changed"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[plugin:obs] text:{\"default_level\":\"user\""),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[plugin:obs] event-time-ok"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}

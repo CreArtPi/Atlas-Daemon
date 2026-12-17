@@ -53,8 +53,12 @@ pub mod events {
     /// FR-EVT-05 自定义事件的最小实现，payload 为 `text:<message>`）。不进入 [`ALL`]（内置事件集）。
     pub const BRIDGE_MESSAGE: &str = "atlas.bridge_message";
 
+    /// Atlas 自有事件：权限文件变更（`permission.yml` 生效内容变化；payload 为 JSON 文本
+    /// `{"default_level","default_changed","players":[{"name","level"}]}`，由控制循环派发）。
+    pub const PERMISSION_CHANGED: &str = "atlas.permission_changed";
+
     /// Atlas 自有事件 ID 列表（统一登记到事件总线：插件转发 + CLI 打印）。
-    pub const ATLAS_EVENTS: [&str; 1] = [BRIDGE_MESSAGE];
+    pub const ATLAS_EVENTS: [&str; 2] = [BRIDGE_MESSAGE, PERMISSION_CHANGED];
 
     pub fn is_builtin(name: &str) -> bool {
         ALL.contains(&name)

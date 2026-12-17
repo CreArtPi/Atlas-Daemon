@@ -15,6 +15,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use atlas_core::config::ConfigValue;
 use atlas_core::event::{events, Event, EventPayload};
 use atlas_core::permission::{PermissionFile, PermissionLevel};
 use atlas_core::plugin::{
@@ -561,6 +562,45 @@ const MAX_PENDING_TIMERS_PER_PLUGIN: usize = 64;
 /// 自定义事件名上限（进程内，`atlas.register_event`）。
 const MAX_CUSTOM_EVENTS: usize = 256;
 
+/// 生成 `atlas.permission_changed` 载荷 JSON：
+/// `{"default_level":"user","default_changed":false,"players":[{"name":"Alice","level":"admin"}]}`
+/// （`players` 为生效等级发生变化的玩家，按名排序；`default_changed` 表示默认等级变化）。
+fn permission_change_payload(old: &PermissionFile, new: &PermissionFile) -> String {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for level in PermissionLevel::ALL {
+        names.extend(old.list(level).iter().cloned());
+        names.extend(new.list(level).iter().cloned());
+    }
+    let players = names
+        .into_iter()
+        .filter_map(|name| {
+            let before = old.effective_level(&name);
+            let after = new.effective_level(&name);
+            (before != after).then(|| {
+                ConfigValue::Map(vec![
+                    ("name".to_owned(), ConfigValue::Str(name)),
+                    (
+                        "level".to_owned(),
+                        ConfigValue::Str(after.name().to_owned()),
+                    ),
+                ])
+            })
+        })
+        .collect();
+    let value = ConfigValue::Map(vec![
+        (
+            "default_level".to_owned(),
+            ConfigValue::Str(new.default_level.name().to_owned()),
+        ),
+        (
+            "default_changed".to_owned(),
+            ConfigValue::Bool(old.default_level != new.default_level),
+        ),
+        ("players".to_owned(), ConfigValue::List(players)),
+    ]);
+    crate::json::to_json(&value)
+}
+
 /// 校验自定义事件名（`atlas.register_event` / `emit_event`）：1–64 字节 `[A-Za-z0-9_.:-]`；
 /// 不得为内置 `mcdr.*` 事件，也不得使用保留前缀 `mcdr.` / `atlas.`。
 fn validate_custom_event_name(name: &str) -> Result<(), String> {
@@ -681,6 +721,10 @@ pub struct PluginHost {
     timers: Vec<PluginTimer>,
     /// 已注册的自定义事件名（`atlas.register_event`；进程内有效）。
     custom_events: BTreeSet<String>,
+    /// 当前已生效的权限文件快照（用于检测变更并生成 `atlas.permission_changed`）。
+    permission_snapshot: Option<PermissionFile>,
+    /// 待控制循环派发的权限变更事件载荷（JSON 文本）。
+    pending_permission_events: Vec<String>,
     /// 被插件取消的后续事件分发记录（`atlas.event_cancel`；待控制循环取走）。
     cancelled_events: Vec<(String, String)>,
     /// 最近一次已知时钟（毫秒；`poll_timers` 更新，用于计算 `atlas.schedule` 到期时间）。
@@ -704,6 +748,8 @@ impl PluginHost {
             historical_failures: 0,
             timers: Vec::new(),
             custom_events: BTreeSet::new(),
+            permission_snapshot: None,
+            pending_permission_events: Vec::new(),
             cancelled_events: Vec::new(),
             now_ms: unix_now_ms(),
         }
@@ -793,14 +839,35 @@ impl PluginHost {
     }
 
     /// 设置插件可见的权限快照（`atlas.permission_level` 查询用；CLI 在权限变化后同步）。
+    /// 初始快照不产生 `atlas.permission_changed` 事件。
     pub fn with_permissions(mut self, permissions: PermissionFile) -> Self {
-        self.runtime.set_permissions(&permissions);
+        self.prime_permissions(&permissions);
         self
     }
 
-    /// 运行时更新插件可见的权限快照（值未变化时不通知执行器；已有实例同步更新）。
-    pub fn set_permissions(&mut self, permissions: &PermissionFile) {
+    /// 初始设置权限快照（不产生权限变更事件；启动/`with_permissions` 用）。
+    pub fn prime_permissions(&mut self, permissions: &PermissionFile) {
+        self.permission_snapshot = Some(permissions.clone());
         self.runtime.set_permissions(permissions);
+    }
+
+    /// 运行时更新插件可见的权限快照；生效内容变化时排队一条 `atlas.permission_changed` 事件
+    /// （由控制循环经事件总线派发；`plugin_take_permission_events` 取走）。
+    pub fn set_permissions(&mut self, permissions: &PermissionFile) {
+        let old = self.permission_snapshot.clone();
+        self.permission_snapshot = Some(permissions.clone());
+        self.runtime.set_permissions(permissions);
+        if let Some(old) = old {
+            if &old != permissions {
+                self.pending_permission_events
+                    .push(permission_change_payload(&old, permissions));
+            }
+        }
+    }
+
+    /// 取走待派发的 `atlas.permission_changed` 事件载荷（JSON 文本）。
+    pub fn take_permission_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_permission_events)
     }
 
     /// 运行时更新插件可见的节点运行时快照（`atlas.server_status` / `atlas.online_players`；
@@ -2491,5 +2558,9 @@ impl PluginControl for PluginHost {
 
     fn plugin_take_emitted_events(&mut self) -> Vec<PluginEmittedEvent> {
         self.take_emitted_events()
+    }
+
+    fn plugin_take_permission_events(&mut self) -> Vec<String> {
+        self.take_permission_events()
     }
 }

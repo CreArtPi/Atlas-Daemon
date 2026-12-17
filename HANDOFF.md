@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0/P1/P2/P3/P4 原生能力批次 + **P5 原生能力批次**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
-- 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0/P1/P2/P3/P4/P5 原生能力批次 + **P6 批次**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **286 通过 / 0 失败**（core 85、link 67、plugin 73、plugin-sdk 2、cli 59 = 18 单元 + 41 集成）。
+- 测试：`cargo test --workspace` → **288 通过 / 0 失败**（core 85、link 67、plugin 74、plugin-sdk 2、cli 60 = 18 单元 + 42 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P6 批次（权限变更事件）**（USAGE §5.3.2 / §11.9、PLUGIN_DEV §8.4）：`atlas.permission_changed`（`ATLAS_EVENTS` +1；`EventPayload::Text` JSON `{"default_level","default_changed","players":[{"name","level"}]}`）；`PluginHost::set_permissions` 对比旧/新快照排队、`prime_permissions` 初始不触发；控制循环 `drain_plugin_actions` 派发（≤32 条；`run` 派发、`cmd` 不派发）；`PluginControl::plugin_take_permission_events`；夹具 `p6_permission.wat`、`p6_features.rs`（1）、CLI e2e `run_emits_permission_changed_event`；`shared::attach_to_bus` 监听器数 +1（12 内置 + 2 自有）。
 - **P5 原生能力批次**（USAGE §5.3.2 / §11.8、PLUGIN_DEV §8.4）：玩家信息 `atlas.player_info(name)` → `{"name","uuid","online"}`（无权限）；`RuntimeSnapshot.player_uuids` 由 CLI 主循环每 ≤1s 从 `<server_cwd>/usercache.json` 刷新；在线状态复用快照；夹具 `p5_player.wat`、`p5_features.rs`（1）、CLI e2e `run_player_info_reads_usercache_and_online_list`。
 - **P4 原生能力批次**（USAGE §5.3.2 / §11.7、PLUGIN_DEV §8.4）：插件沙箱文件 API `atlas.file_write`/`file_read`/`file_delete`/`file_list`（新权限 `files.read`/`files.write`，`KNOWN_PERMISSIONS` 13 项；根目录 `<node>/data/<plugin_id>/files/`；相对路径校验；单文件 ≤1 MiB、≤512 文件、总量 ≤8 MiB；`file_list` JSON）；夹具 `p4_files.wat`/`p4_files_bad.wat`、`p4_features.rs`（3）、CLI e2e `cmd_writes_plugin_sandbox_files`。
 - **P3 原生能力批次**（USAGE §5.3.2 / §11.6、PLUGIN_DEV §8.4）：自定义事件注册/派发（`atlas.register_event`/`emit_event`，需 `event.listen`；`EventPayload::Text`；未注册/内置/保留前缀记 `event` 失败；单回调 ≤32、单轮 ≤64）；`EventBus::register_fallback` 自定义事件兜底监听（内置事件不走兜底；`SharedPluginHost::attach_to_bus` 与 CLI 打印注册兜底；`unregister_owner` 数量 +1）；CLI `cmd` 不派发自定义事件；夹具 `p3_events.wat`/`p3_events_bad.wat`、`p3_features.rs`（3）、CLI e2e `run_custom_events_dispatch_through_bus`、core fallback 测试。
@@ -41,7 +42,7 @@ docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atl
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 286 通过
+cargo test --workspace                      # 当前 288 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -77,13 +78,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：异步/后台任务、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、玩家权限/玩家处置、权限变更事件、CLI 交互式 Tab 补全（私有 KV、自定义事件、沙箱文件、玩家 UUID/在线已落地）。
+- 仍缺：异步/后台任务、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、玩家权限/玩家处置、CLI 交互式 Tab 补全（私有 KV、自定义事件、沙箱文件、玩家 UUID/在线、权限变更事件已落地）。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 286，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 288，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -150,6 +151,10 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P6 权限变更事件易错点：
+  - 事件由 `PluginHost::set_permissions` 对比旧/新 `PermissionFile` 产生；初始 `with_permissions`/`prime_permissions` 不触发；相同权限重复同步不触发；`cmd` 不派发。
+  - 载荷 `players` 只列**生效等级**变化的玩家（默认等级变化时 `default_changed=true`，未在列表中的玩家不逐条列出）；`event_field("text.value")` 得完整 JSON。
+  - `atlas.permission_changed` 属 `ATLAS_EVENTS`（不是自定义事件），`attach_to_bus` 监听器数 12 内置 + 2 自有 + 1 兜底；`unregister_owner("atlas.plugins")` 返回 15。
 - P5 玩家信息易错点：
   - UUID 来源是服务端工作目录的 `usercache.json`（`working_directory` 或节点目录），CLI 主循环最多每 1s 刷新一次；`cmd` 中为默认快照（`uuid:null`/`online:false`）。
   - 在线状态来自 `online_players` 快照（`handler: vanilla` 日志解析玩家加入/离开）；匹配大小写不敏感；`Snapshot.player_uuids` 以名称小写为键。
@@ -188,18 +193,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（286）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（288）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 286 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 288 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
-## 10. 最近一次大改（P5/P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
+## 10. 最近一次大改（P6/P5/P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
+
+**P6 批次（权限变更事件，本轮）**：`atlas.permission_changed`（`ATLAS_EVENTS` 2 项）；`PluginHost::set_permissions` 检测 `PermissionFile` 变化并排队载荷（`prime_permissions` 初始不触发）；控制循环 `drain_plugin_actions` 经总线派发；测试 +2（plugin 74、cli 60，合计 288）；文档更新 README/USAGE §11.9/PLUGIN_DEV §8.4/HANDOFF。
 
 **P5 原生能力批次（本轮）**：玩家信息 `player_info(name)` → `{"name","uuid","online"}`（无权限；`RuntimeSnapshot.player_uuids`，CLI 主循环每 ≤1s 刷新 usercache；在线状态来自快照）；夹具 `p5_player.wat`、`p5_features.rs`（1）、CLI e2e；测试 +2（plugin 73、cli 59，合计 286）；文档更新 README/USAGE §11.8/PLUGIN_DEV §8.4/HANDOFF。
 
@@ -255,3 +262,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 
 - 新增导入：`player_info(name)`（无新增权限，`KNOWN_PERMISSIONS` 仍 13 项）；`RuntimeSnapshot.player_uuids`（CLI 主循环 ≤1s 刷新 usercache）。
 - 测试：286（core 85、link 67、plugin 73、sdk 2、cli 59）；新增 `p5_features.rs`（1）、CLI e2e `run_player_info_reads_usercache_and_online_list`、夹具 `p5_player.wat`。
+
+---
+
+## 附：P6 批次变更（2026-12-17 追加）
+
+- 新增事件：`atlas.permission_changed`（`ATLAS_EVENTS` 现 2 项）；无新增导入/权限。
+- `PluginHost::set_permissions` 生成载荷（`prime_permissions` 初始不触发）；`PluginControl::plugin_take_permission_events`；控制循环派发（≤32 条；`cmd` 不派发）。
+- 测试：288（core 85、link 67、plugin 74、sdk 2、cli 60）；新增 `p6_features.rs`（1）、CLI e2e `run_emits_permission_changed_event`、夹具 `p6_permission.wat`。

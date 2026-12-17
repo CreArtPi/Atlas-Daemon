@@ -71,6 +71,7 @@
 | 一次性/周期定时任务 | ✅（P0/P1） | `atlas.schedule`/`atlas.schedule_every`/`atlas.cancel` + `atlas_on_timer`（`task.spawn`） |
 | 节点运行时快照 / 事件时间 / 生命周期事件 | ✅（P1） | `atlas.server_status`、`atlas.online_players`、`atlas.event_time_ms`；`mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 已派发 |
 | 玩家信息（名称/UUID/在线） | ✅（P5） | `atlas.player_info(name)`（无权限；UUID 来自 usercache 快照；不含玩家权限/处置） |
+| 权限变更事件 | ✅（P6） | `atlas.permission_changed`（`EventPayload::Text` JSON；`PermissionFile` 生效内容变化时由控制循环派发；无新导入/权限） |
 | 注册自声明前缀的插件命令（完整触发词 `prefix + name`）、参数规格/校验/补全候选、动态补全、回复 | ✅ | `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete`（需 `command.register`；旧 ABI `register_command(name, desc, level)` 默认前缀 `!!`） |
 | 读写本插件配置（字符串 / Int / Bool / JSON 对象与数组 / 删除，manifest 默认值） | ✅ | `config_*`、`config_get_json`/`config_set_json`/`config_remove`（需 `config.read` / `config.write`） |
 | 插件私有 KV 存储（JSON 值；独立于用户配置） | ✅（P2） | `store_get_json`/`store_set_json`/`store_delete`/`store_keys`（需 `storage.read` / `storage.write`） |
@@ -662,6 +663,7 @@ extern "C" {
 | `mcdr.plugin_unloaded` | ✅（P1 派发） | 事件名 | 载荷 | 插件卸载/禁用/重载/自动禁用后派发给剩余已加载插件，载荷 `plugin:<id>`；自动禁用先记 `disable` 失败 |
 | `mcdr.mcdr_start` | ✅（P1 派发） | 事件名 | 载荷 | `run` 启动、插件加载与事件转发就绪后、服务端启动前经事件总线派发（payload `none`） |
 | 自定义事件（`register_event`） | ✅（P3 派发） | 事件名 | 载荷 | 名称 1–64 `[A-Za-z0-9_.:-]`，不得为内置/`mcdr.`/`atlas.`；`emit_event(name, payload)` → `EventPayload::Text`；总线兜底监听器转发（内置事件不走兜底；CLI 打印优先 1000、插件 2000）；`cmd` 不派发 |
+| `atlas.permission_changed` | ✅（P6 派发） | 事件名 | JSON 文本 | `permission.yml` 生效内容变化时触发；`{"default_level","default_changed","players":[{"name","level"}]}`；`players` 仅列生效等级变化者；初始/重复同步不触发；`run` 派发、`cmd` 不派发 |
 
 > 订阅这些未派发/不进入总线的事件不会报错，只是收不到；不要用它们做启停拦截或加载逻辑。启停拦截由 gate 负责（--link 时由模块裁决，否则本地放行），插件当前无拦截入口。
 
@@ -803,6 +805,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - 夹具与测试（P4）：`crates/atlas-plugin/tests/fixtures/{p4_files,p4_files_bad}.wat`；`crates/atlas-plugin/tests/p4_features.rs`（3 个：写读列删+预置文件、路径校验、缺权限）；CLI e2e `cmd_writes_plugin_sandbox_files`。
 - **玩家信息（P5）**：`player_info(name)`（无权限）→ `{"name","uuid","online"}`；`RuntimeSnapshot.player_uuids`（名称小写键）由 CLI 主循环从服务端工作目录 `usercache.json` 读取（最多每 1s 刷新）；在线状态来自 `online_players` 快照（大小写不敏感；玩家加入/离开由 `handler: vanilla` 日志解析更新，最多滞后一轮主循环）；`cmd` 为默认快照（`uuid:null`、`online:false`）；名称 1–32 字节且无空白/控制字符（否则 `-2`）；不提供玩家权限查询/处置（kick/ban 用 `server_write`）。
 - 夹具与测试（P5）：`crates/atlas-plugin/tests/fixtures/p5_player.wat`；`crates/atlas-plugin/tests/p5_features.rs`（1 个：默认快照/注入快照的 UUID 与在线状态）；CLI e2e `run_player_info_reads_usercache_and_online_list`。
+- **权限变更事件（P6）**：`atlas.permission_changed`（`ATLAS_EVENTS` 成员；`EventPayload::Text` JSON `{"default_level","default_changed","players":[{"name","level"}]}`）；`PluginHost::set_permissions` 对比旧/新 `PermissionFile` 后排队，`pending_permission_events` 由控制循环 `drain_plugin_actions` 经事件总线派发（每次变化 1 条，最多 32 条；`run` 派发、`cmd` 不派发）；初始 `with_permissions`/`prime_permissions` 与相同权限重复同步不触发；`players` 为生效等级变化玩家（按名排序；默认等级变化时 `default_changed=true`，未在列表中的玩家不逐条列出）；`event_field("text.value")` 得完整 JSON；`event_cancel`/`event_time_ms` 适用。无新增导入/权限。
+- 夹具与测试（P6）：`crates/atlas-plugin/tests/fixtures/p6_permission.wat`；`crates/atlas-plugin/tests/p6_features.rs`（1 个：权限变化载荷/观察者接收/重复同步不重复/默认等级变化）；CLI e2e `run_emits_permission_changed_event`。
 
 ## 9. 沙箱、配额与失败策略
 
@@ -938,6 +942,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | 自定义事件没送达/打印 | 未注册就 `emit_event`（`event` 失败）；事件名内置/保留前缀/非法；未声明 `event.listen`；`cmd` 不派发；订阅过滤（`subscribe` 只订了别的事件）；单轮超过 64 条 | 先 `register_event`；用 `mydomain:event` 形式；`run` 中验证；看 `plugin info` 的失败记录与 `[event]` 输出 |
 | `file_*` 返回 `-2`/`-4`/`-5` | 路径含 `..`/绝对路径/空段/非法字符/超过 8 段；删除的是目录；内容 >1 MiB（读超限也 `-4`）；文件数 >512 或总量 >8 MiB（`-5`）；未声明 `files.read`/`files.write`（`-3`）；未配置 data 目录（`-4`） | 用 `notes/a.txt` 这类相对路径；删目录前先删其中文件（无递归删除）；检查权限与 `data/<id>/files/` 配额；`run`/`cmd` 默认已注入 `<node>/data` |
 | `player_info` 的 UUID 为 null / online 不对 | `usercache.json` 不在服务端工作目录或未含该玩家（最多 1s 刷新）；`cmd` 为默认快照；玩家加入/离开需由 `handler: vanilla` 日志解析（假服务端需打印 `Alice joined the game`）；名称大小写不影响匹配 | 检查 `<server_cwd>/usercache.json` 与 `handler: vanilla`；`run` 中等待一轮主循环/刷新；用 `online_players`/`server_status` 交叉验证 |
+| 收不到 `atlas.permission_changed` | 权限生效内容未变化（相同 `permission.yml` 重复同步不触发）；初始加载不触发；`cmd` 不派发；订阅过滤；`permission_set` 刚应用需等下一轮主循环同步 | 在 `run` 中改权限（插件 `permission_set`/`!!atlas permission ...`）并等一轮；订阅 `atlas.*`/`*`；看 `[event] atlas.permission_changed` 与失败记录 |
 
 ### 11.3 测试建议
 
@@ -974,7 +979,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 - **配置**：标量接口只读标量；对象/数组通过 `config_get_json`/`config_set_json`（JSON 子集，≤64 KiB、≤32 层）与 `config_remove`；manifest `config:` 仍只允许标量/嵌套映射、不允许 `null`；无浮点专用 typed API（JSON 可表达）。
 - **`server.write` / `permission_set` 为异步队列**：由控制循环在下一次 tick/命令处理时落盘/写入；`cmd` 中无服务端（`server_write` 失败提示）、`permission_set` 直接落盘；不提供事务/回滚。
 - **命令系统**：内置根为 `!!atlas`，旧根 `!!MCDR` 已停用（默认无兼容开关）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、非空、无空白/控制字符；名称 `[a-z][a-z0-9_]*`）；保留命名空间 `!!atlas*`、旧根 `!!MCDR`（不分大小写）、`!!help`；`!!` 前缀下其它内置顶层名不再保留；`!!help` 不按调用者权限过滤，并附带失败摘要（`插件命令注册/执行失败：N 条`/`最近命令失败：...`，完整详情看 `plugin info`）；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；`@`/`!!` 之外的未知前缀仅当已注册非字母数字前缀或触发词命中时才给未知命令提示（其余控制台输入转发服务端）。
-- **事件缺口**：生命周期事件与自定义事件（`register_event`/`emit_event`）已支持；仍缺事件修改/全局取消（当前 `event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、插件生命周期 gate 之外的事件结构扩展；阻塞型事件走 gate（`atlas_on_gate` 仅 `run` 组合 gate 裁决，不进入 `atlas_on_event`）；`info.player` 当前通常为空；非 `vanilla` handler 下不解析玩家进出/启动完成；`atlas.event_cancel` 仅阻止后续插件，不撤销已执行监听器/模块上报。
+- **事件缺口**：生命周期事件、自定义事件（`register_event`/`emit_event`）与权限变更事件（`atlas.permission_changed`）已支持；仍缺事件修改/全局取消（当前 `event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、插件生命周期 gate 之外的事件结构扩展；阻塞型事件走 gate（`atlas_on_gate` 仅 `run` 组合 gate 裁决，不进入 `atlas_on_event`）；`info.player` 当前通常为空；非 `vanilla` handler 下不解析玩家进出/启动完成；`atlas.event_cancel` 仅阻止后续插件，不撤销已执行监听器/模块上报。
 - **失败策略**：仅按连续事件失败次数（默认 3）自动禁用；无时间窗/退避/自动恢复；命令/任务/裁决失败不自动禁用；失败记录持久化已支持（≤200 条，无时间戳/查询 API，`historical_failure_count` 区分历史）。
 - **签名**：本地静态信任根与吊销列表；无在线拉取/缓存、证书链/时间戳、独立签名密钥库与轮换；默认策略 `warn` 待定稿；`.atlas` 包格式/签名字段为原型。
 - **Python 插件**：不支持（`atlas-python-compat` 骨架）。
@@ -1064,6 +1069,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/p4_features.rs` | P4 ABI 集成测试（3 个）：写读列删+预置文件、路径校验、缺权限拒绝 |
 | `crates/atlas-plugin/tests/fixtures/p5_player.wat` | P5 玩家信息夹具（`!!who` Alice / `!!ghost` Ghost；回复 `player_info` JSON） |
 | `crates/atlas-plugin/tests/p5_features.rs` | P5 ABI 集成测试（1 个）：默认/注入快照的 UUID 与在线状态 |
+| `crates/atlas-plugin/tests/fixtures/p6_permission.wat` | P6 权限夹具（on_load 调 `permission_set("Alice",2)` → 触发权限变更事件） |
+| `crates/atlas-plugin/tests/p6_features.rs` | P6 权限变更事件测试（1 个）：变化载荷/观察者接收/重复不触发/默认等级变化 |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |
 | `spike/rust-plugin/` | Rust + SDK 示例插件与 harness（含 trap/重载/配置验证） |
 | `docs/USAGE.md` §5 / §11 | 插件使用速查（安装、签名策略、生命周期表）/ 命令系统迁移说明 |
