@@ -252,6 +252,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
             .with_signature_policy(signature_policy, trust_store)
             .with_config_dir(runtime.layout.config_dir())
+            .with_data_dir(runtime.layout.workdir().join("data"))
             .with_failure_store(runtime.layout.state_dir().join("plugin-failures.log"))
             .with_permissions(runtime.permissions.clone()),
     );
@@ -1383,6 +1384,7 @@ fn cmd_builtin(args: &[String]) -> i32 {
     let mut plugin_host = PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
         .with_signature_policy(signature_policy, trust_store)
         .with_config_dir(runtime.layout.config_dir())
+        .with_data_dir(runtime.layout.workdir().join("data"))
         .with_failure_store(runtime.layout.state_dir().join("plugin-failures.log"))
         .with_permissions(runtime.permissions.clone());
     let outcome =

@@ -59,6 +59,11 @@ pub trait PluginRuntime: Send {
     fn set_config_dir(&mut self, dir: PathBuf) {
         let _ = dir;
     }
+    /// 设置插件私有 KV 存储根目录（宿主的 `data/`）；存储落 `<root>/<plugin_id>/store.json`。
+    /// 默认忽略（无数据存储能力的执行器可忽略）。
+    fn set_data_dir(&mut self, dir: PathBuf) {
+        let _ = dir;
+    }
     /// 取走执行器收集的能力违规（插件调用了 manifest 未声明的能力；FR-PLG-11）；默认空实现。
     fn take_violations(&mut self) -> Vec<CapabilityViolation> {
         Vec::new()
@@ -671,6 +676,17 @@ impl PluginHost {
     /// 运行时更新插件配置存储根目录（已有实例同步更新路径）。
     pub fn set_config_dir(&mut self, dir: impl Into<PathBuf>) {
         self.runtime.set_config_dir(dir.into());
+    }
+
+    /// 设置插件私有 KV 存储根目录（宿主的 `data/`；存储落 `<root>/<plugin_id>/store.json`）。
+    pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.runtime.set_data_dir(dir.into());
+        self
+    }
+
+    /// 运行时更新插件私有 KV 存储根目录（已有实例同步更新路径）。
+    pub fn set_data_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.runtime.set_data_dir(dir.into());
     }
 
     /// 启用失败记录持久化（文件为每行 `stage\tplugin_id\tmessage` 的文本；启动时加载历史记录，

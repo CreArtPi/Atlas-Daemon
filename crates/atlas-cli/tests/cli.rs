@@ -4124,3 +4124,45 @@ fn run_dispatches_mcdr_start_lifecycle_and_runtime_snapshot() {
     assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&run_dir);
 }
+
+fn p2_store_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/p2_store.wat"
+    ))
+    .expect("valid p2_store WAT")
+}
+
+#[test]
+fn cmd_creates_plugin_kv_store_under_data_dir() {
+    let dir = init_dir("p2-kv-cmd");
+    write_dev_plugin_with_permissions(
+        &dir,
+        "p2store",
+        "1.0.0",
+        &[],
+        &["command.register", "storage.read", "storage.write"],
+        &p2_store_plugin_wasm(),
+    );
+
+    // `cmd` 一次：`plugin reloadall` 触发 on_load，KV 写入 `<node>/data/<id>/store.json`。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    let store = dir.join("data").join("p2store").join("store.json");
+    let text = fs::read_to_string(&store).unwrap_or_default();
+    assert!(text.contains(r#""obj":"#), "store={text}");
+    assert!(text.contains(r#""s":"#), "store={text}");
+
+    // 第二次 cmd：数据文件保留（on_load 仅在 obj 缺失时补齐，不覆盖已有值）。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    assert!(
+        out.status.success(),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let text = fs::read_to_string(&store).unwrap();
+    assert!(text.contains(r#""obj":"#), "store={text}");
+    assert!(text.contains(r#""s":"hi""#), "store={text}");
+    let _ = fs::remove_dir_all(&dir);
+}

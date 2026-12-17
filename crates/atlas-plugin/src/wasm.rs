@@ -52,6 +52,9 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P2 新增（详见 USAGE §5.3.2/§11.5）：`store_get_json` / `store_set_json` / `store_delete` / `store_keys`
+//!   （插件私有 KV 存储 `<data_dir>/<plugin_id>/store.json`；需 `storage.read`/`storage.write`；≤256 键、
+//!   单值 ≤64 KiB、总量 ≤1 MiB；错误码 `-1` 缺失、`-2` 参数/JSON 非法、`-3` 权限、`-4` 存储不可用、`-5` 配额超限）；
 //! - P1 新增（详见 USAGE §5.3.2/§11.4）：`schedule_every(interval_ms, payload) -> i32`（周期任务，需 `task.spawn`）、
 //!   `event_time_ms() -> i64`（事件回调内宿主接收时间，外部 `-1`）、`server_status(out_ptr, out_len) -> i32`、
 //!   `online_players(out_ptr, out_len) -> i32`（节点运行时快照 JSON）；另派发 `mcdr.plugin_loaded`/
@@ -196,6 +199,8 @@ struct WasmState {
     permissions: Vec<String>,
     /// 本插件配置文件路径（`<config_dir>/<plugin_id>/config.yml`）；未启用配置存储时为 `None`。
     config_path: Option<PathBuf>,
+    /// 本插件私有 KV 存储文件路径（`<data_dir>/<plugin_id>/store.json`）；未启用数据目录时为 `None`。
+    data_path: Option<PathBuf>,
     /// 本次回调中因未声明权限被拒绝的 host API 调用 `(capability, api)`。
     violations: Vec<(&'static str, &'static str)>,
     /// 权限快照（`atlas.permission_level` 查询用；宿主在权限变化后同步）。
@@ -623,6 +628,56 @@ fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
         scheduled_tasks: std::mem::take(&mut state.scheduled_tasks),
         cancelled_tasks: std::mem::take(&mut state.cancelled_tasks),
     }
+}
+
+/// 插件私有 KV 存储上限（单插件）。
+const MAX_STORE_KEYS: usize = 256;
+const MAX_STORE_VALUE_BYTES: usize = 64 * 1024;
+const MAX_STORE_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// 校验 KV 键：1–64 字节，仅 `[A-Za-z0-9_.:-]`。
+fn validate_store_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+/// 读取插件 KV 存储文件（不存在 → 空；格式错误/IO 失败 → `Err`）。
+fn load_store(path: &Path) -> Result<Vec<(String, ConfigValue)>, ()> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match crate::json::parse_json(&text) {
+            Ok(ConfigValue::Map(entries)) => Ok(entries),
+            _ => Err(()),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(()),
+    }
+}
+
+/// 原子写回插件 KV 存储文件（临时文件 + rename）。
+fn save_store(path: &Path, entries: &[(String, ConfigValue)]) -> Result<(), ()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| ())?;
+    }
+    let text = crate::json::to_json(&ConfigValue::Map(entries.to_vec()));
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|_| ())?;
+    std::fs::rename(&tmp, path).map_err(|_| ())
+}
+
+/// 存储权限检查；未声明权限返回 `Err(-3)` 并记录违规。
+fn check_store_permission(
+    store: &mut WasmState,
+    capability: &'static str,
+    api: &'static str,
+) -> Result<(), i32> {
+    if !store.permissions.iter().any(|p| p == capability) {
+        store.violations.push((capability, api));
+        return Err(-3);
+    }
+    Ok(())
 }
 
 /// 把配置值/JSON 写入 guest 输出缓冲（`server_status`/`online_players` 用；≤64 KiB）。
@@ -1445,6 +1500,195 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 online_players", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "store_get_json",
+            |mut caller: Caller<'_, WasmState>,
+             key_ptr: i32,
+             key_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let Some(key) = read_guest_string(&mut caller, key_ptr, key_len) else {
+                    return -2;
+                };
+                if !validate_store_key(&key) {
+                    return -2;
+                }
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) =
+                        check_store_permission(state, "storage.read", "store_get_json")
+                    {
+                        return code;
+                    }
+                }
+                let Some(path) = caller.data().data_path.clone() else {
+                    return -4;
+                };
+                let loaded = load_store(&path);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                let Ok(entries) = loaded else {
+                    return -4;
+                };
+                let Some(value) = entries
+                    .iter()
+                    .find(|(entry_key, _)| entry_key == &key)
+                    .map(|(_, value)| value.clone())
+                else {
+                    return -1;
+                };
+                write_json_out(&mut caller, &value, out_ptr, out_len)
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 store_get_json", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "store_set_json",
+            |mut caller: Caller<'_, WasmState>,
+             key_ptr: i32,
+             key_len: i32,
+             value_ptr: i32,
+             value_len: i32|
+             -> i32 {
+                let Some(key) = read_guest_string(&mut caller, key_ptr, key_len) else {
+                    return -2;
+                };
+                if !validate_store_key(&key) {
+                    return -2;
+                }
+                let Some(value_text) = read_guest_string(&mut caller, value_ptr, value_len) else {
+                    return -2;
+                };
+                if value_text.len() > MAX_STORE_VALUE_BYTES {
+                    return -2;
+                }
+                let Ok(value) = crate::json::parse_json(&value_text) else {
+                    return -2;
+                };
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) =
+                        check_store_permission(state, "storage.write", "store_set_json")
+                    {
+                        return code;
+                    }
+                }
+                let Some(path) = caller.data().data_path.clone() else {
+                    return -4;
+                };
+                let loaded = load_store(&path);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                let Ok(mut entries) = loaded else {
+                    return -4;
+                };
+                let is_new = !entries.iter().any(|(entry_key, _)| entry_key == &key);
+                if is_new && entries.len() >= MAX_STORE_KEYS {
+                    return -5;
+                }
+                if let Some((_, existing)) =
+                    entries.iter_mut().find(|(entry_key, _)| entry_key == &key)
+                {
+                    *existing = value;
+                } else {
+                    entries.push((key, value));
+                }
+                let total = crate::json::to_json(&ConfigValue::Map(entries.clone())).len();
+                if total > MAX_STORE_TOTAL_BYTES {
+                    return -5;
+                }
+                let saved = save_store(&path, &entries);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                if saved.is_err() {
+                    return -4;
+                }
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 store_set_json", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "store_delete",
+            |mut caller: Caller<'_, WasmState>, key_ptr: i32, key_len: i32| -> i32 {
+                let Some(key) = read_guest_string(&mut caller, key_ptr, key_len) else {
+                    return -2;
+                };
+                if !validate_store_key(&key) {
+                    return -2;
+                }
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) =
+                        check_store_permission(state, "storage.write", "store_delete")
+                    {
+                        return code;
+                    }
+                }
+                let Some(path) = caller.data().data_path.clone() else {
+                    return -4;
+                };
+                let loaded = load_store(&path);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                let Ok(mut entries) = loaded else {
+                    return -4;
+                };
+                let before = entries.len();
+                entries.retain(|(entry_key, _)| entry_key != &key);
+                if entries.len() == before {
+                    return -1;
+                }
+                let saved = save_store(&path, &entries);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                if saved.is_err() {
+                    return -4;
+                }
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 store_delete", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "store_keys",
+            |mut caller: Caller<'_, WasmState>, out_ptr: i32, out_len: i32| -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) = check_store_permission(state, "storage.read", "store_keys") {
+                        return code;
+                    }
+                }
+                let Some(path) = caller.data().data_path.clone() else {
+                    return -4;
+                };
+                let loaded = load_store(&path);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                let Ok(mut entries) = loaded else {
+                    return -4;
+                };
+                entries.sort_by(|left, right| left.0.cmp(&right.0));
+                let value = ConfigValue::List(
+                    entries
+                        .into_iter()
+                        .map(|(key, _)| ConfigValue::Str(key))
+                        .collect(),
+                );
+                write_json_out(&mut caller, &value, out_ptr, out_len)
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 store_keys", error))?;
     Ok(linker)
 }
 
@@ -1501,6 +1745,7 @@ pub struct WasmRuntime {
     pending_cancelled_tasks: Vec<CancelledTask>,
     pending_cancelled_events: Vec<(String, String)>,
     config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     permission_file: Option<PermissionFile>,
     runtime_snapshot: RuntimeSnapshot,
     stats: WasmRuntimeStats,
@@ -1539,6 +1784,7 @@ impl WasmRuntime {
             pending_cancelled_tasks: Vec::new(),
             pending_cancelled_events: Vec::new(),
             config_dir: None,
+            data_dir: None,
             permission_file: None,
             runtime_snapshot: RuntimeSnapshot::default(),
             stats: WasmRuntimeStats::default(),
@@ -1551,6 +1797,13 @@ impl WasmRuntime {
         self.config_dir
             .as_ref()
             .map(|dir| dir.join(plugin_id).join("config.yml"))
+    }
+
+    /// 本插件的私有 KV 存储文件路径（`<data_dir>/<plugin_id>/store.json`）。
+    fn data_path_for(&self, plugin_id: &str) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|dir| dir.join(plugin_id).join("store.json"))
     }
 
     /// 把本次回调收集到的副作用并入运行时队列（供宿主在回调后 drain）。
@@ -1667,6 +1920,7 @@ impl WasmRuntime {
             replies: Vec::new(),
             permissions: permissions.to_vec(),
             config_path: self.config_path_for(plugin_id),
+            data_path: self.data_path_for(plugin_id),
             violations: Vec::new(),
             permission_file: self.permission_file.clone(),
             event_payload: None,
@@ -1950,6 +2204,13 @@ impl PluginRuntime for WasmRuntime {
         self.config_dir = Some(dir.clone());
         for (plugin_id, instance) in self.instances.iter_mut() {
             instance.store.data_mut().config_path = Some(dir.join(plugin_id).join("config.yml"));
+        }
+    }
+
+    fn set_data_dir(&mut self, dir: PathBuf) {
+        self.data_dir = Some(dir.clone());
+        for (plugin_id, instance) in self.instances.iter_mut() {
+            instance.store.data_mut().data_path = Some(dir.join(plugin_id).join("store.json"));
         }
     }
 

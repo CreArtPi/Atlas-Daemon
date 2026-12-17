@@ -72,6 +72,7 @@
 | 节点运行时快照 / 事件时间 / 生命周期事件 | ✅（P1） | `atlas.server_status`、`atlas.online_players`、`atlas.event_time_ms`；`mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 已派发 |
 | 注册自声明前缀的插件命令（完整触发词 `prefix + name`）、参数规格/校验/补全候选、动态补全、回复 | ✅ | `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete`（需 `command.register`；旧 ABI `register_command(name, desc, level)` 默认前缀 `!!`） |
 | 读写本插件配置（字符串 / Int / Bool / JSON 对象与数组 / 删除，manifest 默认值） | ✅ | `config_*`、`config_get_json`/`config_set_json`/`config_remove`（需 `config.read` / `config.write`） |
+| 插件私有 KV 存储（JSON 值；独立于用户配置） | ✅（P2） | `store_get_json`/`store_set_json`/`store_delete`/`store_keys`（需 `storage.read` / `storage.write`） |
 | 查询权限等级 | ✅ | `permission_level`（需 `permission.read`） |
 | 结构化事件字段 | ✅ | `event_field`（事件回调内） |
 | 插件签名 / 校验 / 打包 | ✅（原型） | `atlas-cli plugin pack/sign/validate` |
@@ -442,6 +443,8 @@ loads: 1
 | `server.write` | `server_write`（写服务端控制台） | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `task.spawn` | `schedule` / `cancel` + `atlas_on_timer` | ✅ 生效（一次性定时任务；未声明返回 `-3`） |
 | `gate.decide` | `atlas_on_gate`（阻塞型事件裁决） | ✅ 生效（未声明时 `atlas_on_gate` 不会被调用） |
+| `storage.read` | `store_get_json` / `store_keys` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
+| `storage.write` | `store_set_json` / `store_delete` | ✅ 生效（同上；超配额 `-5`） |
 
 > 权限违规只记录（`plugin info`/`[plugin]`/`node.error@v1` 的 `NP.node.plugin_permission_denied` 可见），**不自动禁用**插件。manifest 权限是"本插件可以使用哪些 host API"的声明，不替代命令执行时的调用者等级校验。`command.register` 允许注册**自声明前缀**的插件命令；前缀/名称规则、保留命名空间与重名规则见 §8.2。
 
@@ -544,6 +547,10 @@ config:
 | 时钟 | `now_ms() -> i64` | `now_ms() -> i64` | — | Unix 毫秒 |
 | 定时任务 | `schedule(delay_ms, payload) -> i32` / `cancel_task(task_id) -> i32` | `schedule(delay_ms, payload_ptr, payload_len) -> i32` / `cancel(task_id) -> i32` | `task.spawn` | 任务 ID>0 或 `-2`/`-3`；`cancel` `0`/`-2`/`-3` |
 | 写服务端控制台 | `server_write(cmd) -> i32` | `server_write(ptr, len) -> i32` | `server.write` | `0` 入队；`-2` 空/超 1024 字节/换行；`-3` 权限 |
+| 读 KV（JSON） | `store_get_json(key) -> Option<String>` | `store_get_json(key_ptr, key_len, out_ptr, out_len) -> i32` | `storage.read` | 任意 JSON 值文本（≤64 KiB）；缺失 `-1`、键/参数 `-2`、权限 `-3`、存储 `-4` |
+| 写 KV（JSON） | `store_set_json(key, json) -> i32` | `store_set_json(key_ptr, key_len, value_ptr, value_len) -> i32` | `storage.write` | `0` 成功；`-2` 键/JSON/参数；`-3`；`-4`；`-5` 配额（>256 键或总量 >1 MiB） |
+| 删 KV 键 | `store_delete(key) -> i32` | `store_delete(key_ptr, key_len) -> i32` | `storage.write` | `0` 成功、`-1` 不存在、`-2` 键、`-3`、`-4` |
+| 列 KV 键 | `store_keys() -> Option<String>` | `store_keys(out_ptr, out_len) -> i32` | `storage.read` | JSON 数组（按名排序）；`-2`/`-3`/`-4` |
 | 修改权限 | `permission_set(player, level) -> i32` | `permission_set(name_ptr, name_len, level: i32) -> i32` | `permission.write` | `0` 入队；`-2` 名称非法/level 非 0–4；`-3` 权限 |
 | 取消事件 | `event_cancel() -> i32` | `event_cancel() -> i32` | `event.listen` | `0` 成功、`-1` 不在事件回调、`-3` 权限；仅阻止后续插件分发 |
 | 周期定时任务 | `schedule_every(interval_ms, payload) -> i32` | `schedule_every(interval_ms, payload_ptr, payload_len) -> i32` | `task.spawn` | `interval_ms` 1–86,400,000；任务 ID>0 或 `-2`/`-3`；每 interval 调 `atlas_on_timer`，`cancel_task` 取消 |
@@ -776,6 +783,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - **事件时间（P1）**：`atlas.event_time_ms()` 在 `atlas_on_event` 内返回宿主接收该事件的 Unix 毫秒（分发期间固定；不在事件回调返回 `-1`）；与 `now_ms()` 的区别是事件分发期间不随调用变化。
 - **生命周期事件（P1）**：`mcdr.plugin_loaded` / `mcdr.plugin_unloaded`（payload `plugin:<id>`）在加载/卸载（含 reload/reconcile/disable/自动禁用）后派发给已加载插件；`mcdr.mcdr_start` 在 `run` 启动、插件加载与事件转发就绪后、服务端启动前经事件总线派发（payload `none`）；插件用 `atlas_on_event`/`subscribe` 接收（`atlas_on_load`/`atlas_on_unload` 仍为回调本身）。
 - 夹具与测试（P1）：`crates/atlas-plugin/tests/fixtures/{p1_repeat,p1_info,event_logger,minimal_listener}.wat`；`crates/atlas-plugin/tests/p1_features.rs`（3 个：周期任务/取消、运行时快照+事件时间、生命周期事件）；CLI e2e `run_dispatches_mcdr_start_lifecycle_and_runtime_snapshot`。
+- **插件私有 KV（P2）**：`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（需 `storage.read`/`storage.write`），落盘 `<node>/data/<plugin_id>/store.json`（JSON 对象，原子写；`PluginHost::with_data_dir`，CLI `run`/`cmd` 注入 `<node>/data`）；键 `[A-Za-z0-9_.:-]{1,64}`；单值 ≤64 KiB；单插件 ≤256 键、总量 ≤1 MiB（超限 `-5`）；不存在视为空；文件损坏/IO 失败 `-4`；与 `config/<id>/config.yml` 独立（用户配置 vs 插件私有数据）；`cmd` 中同样可读写并持久化。不提供跨插件共享/HTTP/文件系统。
+- 夹具与测试（P2）：`crates/atlas-plugin/tests/fixtures/p2_store.wat`；`crates/atlas-plugin/tests/p2_features.rs`（2 个：CRUD+持久化、缺权限拒绝）；CLI e2e `cmd_creates_plugin_kv_store_under_data_dir`。
 
 ## 9. 沙箱、配额与失败策略
 
@@ -907,6 +916,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | 周期任务不触发/停不下来 | 未声明 `task.spawn`；`interval_ms` 不在 1–86,400,000/payload 超 4096/数量超限；未导出 `atlas_on_timer`；未调用 `cancel`；`cmd` 不轮询 | 补权限；检查 `task` 失败记录；用 `cancel(task_id)`（ID 为 `schedule_every` 返回值）或卸载/重载插件 |
 | `server_status`/`online_players` 返回旧值 | 快照每轮主循环同步（最多滞后一轮）；`cmd` 中为默认（未运行）；`start_server` 前/同轮事件中可能读到启动前快照 | 在 `run` 的命令/定时任务回调中读取；需要严格一致时结合 `event_time_ms`/`now_ms` 与事件判断 |
 | 收不到 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` | `event.listen` 未声明/订阅过滤（`subscribe` 只订阅了别的事件）；`mcdr.mcdr_start` 只在 `run` 中派发（`cmd` 不派发）；自动禁用时观察者自身也可能被禁用 | 补 `event.listen` 或订阅 `mcdr.*`/`*`；`run` 中验证；看 `plugin info` 的 `已分发事件` 与失败记录 |
+| `store_*` 返回 `-4`/`-5` | 未配置 data 目录（嵌入宿主未 `with_data_dir`）；存储文件损坏/IO 失败（`-4`）；键 >256 或总量 >1 MiB（`-5`）；未声明 `storage.read`/`storage.write`（`-3` + `permission` 违规） | 检查 `data/<id>/store.json` 与权限；清理不再需要的键；`run`/`cmd` 默认已注入 `<node>/data` |
 
 ### 11.3 测试建议
 
@@ -939,7 +949,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 - **无 WASI / 文件 / 网络 / 进程 / 环境变量**：插件是纯计算 + `"atlas"` host API；持久化用配置（含 JSON 对象/数组）与 `.atlas/state/plugin-failures.log`（宿主侧）；时钟仅 `now_ms`（无单调/时区）。
 - **自定义事件**：仅支持跨服桥接事件 `atlas.bridge_message`（模块 `event.bridge@v1` → 本地事件）；没有通用的事件注册/派发 API；内置 `mcdr.*` 当前仅 6 个真正派发（见 §7.1）。
 - **无异步/线程/后台任务**：回调是同步的，长任务会消耗 fuel/epoch 配额；定时任务支持一次性与周期（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`，由控制循环 `tick` 驱动；无异步/后台线程，`cmd` 不轮询）。
-- **玩家观察/文件通道**：插件可查询**快照**（`online_players` 名称数组、`server_status` 的 running/pid/人数；无 UUID/玩家处置）；`player.observe@1` 仍是模块协议而非插件 host API；无文件/KV/HTTP API（跨服消息由节点经 `atlas.bridge_message` 转发给插件）。
+- **玩家观察/文件通道**：插件可查询**快照**（`online_players` 名称数组、`server_status` 的 running/pid/人数；无 UUID/玩家处置）；`player.observe@1` 仍是模块协议而非插件 host API；有插件私有 KV（`store_*`，`data/<id>/store.json`）；无任意文件系统/HTTP API，无跨插件共享存储（跨服消息由节点经 `atlas.bridge_message` 转发给插件）。
 - **配置**：标量接口只读标量；对象/数组通过 `config_get_json`/`config_set_json`（JSON 子集，≤64 KiB、≤32 层）与 `config_remove`；manifest `config:` 仍只允许标量/嵌套映射、不允许 `null`；无浮点专用 typed API（JSON 可表达）。
 - **`server.write` / `permission_set` 为异步队列**：由控制循环在下一次 tick/命令处理时落盘/写入；`cmd` 中无服务端（`server_write` 失败提示）、`permission_set` 直接落盘；不提供事务/回滚。
 - **命令系统**：内置根为 `!!atlas`，旧根 `!!MCDR` 已停用（默认无兼容开关）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、非空、无空白/控制字符；名称 `[a-z][a-z0-9_]*`）；保留命名空间 `!!atlas*`、旧根 `!!MCDR`（不分大小写）、`!!help`；`!!` 前缀下其它内置顶层名不再保留；`!!help` 不按调用者权限过滤，并附带失败摘要（`插件命令注册/执行失败：N 条`/`最近命令失败：...`，完整详情看 `plugin info`）；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；`@`/`!!` 之外的未知前缀仅当已注册非字母数字前缀或触发词命中时才给未知命令提示（其余控制台输入转发服务端）。
@@ -1025,6 +1035,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/p0_features.rs` | P0 ABI 集成测试（5 个）：时钟/JSON/定时/写入/动态补全、缺权限拒绝、事件取消、gate 裁决、失败持久化 |
 | `crates/atlas-plugin/tests/fixtures/{p1_repeat,p1_info,event_logger,minimal_listener}.wat` | P1 夹具：周期任务/取消、运行时快照+事件时间、事件日志（生命周期/`mcdr_start`）、最小监听者；被 `p1_features.rs` 与 `atlas-cli` 测试共用 |
 | `crates/atlas-plugin/tests/p1_features.rs` | P1 ABI 集成测试（3 个）：周期任务与取消、运行时快照+事件时间、生命周期事件 |
+| `crates/atlas-plugin/tests/fixtures/p2_store.wat` | P2 KV 存储夹具（`!!show`/`!!del`；on_load 缺失补齐；CRUD/删除/持久化） |
+| `crates/atlas-plugin/tests/p2_features.rs` | P2 ABI 集成测试（2 个）：KV CRUD+持久化、缺权限拒绝 |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |
 | `spike/rust-plugin/` | Rust + SDK 示例插件与 harness（含 trap/重载/配置验证） |
 | `docs/USAGE.md` §5 / §11 | 插件使用速查（安装、签名策略、生命周期表）/ 命令系统迁移说明 |
