@@ -70,7 +70,8 @@
 | 写服务端控制台 / 修改权限 | ✅（P0） | `atlas.server_write`（`server.write`）/ `atlas.permission_set`（`permission.write`） |
 | 一次性/周期定时任务 | ✅（P0/P1） | `atlas.schedule`/`atlas.schedule_every`/`atlas.cancel` + `atlas_on_timer`（`task.spawn`） |
 | 节点运行时快照 / 事件时间 / 生命周期事件 | ✅（P1） | `atlas.server_status`、`atlas.online_players`、`atlas.event_time_ms`；`mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 已派发 |
-| 玩家信息（名称/UUID/在线） | ✅（P5） | `atlas.player_info(name)`（无权限；UUID 来自 usercache 快照；不含玩家权限/处置） |
+| 玩家信息（名称/UUID/在线） | ✅（P5） | `atlas.player_info(name)`（无权限；UUID 来自 usercache 快照） |
+| 玩家权限/处置 | ✅（P0/P14） | `permission_level(player)`（`permission.read`）；`player_action`（`kick`/`ban`/`unban`；`player.manage`） |
 | 权限变更事件 | ✅（P6） | `atlas.permission_changed`（`EventPayload::Text` JSON；`PermissionFile` 生效内容变化时由控制循环派发；无新导入/权限） |
 | 注册自声明前缀的插件命令（完整触发词 `prefix + name`）、参数规格/校验/补全候选、动态补全、回复 | ✅ | `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete`（需 `command.register`；旧 ABI `register_command(name, desc, level)` 默认前缀 `!!`） |
 | 读写本插件配置（字符串 / Int / Bool / JSON 对象与数组 / 删除，manifest 默认值） | ✅ | `config_*`、`config_get_json`/`config_set_json`/`config_remove`（需 `config.read` / `config.write`） |
@@ -456,6 +457,7 @@ loads: 1
 | `files.read` | `file_read` / `file_list` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `files.write` | `file_write` / `file_delete` | ✅ 生效（同上；写配额 `-5`） |
 | `files.external` | `file_*_external` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规；不在 `file_allowed_roots` 返回 `-5`） |
+| `player.manage` | `player_action` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `http.request` | `http_request` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规；主机不在允许列表 `-5`） |
 | `rpc.call` | `call_plugin` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `rpc.export` | `rpc_export` | ✅ 生效（同上；导出方法供其他插件调用） |
@@ -571,6 +573,7 @@ config:
 | 读沙箱文件 | `file_read(path) -> Option<Vec<u8>>` / `file_read_string(path)` | `file_read(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 返回长度；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4`（含 >1 MiB） |
 | 删沙箱文件 | `file_delete(path) -> i32` | `file_delete(path_ptr, path_len) -> i32` | `files.write` | 仅删文件；`0` 成功、`-1` 缺失、`-2` 路径/目录、`-3`、`-4` |
 | 列沙箱目录 | `file_list(dir) -> Option<String>` | `file_list(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 空路径=根；单层 ≤256 项；JSON `[{"name","type":"file"|"dir","size"}]` 按名排序；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4` |
+| 玩家处置 | `player_action(action, player, reason) -> i32` / `player_kick`/`player_ban`/`player_unban` | `player_action(action_ptr, action_len, player_ptr, player_len, reason_ptr, reason_len) -> i32` | `player.manage` | `kick`/`ban`/`unban`；玩家名 `[A-Za-z0-9_]{1,32}`；原因 ≤128 无控制字符；转成 `/kick`/`/ban`/`/pardon` 入服务端写队列；`0`/`-2`/`-3` |
 | 玩家信息 | `player_info(name) -> Option<String>` | `player_info(name_ptr, name_len, out_ptr, out_len) -> i32` | — | JSON `{"name","uuid","online"}`；无权限；名称 1–32 无空白/控制字符（否则 `-2`）；UUID/在线大小写不敏感；`cmd` 为默认快照 |
 | RPC 导出方法 | `rpc_export(method) -> i32` | `rpc_export(method_ptr, method_len) -> i32` | `rpc.export` | 方法名 1–64 `[A-Za-z0-9_.:-]`；≤64 方法/回调；`0` 入队、`-2` 非法、`-3` 权限；配合 `atlas_on_rpc(method_handle, payload_handle) -> i32`（`atlas.reply` 返回结果） |
 | RPC 调用 | `call_plugin(target, method, payload) -> i32` | `call_plugin(target_ptr, target_len, method_ptr, method_len, payload_ptr, payload_len) -> i32` | `rpc.call` | 目标 ID `[a-z][a-z0-9_]*`；payload ≤8192；≤16 调用/回调；`0` 入队、`-2` 非法、`-3` 权限；结果经 `atlas.rpc_reply` 事件直接投递 |
@@ -836,6 +839,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - **异步 HTTP / HTTPS（P11/P12）**：`http_request_async`（`http.request`；≤4/回调；`0` 入队）→ 后台线程执行（超时 5s；请求 ≤64 KiB、响应 ≤256 KiB）→ 控制循环 `service_background` 轮询并向发起方直接投递 `atlas.http_response`（`EventPayload::Text` JSON `{"id","ok","response"|"error"}`；不经总线；受订阅过滤；`cmd` 不处理）；无取消；HTTPS 经系统 `curl`（TLS/代理由 curl 负责；不跟随重定向；无 curl/失败 `-4`；主机仍受 `http_allowed_hosts` 约束）。
 - **沙箱外文件（P12）**：`file_*_external`（`files.external`；`KNOWN_PERMISSIONS` 17 项）；`file_allowed_roots`（`config.yml` 逗号分隔绝对路径；默认空=全拒）；绝对路径、禁 `..`、canonicalize 校验防符号链接；≤1 MiB、列表 ≤256；`-5` 不在允许目录；写要求父目录已存在。
 - **库插件（P13）**：插件至少导出 `atlas_on_event`/`atlas_on_command`/`atlas_on_rpc` 之一；库插件可只导出 `atlas_on_load` + `atlas_on_rpc`；参与 `dependencies` 加载；`reload_changed`/`reload`/`reloadall` 后 RPC 方法重新导出；无组件模型/共享内存。
+- **玩家处置（P14）**：`player_action`（`player.manage`；`kick`/`ban`/`unban`）校验玩家名/原因后转 `/kick`/`/ban`/`/pardon` 放入服务端写入队列（与 `server_write` 共用；服务端未运行回显失败）；`player_kick`/`player_ban`/`player_unban` 便捷封装；玩家权限用 `permission_level(player)`；不直接改权限/封禁数据。
+- **SDK 模板工程**：`examples/plugin-template/`（`Cargo.toml`、`manifest.yml`、`src/lib.rs`、`README.md`）；演示事件订阅、`!!hello` 命令、配置默认值与日志/回复；构建 `cargo build --release --target wasm32-unknown-unknown`；已用 `cargo check --manifest-path examples/plugin-template/Cargo.toml --target wasm32-unknown-unknown` 验证；修复 SDK `PermissionLevel::as_u8`。
 - 夹具与测试（P11–P13）：`crates/atlas-plugin/tests/p11_features.rs`（2：异步回复事件、缺权限）；`p12_features.rs`（2：外部文件读写列删、越界与缺权限）；`p13_features.rs`（2：库插件依赖加载、热重载更新 RPC）；夹具 `p13_lib.wat`/`p13_lib_v2.wat`/`p13_client.wat`；CLI e2e `run_async_http_delivers_response_event`、`run_library_plugin_rpc_and_hot_reload`。
 
 ## 9. 沙箱、配额与失败策略
@@ -1105,7 +1110,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/fixtures/{p8_modify,p8_payload,p8_cancel}.wat` | P8 夹具：Info 消息修改、载荷替换、全局取消（订阅 general_info） |
 | `crates/atlas-plugin/tests/p8_features.rs` | P8 集成测试（3 个）：Info 消息修改、载荷替换、全局取消 |
 | `crates/atlas-plugin/tests/p9_features.rs` | P9 HTTP 客户端测试（2 个）：本地 HTTP 响应/请求头、缺权限与允许列表拒绝 |
-| `crates/atlas-plugin/tests/{p10_features,p11_features,p12_features,p13_features}.rs` | P10–P13 集成测试：RPC、异步 HTTP、沙箱外文件、库插件热重载 |
+| `crates/atlas-plugin/tests/{p10_features,p11_features,p12_features,p13_features,p14_features}.rs` | P10–P14 集成测试：RPC、异步 HTTP、沙箱外文件、库插件热重载、玩家处置 |
+| `examples/plugin-template/` | Rust SDK 最小插件模板（wasm32 构建；事件/命令/配置示例） |
 | `crates/atlas-plugin/tests/fixtures/{p13_lib,p13_lib_v2,p13_client}.wat` | P13 库插件夹具（仅 RPC 的库、v2、调用方） |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |
 | `spike/rust-plugin/` | Rust + SDK 示例插件与 harness（含 trap/重载/配置验证） |

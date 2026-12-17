@@ -1,0 +1,12 @@
+id: template_demo
+version: 0.1.0
+entry: plugin.wasm
+permissions:
+  - event.listen
+  - command.register
+  - config.read
+  - config.write
+dependencies: []
+
+config:
+  greeting: "hello from template"

@@ -1,0 +1,12 @@
+[package]
+name = "atlas-plugin-template"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+atlas-plugin-sdk = { path = "../../crates/atlas-plugin-sdk" }
+
+[workspace]

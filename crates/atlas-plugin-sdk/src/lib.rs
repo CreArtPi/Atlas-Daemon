@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`、`http_request_async`（HTTP/HTTPS（curl）；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`file_*_external`（沙箱外；`files.external`）、`player_info`（玩家名/UUID/在线；无权限）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`、`http_request_async`（HTTP/HTTPS（curl）；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`file_*_external`（沙箱外；`files.external`）、`player_info`（玩家名/UUID/在线；无权限）、`player_action`/`player_kick`/`player_ban`/`player_unban`（需 `player.manage`）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -178,6 +178,11 @@ impl PermissionLevel {
             4 => Some(Self::Owner),
             _ => None,
         }
+    }
+
+    /// 数值（0–4，对应 `permission.yml` 等级）。
+    pub fn as_u8(self) -> u8 {
+        self as u8
     }
 
     /// 小写名称（`guest`/`user`/`helper`/`admin`/`owner`）。
@@ -367,6 +372,15 @@ mod abi {
             headers_len: i32,
             body_ptr: i32,
             body_len: i32,
+        ) -> i32;
+        /// 玩家处置（需 `player.manage`；`action` 为 `kick`/`ban`/`unban`；`0` 入队、`-2` 参数非法、`-3` 权限）。
+        pub fn player_action(
+            action_ptr: i32,
+            action_len: i32,
+            player_ptr: i32,
+            player_len: i32,
+            reason_ptr: i32,
+            reason_len: i32,
         ) -> i32;
         /// 导出 RPC 方法（需 `rpc.export`；`0` 入队、`-2` 方法名非法、`-3` 权限不足）。
         pub fn rpc_export(method_ptr: i32, method_len: i32) -> i32;
@@ -882,6 +896,36 @@ mod wasm_api {
                 body.len().min(i32::MAX as usize) as i32,
             )
         }
+    }
+
+    /// 玩家处置：`action` 为 `kick`/`ban`/`unban`（需 `player.manage`；原因可空、≤128 字节无控制字符）。
+    /// 校验后转成 `/kick`/`/ban`/`/pardon` 服务端命令入队；服务端未运行时由控制循环回显失败。
+    pub fn player_action(action: &str, player: &str, reason: &str) -> i32 {
+        unsafe {
+            abi::player_action(
+                action.as_ptr() as i32,
+                action.len() as i32,
+                player.as_ptr() as i32,
+                player.len() as i32,
+                reason.as_ptr() as i32,
+                reason.len() as i32,
+            )
+        }
+    }
+
+    /// 踢出玩家（`/kick`；需 `player.manage`，等价 `player_action("kick", ...)`）。
+    pub fn player_kick(player: &str, reason: &str) -> i32 {
+        player_action("kick", player, reason)
+    }
+
+    /// 封禁玩家（`/ban`；需 `player.manage`）。
+    pub fn player_ban(player: &str, reason: &str) -> i32 {
+        player_action("ban", player, reason)
+    }
+
+    /// 解除封禁（`/pardon`；需 `player.manage`）。
+    pub fn player_unban(player: &str) -> i32 {
+        player_action("unban", player, "")
     }
 
     /// 导出 RPC 方法（需 `rpc.export`；方法名 1–64 字节 `[A-Za-z0-9_.:-]`）；`0` 入队。
