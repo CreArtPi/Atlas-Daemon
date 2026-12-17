@@ -1,0 +1,21 @@
+[package]
+name = "atlas-plugin"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["wasm-runtime"]
+# 真正的 wasmtime 执行器（`WasmRuntime`）；关闭后仅剩 manifest/包/依赖/宿主生命周期与 `StubRuntime`。
+wasm-runtime = ["dep:wasmtime"]
+
+[dependencies]
+atlas-core = { path = "../atlas-core" }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+wasmtime = { version = "51.0.1", default-features = false, features = [
+    "cranelift",
+    "runtime",
+    "std",
+], optional = true }
+
+[dev-dependencies]
+wat = "1"

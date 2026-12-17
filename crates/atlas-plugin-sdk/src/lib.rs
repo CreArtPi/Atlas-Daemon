@@ -1,0 +1,717 @@
+//! Atlas 原生插件 SDK（**薄封装**，原型 ABI v1 + 命令/配置/权限/事件字段/订阅扩展）。
+//!
+//! 目标：把 `atlas.*` host API 的原始 WASM 导入/导出封装成 Rust 惯用的小 API，让原生插件只写业务逻辑；
+//! 不引入运行时依赖、不依赖 WASI；插件以 `wasm32-unknown-unknown` 编译为 `cdylib`。
+//!
+//! ## 最小示例
+//!
+//! ```ignore
+//! use atlas_plugin_sdk as atlas;
+//!
+//! atlas::atlas_on_load!(|| {
+//!     // 完整触发词 = prefix + name：`!!` + `hello` → `!!hello`
+//!     atlas::register_command("!!", "hello", "say hello", 0);
+//!     atlas::log_info("plugin loaded");
+//! });
+//!
+//! atlas::atlas_on_event!(|event| {
+//!     atlas::log_info(&format!("event {} -> {}", event.name, event.payload.describe()));
+//! });
+//!
+//! atlas::atlas_on_command!(|command| {
+//!     vec![format!("hello {} (args={})", command.source, command.args)]
+//! });
+//! ```
+//!
+//! ## 提供的能力
+//!
+//! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
+//! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply`；
+//! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
+//!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
+//! - 权限查询：`permission_level`（需 manifest `permission.read`）；
+//! - 事件订阅：`subscribe`（精确名 / `*` / 尾部通配 `mcdr.*`、`mcdr.player_*`）；
+//! - 日志：`log` / `log_info` / `log_warn` / `log_error`（输出 `[plugin:<id>] ...`）；
+//! - 句柄：`read_handle` / `read_handle_string`（事件/命令的大 payload 分块读取）。
+//!
+//! ## 约定
+//!
+//! - 导出宏在 wasm 目标上生成 `atlas_on_event` / `atlas_on_command` / `atlas_on_load` / `atlas_on_unload`
+//!   （`extern "C"`）；`atlas_on_event` 与 `atlas_on_command` 至少生成其一。每个回调返回 0；
+//!   需要返回错误码或自定义 ABI 的插件可绕过宏直接写 `#[no_mangle] extern "C"` 导出。
+//! - 导出宏的回调闭包必须不捕获外部变量（转换为函数指针）；需要共享状态时用 `static`/`thread_local!`。
+//! - 本 SDK 只覆盖 `atlas-plugin` 当前的原型 ABI；ABI 变更以宿主为准。
+
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_imports))]
+
+/// 日志级别（对应 `atlas.log` 的 `level`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info = 0,
+    Warn = 1,
+    Error = 2,
+}
+
+/// Info 来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoSource {
+    Server,
+    User,
+}
+
+/// 事件载荷中的 Info 对象（`mcdr.general_info` / `mcdr.user_info` 等）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Info {
+    /// 原始行全文。
+    pub raw: String,
+    /// 解析后的消息文本（无解析时为原始行）。
+    pub message: String,
+    /// 来源（`server`/`user`）；宿主未提供字段时为 `None`（旧文本载荷回退）。
+    pub source: Option<InfoSource>,
+    /// Info 关联的玩家（如有）。
+    pub player: Option<String>,
+}
+
+impl Info {
+    pub fn is_user(&self) -> bool {
+        self.source == Some(InfoSource::User)
+    }
+}
+
+/// 事件载荷（与宿主 `atlas_core::event::EventPayload` 对应）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventPayload {
+    None,
+    Info(Info),
+    Player { name: String },
+    Plugin { id: String },
+    Text(String),
+}
+
+impl EventPayload {
+    /// 载荷类型名：`none` / `info` / `player` / `plugin` / `text`。
+    pub fn kind(&self) -> &'static str {
+        match self {
+            EventPayload::None => "none",
+            EventPayload::Info(_) => "info",
+            EventPayload::Player { .. } => "player",
+            EventPayload::Plugin { .. } => "plugin",
+            EventPayload::Text(_) => "text",
+        }
+    }
+
+    /// 兼容文本载荷格式（`none` / `info:<message>` / `player:<name>` / `text:<text>` / `plugin:<id>`）。
+    pub fn describe(&self) -> String {
+        match self {
+            EventPayload::None => "none".to_owned(),
+            EventPayload::Info(info) => format!("info:{}", info.message),
+            EventPayload::Player { name } => format!("player:{name}"),
+            EventPayload::Plugin { id } => format!("plugin:{id}"),
+            EventPayload::Text(text) => format!("text:{text}"),
+        }
+    }
+
+    /// 解析旧文本载荷（用于宿主未提供 `event_field` 时的回退）。
+    pub fn parse_legacy(text: &str) -> Self {
+        if text == "none" {
+            return EventPayload::None;
+        }
+        if let Some(rest) = text.strip_prefix("info:") {
+            return EventPayload::Info(Info {
+                raw: rest.to_owned(),
+                message: rest.to_owned(),
+                source: None,
+                player: None,
+            });
+        }
+        if let Some(rest) = text.strip_prefix("player:") {
+            return EventPayload::Player {
+                name: rest.to_owned(),
+            };
+        }
+        if let Some(rest) = text.strip_prefix("plugin:") {
+            return EventPayload::Plugin {
+                id: rest.to_owned(),
+            };
+        }
+        if let Some(rest) = text.strip_prefix("text:") {
+            return EventPayload::Text(rest.to_owned());
+        }
+        EventPayload::Text(text.to_owned())
+    }
+}
+
+/// 一条事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    /// 事件 ID（如 `mcdr.general_info`）。
+    pub name: String,
+    pub payload: EventPayload,
+}
+
+impl Event {
+    /// 事件名是否等于给定值。
+    pub fn is(&self, name: &str) -> bool {
+        self.name == name
+    }
+}
+
+/// 权限等级（与 `permission.yml` 的 0–4 对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PermissionLevel {
+    Guest = 0,
+    User = 1,
+    Helper = 2,
+    Admin = 3,
+    Owner = 4,
+}
+
+impl PermissionLevel {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Guest),
+            1 => Some(Self::User),
+            2 => Some(Self::Helper),
+            3 => Some(Self::Admin),
+            4 => Some(Self::Owner),
+            _ => None,
+        }
+    }
+
+    /// 小写名称（`guest`/`user`/`helper`/`admin`/`owner`）。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Guest => "guest",
+            Self::User => "user",
+            Self::Helper => "helper",
+            Self::Admin => "admin",
+            Self::Owner => "owner",
+        }
+    }
+}
+
+/// 一次插件命令调用（任意前缀的完整触发词，如 `!!pb`、`@foo`、`@@bar`，后接 ` [args...]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    /// 完整触发词 = 注册时的 `prefix + name`（如 `!!pb`、`@foo`、`@@bar`）。
+    pub name: String,
+    /// 完整触发词之后的原始参数文本（已去掉首尾空白；按空白分隔，不支持引号/转义）。
+    pub args: String,
+    /// 调用者权限等级（0–4；控制台=4）。
+    pub source_level: u8,
+    /// 调用者来源：`console` 或玩家名。
+    pub source: String,
+}
+
+impl Command {
+    /// 按空白切分后的参数列表。
+    pub fn args(&self) -> Vec<&str> {
+        self.args.split_whitespace().collect()
+    }
+
+    /// 第 `index` 个参数（0 起）。
+    pub fn arg(&self, index: usize) -> Option<&str> {
+        self.args().get(index).copied()
+    }
+
+    pub fn is_console(&self) -> bool {
+        self.source == "console"
+    }
+
+    /// 调用者权限等级（越界值按 `guest` 处理）。
+    pub fn permission(&self) -> PermissionLevel {
+        PermissionLevel::from_u8(self.source_level).unwrap_or(PermissionLevel::Guest)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod abi {
+    #[link(wasm_import_module = "atlas")]
+    extern "C" {
+        pub fn handle_len(handle: i64) -> i32;
+        pub fn handle_read(handle: i64, offset: i32, dst: i32, len: i32) -> i32;
+        pub fn log(level: i32, ptr: i32, len: i32) -> i32;
+        /// 旧 ABI 兼容：默认前缀 `!!`（`pb` → `!!pb`；不再挂到 `!!atlas` 下）。
+        pub fn register_command(
+            name_ptr: i32,
+            name_len: i32,
+            desc_ptr: i32,
+            desc_len: i32,
+            level: i32,
+        ) -> i32;
+        /// 新 ABI：`prefix + name` = 完整触发词（如 `!!pb`、`@foo`、`@@bar`）。
+        pub fn register_command_with_prefix(
+            prefix_ptr: i32,
+            prefix_len: i32,
+            name_ptr: i32,
+            name_len: i32,
+            desc_ptr: i32,
+            desc_len: i32,
+            level: i32,
+        ) -> i32;
+        /// 旧 ABI 兼容：默认前缀 `!!`。
+        pub fn set_command_args(name_ptr: i32, name_len: i32, spec_ptr: i32, spec_len: i32) -> i32;
+        /// 新 ABI：按 `prefix + name` 定位命令并声明参数规格。
+        pub fn set_command_args_with_prefix(
+            prefix_ptr: i32,
+            prefix_len: i32,
+            name_ptr: i32,
+            name_len: i32,
+            spec_ptr: i32,
+            spec_len: i32,
+        ) -> i32;
+        pub fn reply(ptr: i32, len: i32) -> i32;
+        pub fn config_get(key_ptr: i32, key_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        pub fn config_set(key_ptr: i32, key_len: i32, value_ptr: i32, value_len: i32) -> i32;
+        pub fn config_get_int(key_ptr: i32, key_len: i32, out_ptr: i32) -> i32;
+        pub fn config_get_bool(key_ptr: i32, key_len: i32) -> i32;
+        pub fn config_set_int(key_ptr: i32, key_len: i32, value: i64) -> i32;
+        pub fn config_set_bool(key_ptr: i32, key_len: i32, value: i32) -> i32;
+        pub fn permission_level(name_ptr: i32, name_len: i32) -> i32;
+        pub fn event_field(field_ptr: i32, field_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        pub fn subscribe(pattern_ptr: i32, pattern_len: i32) -> i32;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_api {
+    use super::{abi, Command, Event, EventPayload, Info, InfoSource, LogLevel, PermissionLevel};
+
+    fn read_field(
+        field_ptr: i32,
+        field_len: i32,
+        call: impl Fn(i32, i32, i32, i32) -> i32,
+    ) -> Option<String> {
+        let needed = call(field_ptr, field_len, 0, 0);
+        if needed < 0 {
+            return None;
+        }
+        if needed == 0 {
+            return Some(String::new());
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let copied = call(
+            field_ptr,
+            field_len,
+            buffer.as_mut_ptr() as i32,
+            buffer.len() as i32,
+        );
+        if copied < 0 {
+            return None;
+        }
+        buffer.truncate(copied as usize);
+        Some(String::from_utf8_lossy(&buffer).into_owned())
+    }
+
+    /// 读取事件字段（`atlas.event_field`；在事件回调内有效）。
+    pub fn event_field(field: &str) -> Option<String> {
+        read_field(
+            field.as_ptr() as i32,
+            field.len() as i32,
+            |field_ptr, field_len, out_ptr, out_len| unsafe {
+                abi::event_field(field_ptr, field_len, out_ptr, out_len)
+            },
+        )
+    }
+
+    /// 读取句柄字节（`atlas.handle_len`/`handle_read`；分块读取）。
+    pub fn read_handle(handle: i64) -> Option<Vec<u8>> {
+        let len = unsafe { abi::handle_len(handle) };
+        if len < 0 {
+            return None;
+        }
+        let len = len as usize;
+        let mut buffer = vec![0u8; len];
+        const CHUNK: usize = 8 * 1024;
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk = (len - offset).min(CHUNK);
+            let copied = unsafe {
+                abi::handle_read(
+                    handle,
+                    offset as i32,
+                    buffer[offset..].as_mut_ptr() as i32,
+                    chunk as i32,
+                )
+            };
+            if copied < 0 {
+                return None;
+            }
+            if copied == 0 {
+                break;
+            }
+            offset += copied as usize;
+        }
+        buffer.truncate(offset);
+        Some(buffer)
+    }
+
+    /// 读取句柄文本（UTF-8 宽松解码）。
+    pub fn read_handle_string(handle: i64) -> Option<String> {
+        read_handle(handle).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// 写一条日志；返回 `0` 成功或负错误码。
+    pub fn log(level: LogLevel, message: &str) -> i32 {
+        let bytes = message.as_bytes();
+        let len = bytes.len().min(i32::MAX as usize) as i32;
+        if len == 0 {
+            return 0;
+        }
+        unsafe { abi::log(level as i32, bytes.as_ptr() as i32, len) }
+    }
+
+    pub fn log_info(message: &str) -> i32 {
+        log(LogLevel::Info, message)
+    }
+
+    pub fn log_warn(message: &str) -> i32 {
+        log(LogLevel::Warn, message)
+    }
+
+    pub fn log_error(message: &str) -> i32 {
+        log(LogLevel::Error, message)
+    }
+
+    /// 注册插件命令：完整触发词 = `prefix + name`（如 `("!!", "pb")` → `!!pb`；`("@", "foo")` →
+    /// `@foo`；`("@@", "bar")` → `@@bar`）。需 manifest `command.register`；返回 `0` 或负错误码。
+    ///
+    /// 返回 `0` 仅表示已入队：前缀/名称合法性、保留命名空间（`!!atlas*`、旧根 `!!MCDR*`/`!!mcdr*`、
+    /// 精确 `!!help`）与重名（按完整触发词）由宿主在回调结束后的 drain 校验，失败记 `stage="command"` 失败。
+    /// 旧 ABI（raw 导入 `atlas.register_command`，5 参数）默认前缀 `!!`，**不再**挂到 `!!atlas` 下。
+    pub fn register_command(prefix: &str, name: &str, description: &str, level: u8) -> i32 {
+        unsafe {
+            abi::register_command_with_prefix(
+                prefix.as_ptr() as i32,
+                prefix.len() as i32,
+                name.as_ptr() as i32,
+                name.len() as i32,
+                description.as_ptr() as i32,
+                description.len() as i32,
+                i32::from(level.min(4)),
+            )
+        }
+    }
+
+    /// 为已注册命令声明参数规格（如 `"<player> [count:1|2|3]"`）；按 `prefix + name` 定位并归属校验；
+    /// 规格非法返回 `-2`；返回 `0` 成功或负错误码。旧 ABI（raw 导入 `atlas.set_command_args`，4 参数）
+    /// 默认前缀 `!!`。
+    pub fn set_command_args(prefix: &str, name: &str, spec: &str) -> i32 {
+        unsafe {
+            abi::set_command_args_with_prefix(
+                prefix.as_ptr() as i32,
+                prefix.len() as i32,
+                name.as_ptr() as i32,
+                name.len() as i32,
+                spec.as_ptr() as i32,
+                spec.len() as i32,
+            )
+        }
+    }
+
+    /// 在命令回调中追加一行回复；返回 `0` 或负错误码。
+    pub fn reply(message: &str) -> i32 {
+        let bytes = message.as_bytes();
+        let len = bytes.len().min(i32::MAX as usize) as i32;
+        if len == 0 {
+            return 0;
+        }
+        unsafe { abi::reply(bytes.as_ptr() as i32, len) }
+    }
+
+    /// 读本插件配置标量文本（需 `config.read`）；缺失/权限不足/存储不可用时 `None`。
+    pub fn config_get(key: &str) -> Option<String> {
+        read_field(
+            key.as_ptr() as i32,
+            key.len() as i32,
+            |key_ptr, key_len, out_ptr, out_len| unsafe {
+                abi::config_get(key_ptr, key_len, out_ptr, out_len)
+            },
+        )
+    }
+
+    /// 写本插件配置字符串（需 `config.write`）；返回 `0` 或负错误码。
+    pub fn config_set(key: &str, value: &str) -> i32 {
+        unsafe {
+            abi::config_set(
+                key.as_ptr() as i32,
+                key.len() as i32,
+                value.as_ptr() as i32,
+                value.len() as i32,
+            )
+        }
+    }
+
+    /// 读整数配置；缺失/类型不符/权限不足时 `None`。
+    pub fn config_get_int(key: &str) -> Option<i64> {
+        let mut buffer = [0u8; 8];
+        let code = unsafe {
+            abi::config_get_int(
+                key.as_ptr() as i32,
+                key.len() as i32,
+                buffer.as_mut_ptr() as i32,
+            )
+        };
+        if code != 0 {
+            return None;
+        }
+        Some(i64::from_le_bytes(buffer))
+    }
+
+    /// 读布尔配置；缺失/类型不符/权限不足时 `None`。
+    pub fn config_get_bool(key: &str) -> Option<bool> {
+        match unsafe { abi::config_get_bool(key.as_ptr() as i32, key.len() as i32) } {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// 写整数配置；返回 `0` 或负错误码。
+    pub fn config_set_int(key: &str, value: i64) -> i32 {
+        unsafe { abi::config_set_int(key.as_ptr() as i32, key.len() as i32, value) }
+    }
+
+    /// 写布尔配置；返回 `0` 或负错误码。
+    pub fn config_set_bool(key: &str, value: bool) -> i32 {
+        unsafe { abi::config_set_bool(key.as_ptr() as i32, key.len() as i32, i32::from(value)) }
+    }
+
+    /// 查询来源权限等级（`console`/`plugin:<id>`/`remote:<principal>`/玩家名；需 `permission.read`）。
+    pub fn permission_level(name: &str) -> Option<PermissionLevel> {
+        let value = unsafe { abi::permission_level(name.as_ptr() as i32, name.len() as i32) };
+        u8::try_from(value).ok().and_then(PermissionLevel::from_u8)
+    }
+
+    /// 声明事件订阅（精确名 / `*` / 尾部通配如 `mcdr.*`、`mcdr.player_*`）；返回 `0` 或负错误码。
+    pub fn subscribe(pattern: &str) -> i32 {
+        unsafe { abi::subscribe(pattern.as_ptr() as i32, pattern.len() as i32) }
+    }
+
+    /// 从事件句柄构造 `Event`（优先结构化字段；回退旧文本载荷）。
+    pub fn event_from_handles(name_handle: i64, payload_handle: i64) -> Event {
+        let name = read_handle_string(name_handle).unwrap_or_default();
+        let payload = match event_field("kind").as_deref() {
+            Some("info") => {
+                let raw = event_field("info.raw").unwrap_or_default();
+                let message = event_field("info.message").unwrap_or_else(|| raw.clone());
+                let source = match event_field("info.source").as_deref() {
+                    Some("server") => Some(InfoSource::Server),
+                    Some("user") => Some(InfoSource::User),
+                    _ => None,
+                };
+                EventPayload::Info(Info {
+                    raw,
+                    message,
+                    source,
+                    player: event_field("info.player"),
+                })
+            }
+            Some("player") => EventPayload::Player {
+                name: event_field("player.name").unwrap_or_default(),
+            },
+            Some("plugin") => EventPayload::Plugin {
+                id: event_field("plugin.id").unwrap_or_default(),
+            },
+            Some("text") => EventPayload::Text(event_field("text.value").unwrap_or_default()),
+            Some("none") => EventPayload::None,
+            _ => {
+                EventPayload::parse_legacy(&read_handle_string(payload_handle).unwrap_or_default())
+            }
+        };
+        Event { name, payload }
+    }
+
+    /// 从命令句柄构造 `Command`。
+    pub fn command_from_handles(
+        name_handle: i64,
+        args_handle: i64,
+        source_level: i32,
+        source_handle: i64,
+    ) -> Command {
+        Command {
+            name: read_handle_string(name_handle).unwrap_or_default(),
+            args: read_handle_string(args_handle).unwrap_or_default(),
+            source_level: u8::try_from(source_level).unwrap_or(0).min(4),
+            source: read_handle_string(source_handle).unwrap_or_default(),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use wasm_api::*;
+
+#[cfg(target_arch = "wasm32")]
+impl Event {
+    /// 从宿主句柄构造事件（供导出宏使用）。
+    pub fn from_handles(name_handle: i64, payload_handle: i64) -> Self {
+        wasm_api::event_from_handles(name_handle, payload_handle)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Command {
+    /// 从宿主句柄构造命令（供导出宏使用）。
+    pub fn from_handles(
+        name_handle: i64,
+        args_handle: i64,
+        source_level: i32,
+        source_handle: i64,
+    ) -> Self {
+        wasm_api::command_from_handles(name_handle, args_handle, source_level, source_handle)
+    }
+}
+
+/// 生成 `atlas_on_event` 导出：处理事件并返回 0；闭包不捕获外部变量。
+#[macro_export]
+macro_rules! atlas_on_event {
+    ($handler:expr) => {
+        #[no_mangle]
+        pub extern "C" fn atlas_on_event(name_handle: i64, payload_handle: i64) -> i32 {
+            let event = $crate::Event::from_handles(name_handle, payload_handle);
+            let handler: fn(&$crate::Event) = $handler;
+            handler(&event);
+            0
+        }
+    };
+}
+
+/// 生成 `atlas_on_command` 导出：执行命令，把返回的每行经 `reply` 回复，返回 0。
+#[macro_export]
+macro_rules! atlas_on_command {
+    ($handler:expr) => {
+        #[no_mangle]
+        pub extern "C" fn atlas_on_command(
+            name_handle: i64,
+            args_handle: i64,
+            source_level: i32,
+            source_handle: i64,
+        ) -> i32 {
+            let command = $crate::Command::from_handles(
+                name_handle,
+                args_handle,
+                source_level,
+                source_handle,
+            );
+            let handler: fn(&$crate::Command) -> Vec<String> = $handler;
+            for line in handler(&command) {
+                $crate::reply(&line);
+            }
+            0
+        }
+    };
+}
+
+/// 生成 `atlas_on_load` 导出；闭包不捕获外部变量。
+#[macro_export]
+macro_rules! atlas_on_load {
+    ($handler:expr) => {
+        #[no_mangle]
+        pub extern "C" fn atlas_on_load() -> i32 {
+            let handler: fn() = $handler;
+            handler();
+            0
+        }
+    };
+}
+
+/// 生成 `atlas_on_unload` 导出；闭包不捕获外部变量。
+#[macro_export]
+macro_rules! atlas_on_unload {
+    ($handler:expr) => {
+        #[no_mangle]
+        pub extern "C" fn atlas_on_unload() -> i32 {
+            let handler: fn() = $handler;
+            handler();
+            0
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_payload_roundtrip_and_kinds() {
+        let cases = [
+            ("none", EventPayload::None, "none"),
+            (
+                "info:hello",
+                EventPayload::Info(Info {
+                    raw: "hello".to_owned(),
+                    message: "hello".to_owned(),
+                    source: None,
+                    player: None,
+                }),
+                "info",
+            ),
+            (
+                "player:Alice",
+                EventPayload::Player {
+                    name: "Alice".to_owned(),
+                },
+                "player",
+            ),
+            (
+                "plugin:demo",
+                EventPayload::Plugin {
+                    id: "demo".to_owned(),
+                },
+                "plugin",
+            ),
+            (
+                "text:raw line",
+                EventPayload::Text("raw line".to_owned()),
+                "text",
+            ),
+            (
+                "plain fallback",
+                EventPayload::Text("plain fallback".to_owned()),
+                "text",
+            ),
+        ];
+        for (legacy, payload, kind) in cases {
+            assert_eq!(
+                EventPayload::parse_legacy(legacy),
+                payload,
+                "legacy={legacy}"
+            );
+            assert_eq!(payload.kind(), kind, "legacy={legacy}");
+            // describe 与旧文本格式一致（`plain fallback` 这类无前缀文本按 `text:` 输出）。
+            if legacy == "none" || legacy.contains(':') {
+                assert_eq!(payload.describe(), legacy, "legacy={legacy}");
+            }
+        }
+        assert_eq!(
+            EventPayload::parse_legacy("plain fallback").describe(),
+            "text:plain fallback"
+        );
+    }
+
+    #[test]
+    fn command_args_source_and_permission() {
+        let command = Command {
+            name: "give".to_owned(),
+            args: "  Alice  2 ".to_owned(),
+            source_level: 3,
+            source: "Bob".to_owned(),
+        };
+        assert_eq!(command.args(), vec!["Alice", "2"]);
+        assert_eq!(command.arg(0), Some("Alice"));
+        assert_eq!(command.arg(1), Some("2"));
+        assert_eq!(command.arg(2), None);
+        assert!(!command.is_console());
+        assert_eq!(command.permission(), PermissionLevel::Admin);
+        assert_eq!(command.permission().name(), "admin");
+        assert_eq!(PermissionLevel::from_u8(9), None);
+        let console = Command {
+            name: "x".to_owned(),
+            args: String::new(),
+            source_level: 4,
+            source: "console".to_owned(),
+        };
+        assert!(console.is_console());
+        assert_eq!(console.permission(), PermissionLevel::Owner);
+    }
+}

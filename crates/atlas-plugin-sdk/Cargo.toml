@@ -1,0 +1,9 @@
+[package]
+name = "atlas-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+description = "Atlas 原生插件 SDK：对原型 ABI v1 + 命令/配置/权限/事件字段/订阅扩展的薄封装（目标 wasm32-unknown-unknown）"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["rlib"]

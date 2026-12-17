@@ -1,0 +1,9 @@
+id: demo
+version: 1.0.0
+entry: plugin.wasm
+permissions:
+  - event.listen
+  - command.register
+  - config.read
+  - config.write
+dependencies: []

@@ -1,0 +1,11 @@
+[package]
+name = "atlas-rust-plugin"
+version = "0.1.0"
+edition = "2021"
+description = "Example Rust native plugin for Atlas (prototype ABI v1, wasm32-unknown-unknown)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+atlas-plugin-sdk = { path = "../../../crates/atlas-plugin-sdk" }

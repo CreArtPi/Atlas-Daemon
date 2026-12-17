@@ -1,0 +1,1626 @@
+//! atlas-cli：节点侧命令行入口（M0 骨架）。
+//!
+//! 已实现：
+//! - `init [--dir PATH]`：按《Atlas-MCDR-rust》§3 与 WP-A A-2 裁决建立工作目录与默认文件；
+//! - `run [--dir PATH]`：加载配置与权限、注册事件打印监听器、加载 `plugin_directories` 下的
+//!   原生插件（wasmtime 执行器，见 `atlas_plugin::wasm`；原型 ABI v1）并把全部内置事件经事件总线
+//!   转发给插件、经 `NodeController` 控制循环启动被托管服务端并派发事件；从 stdin 读取控制台输入
+//!   （`!!atlas ...` 内置命令、`!!help`、插件完整触发词命令如 `!!pb`/`@foo`/`@@bar`；其余转发服务端
+//!   stdin；服务端日志中玩家聊天按命令匹配执行并经 `tell` 回复）；`!!atlas server start|stop|stop_exit|exit|restart|kill`
+//!   真正执行；停止前走 `mcdr.server_stop`、退出前（含服务端自然退出）走 `mcdr.mcdr_stop` gate；
+//!   服务端自然退出时节点随之退出并传播服务端退出码；
+//! - `run [--dir PATH] --link ADDR [--node-id ID] [--host-id ID]`：额外启动链路线程连接模块
+//!   （`LinkClient`：握手/会话恢复、心跳、outbox、gate 裁决桥接）；阻塞型事件经 gate 由模块裁决，
+//!   模块不可达/超时按本地默认策略放行（不阻塞启动）；
+//! - `cmd [--dir PATH] [--as-player NAME] <command...>`：执行一条 `!!atlas` / `!!help` 内置命令
+//!   （经 `atlas_core::builtin` 命令树与权限系统，输出 `[MCDR]` 消息；供脚本与运维直接调用；
+//!   插件命令经进程内临时 wasmtime 宿主执行）；
+//! - `plugin pack <source-dir> [--output FILE]`：把开发形态插件目录（`manifest.yml` + 入口文件）打包为
+//!   `.atlas` 单文件；`plugin validate <path>...`：校验 `.atlas` 包或开发形态目录并打印 manifest 摘要；
+//! - `--version`。
+//!
+//! 节点身份：`--link` 使用 Ed25519 身份（`atlas_link::identity`），私钥保存在
+//! `.atlas/keys/node.key`（缺失时生成）；静态加密与轮换流程待 FR-XS-24。
+//!
+//! 外部中断（Ctrl-C / Ctrl-Break / SIGINT / SIGTERM）：由 `signal` 模块置位，主循环调用
+//! `NodeController::request_signal_exit` 经 `mcdr.server_stop` → `mcdr.mcdr_stop` gate 优雅退出
+//! （被拒绝/超时可再次触发重试）；退出码 0。
+//!
+//! `--link` 模式下另含：节点状态变更（`node.status@v1`，上线/降级/离线）、模块下发的受控动作与查询
+//! （`console.command@v1` / `console.server@v1` / `console.reload@v1` → `node.result@v1`；
+//! `query.request@v1` → `query.answer@v1`：运行状态/启动配置/插件配置/插件列表/在线玩家）、
+//! 玩家观察（`player.observe@v1` → `query.answer@v1`：在线列表/玩家名↔UUID，uuid 来自服务端
+//! `usercache.json`；只读不含处置）、跨服消息桥接（`event.bridge@v1` → 本地事件 `atlas.bridge_message`，
+//! 供本地插件监听）、未知/非法动作的失败回报（`NP.console.*`/`NP.bus.*`）、
+//! 日志条目上报（`log.entry@v1`，P1，FR-XS-16 原型：`log_report:` 配置、容量/溢出/隐私过滤/截断/限速）、
+//! 权限下发（`perm.apply@v1` → 原子写入派生 `permission.yml` → `perm.written@v1`；加载生效/失败回报
+//! `perm.applied@v1`/`perm.load_failed@v1`，节点不自动重载）、节点本地运行日志（`logs/MCDR.log`，
+//! CAP-02 原型：按天/按大小轮转、`node_logs.retention_days` 与 `node_logs.max_storage_mb` 双阈值、
+//! 容量硬约束与降级；跨服追踪/审计日志尚未产生故未落盘）。
+//!
+//! 待实现：`preference` 子命令、配置对象/数组值 host API、模块其他下发动作（server/reload/query 等）。
+
+mod link;
+mod log_report;
+mod node_log;
+mod player_observe;
+mod signal;
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use atlas_core::builtin::{BuiltinCommands, CommandOutcome, ATLAS_VERSION};
+use atlas_core::command::CommandSource;
+use atlas_core::controller::NodeController;
+use atlas_core::event::events;
+use atlas_core::event::{Event, EventPayload, Handler};
+use atlas_core::node::{init_layout, AlwaysAllow, GateDecider, NodeRuntime};
+use atlas_core::permission::{PermissionFile, PermissionLevel, PermissionMeta};
+use atlas_core::plugin::PluginControl;
+use atlas_link::identity::load_private_key;
+use atlas_plugin::host::{PluginFailure, PluginHost};
+use atlas_plugin::signature::{unix_now, SignaturePolicy, TrustStore};
+use atlas_plugin::wasm::{WasmRuntime, WasmRuntimeConfig};
+use atlas_plugin::{AtlasPackage, SharedPluginHost};
+
+use atlas_link::cbor::Cbor;
+
+use crate::link::{
+    default_gate_timeout_ms, spawn_link, ErrorReport, InboundAction, LinkHandle, LinkOptions,
+    NodeStatusSnapshot, PermReport, PermissionPayload, QueryAnswer, ResultReport,
+};
+use crate::log_report::{LogDraft, LogReportOptions};
+use crate::node_log::{NodeLogOptions, NodeLogWriter};
+use crate::player_observe::{find_by_name, find_by_uuid, read_usercache};
+
+fn usage() -> ! {
+    eprintln!(
+        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli --version"
+    );
+    std::process::exit(2);
+}
+
+fn flag_arg(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn dir_arg(args: &[String]) -> String {
+    flag_arg(args, "--dir").unwrap_or_else(|| ".".to_owned())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// 输出一条插件日志：`[plugin:<id>] ...`（warn/error 级别带后缀）。
+fn print_plugin_log(plugin_id: &str, level: i32, message: &str) {
+    let tag = match level {
+        0 => format!("plugin:{plugin_id}"),
+        1 => format!("plugin:{plugin_id}:warn"),
+        2 => format!("plugin:{plugin_id}:error"),
+        other => format!("plugin:{plugin_id}:level{other}"),
+    };
+    println!("[{tag}] {message}");
+}
+
+/// 把插件失败映射为 `node.error@v1`（FR-XS-26：节点错误与事件结果作为 P0 通知上报）。
+///
+/// 错误码取节点协议命名空间 `NP.<域>.<原因>`；当前按失败阶段追加 `NP.node.plugin_*` 原因段
+/// （plugin 不在 NP 域列表内，节点侧插件执行失败按最近域 `node` 归类）；组件为 `plugin:<id>`。
+fn plugin_failure_report(failure: &PluginFailure) -> ErrorReport {
+    let error_code = match failure.stage {
+        "event" => "NP.node.plugin_event_failed",
+        "command" => "NP.node.plugin_command_failed",
+        "permission" => "NP.node.plugin_permission_denied",
+        "disable" => "NP.node.plugin_disabled",
+        "load" => "NP.node.plugin_load_failed",
+        "reload" => "NP.node.plugin_reload_failed",
+        "enable" => "NP.node.plugin_enable_failed",
+        "unload" => "NP.node.plugin_unload_failed",
+        "discover" => "NP.node.plugin_invalid",
+        "resolve" => "NP.node.plugin_dependency_error",
+        _ => "NP.node.plugin_failed",
+    };
+    let summary = format!(
+        "插件 `{}` [{}] {}",
+        failure.plugin_id, failure.stage, failure.message
+    )
+    .replace(['\n', '\r'], " ");
+    ErrorReport::new(format!("plugin:{}", failure.plugin_id), error_code, summary)
+        .with_detail("plugin_id", failure.plugin_id.clone())
+        .with_detail("stage", failure.stage.to_owned())
+        .with_detail("detail", failure.message.clone())
+}
+
+/// 解析配置中的 `plugin_directories`（相对工作目录解析；为空时回退到 `plugins/`）。
+fn plugin_dirs(runtime: &NodeRuntime) -> Vec<std::path::PathBuf> {
+    let workdir = runtime.layout.workdir();
+    let mut dirs = Vec::new();
+    if let Some(list) = runtime.config.get_list("plugin_directories") {
+        for item in list {
+            if let Some(value) = item.as_str() {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let path = std::path::Path::new(trimmed);
+                dirs.push(if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    workdir.join(path)
+                });
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(workdir.join("plugins"));
+    }
+    dirs
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(String::as_str) {
+        Some("--version") | Some("version") => {
+            println!("atlas-cli {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Some("init") => cmd_init(&dir_arg(&args)),
+        Some("run") => cmd_run(&dir_arg(&args), &args),
+        Some("cmd") => cmd_builtin(&args),
+        Some("plugin") => cmd_plugin(&args),
+        _ => usage(),
+    };
+    std::process::exit(code);
+}
+
+fn cmd_init(dir: &str) -> i32 {
+    match init_layout(dir) {
+        Ok(layout) => {
+            println!("initialized: {}", layout.workdir().display());
+            println!("  config: {}", layout.config_yml().display());
+            println!("  permission: {}", layout.permission_yml().display());
+            println!("  node config: {}", layout.node_yml().display());
+            0
+        }
+        Err(e) => {
+            eprintln!("atlas-cli init: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_run(dir: &str, args: &[String]) -> i32 {
+    let mut runtime = match NodeRuntime::load(dir) {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("atlas-cli run: {e}");
+            return 1;
+        }
+    };
+    // 本次启动加载权限文件（含派生文件）的时刻；用于 `perm.applied@v1` 的 `effective_time`（load_method=restart）。
+    let permission_loaded_at = (now_ms() / 1000) as i64;
+    // 节点本地运行日志（logs/MCDR.log；保留策略来自 `.atlas/node.yml` 的 `node_logs:` 段，CAP-02 原型）。
+    let node_log_options = NodeLogOptions::from_node_config(
+        &std::fs::read_to_string(runtime.layout.node_yml()).unwrap_or_default(),
+    );
+    let mut node_log = NodeLogWriter::new(
+        runtime.layout.logs_dir(),
+        node_log_options,
+        (now_ms() / 1000) as i64,
+    );
+
+    let printer: Handler = Arc::new(|event: &Event| match &event.payload {
+        EventPayload::Info(info) => println!("[event] {} | {}", event.name, info.message),
+        EventPayload::Player { name } => println!("[event] {} | {}", event.name, name),
+        EventPayload::Text(text) => println!("[event] {} | {}", event.name, text),
+        EventPayload::Plugin { id } => println!("[event] {} | {}", event.name, id),
+        EventPayload::None => println!("[event] {}", event.name),
+    });
+    for name in events::ALL.into_iter().chain(events::ATLAS_EVENTS) {
+        if let Err(e) = runtime
+            .bus
+            .register(name, None, Some("atlas-cli"), Arc::clone(&printer))
+        {
+            eprintln!("atlas-cli run: register listener failed: {e}");
+            return 1;
+        }
+    }
+
+    // 插件宿主（wasmtime 执行器：真实执行 WASM 插件）；启动时加载所有未禁用插件，
+    // 并把全部内置事件经事件总线转发给已加载插件（owner = atlas.plugins，优先级 2000）。
+    let wasm_runtime = match WasmRuntime::new(WasmRuntimeConfig::default()) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("atlas-cli run: 初始化 WASM 运行时失败：{error}");
+            return 1;
+        }
+    };
+    let (signature_policy, trust_store) = match signature_options(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("atlas-cli run: {error}");
+            return 1;
+        }
+    };
+    let mut plugin_host = SharedPluginHost::new(
+        PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
+            .with_signature_policy(signature_policy, trust_store)
+            .with_config_dir(runtime.layout.config_dir())
+            .with_permissions(runtime.permissions.clone()),
+    );
+    let plugin_startup = plugin_host.plugin_reloadall();
+    for message in &plugin_startup.messages {
+        println!("[MCDR] {message}");
+    }
+    if let Err(error) = plugin_host.attach_to_bus(&mut runtime.bus) {
+        eprintln!("atlas-cli run: 注册插件事件转发失败：{error}");
+    }
+    // 事件失败/插件日志的增量输出：共享宿主的 clone 保留给主循环（宿主本体移交给控制器）。
+    let plugin_observer = plugin_host.clone();
+
+    // 日志上报采集（FR-XS-16 原型）：监听 `mcdr.general_info` 收集服务端原始行（线程/等级从日志前缀
+    // 解析；玩家聊天行标记为敏感，`privacy_filter` 启用时不上报）；主循环另采集插件日志与节点消息。
+    let handler_name = runtime
+        .config
+        .get_str("handler")
+        .unwrap_or("vanilla")
+        .to_owned();
+    let log_report_options = LogReportOptions::from_config(&runtime.config);
+    let log_collector: Arc<Mutex<Vec<LogDraft>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let collector = Arc::clone(&log_collector);
+        let handler = handler_name.clone();
+        let listener: Handler = Arc::new(move |event: &Event| {
+            if let EventPayload::Info(info) = &event.payload {
+                let ts_event = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs() as i64)
+                    .unwrap_or(0);
+                collector
+                    .lock()
+                    .unwrap()
+                    .push(LogDraft::from_server_info(info, &handler, ts_event));
+            }
+        });
+        if let Err(error) = runtime.bus.register(
+            events::GENERAL_INFO,
+            None,
+            Some("atlas.log-report"),
+            listener,
+        ) {
+            eprintln!("atlas-cli run: 注册日志采集监听失败：{error}");
+        }
+    }
+
+    // 链路线程（可选）：其 LinkGate 实现 GateDecider，阻塞型事件经模块裁决。
+    let mut link_handle: Option<LinkHandle> = None;
+    let mut gate: Box<dyn GateDecider> = Box::new(AlwaysAllow);
+    let mut status_snapshot: Option<Arc<Mutex<NodeStatusSnapshot>>> = None;
+    if let Some(addr) = flag_arg(args, "--link") {
+        let node_id = flag_arg(args, "--node-id").unwrap_or_else(|| "node-1".to_owned());
+        let host_id = flag_arg(args, "--host-id");
+        let key_path = runtime.layout.keys_dir().join("node.key");
+        let outbox_path = runtime.layout.state_dir().join("outbox.cbor");
+        // 初始状态快照：链路线程可能在控制循环启动前就建立会话并发送 `node.status@v1`，
+        // 因此先填入当前可得的字段（插件计数/版本/进程号；服务端状态由主循环每轮刷新）。
+        let (plugins_loaded, plugins_installed) = plugin_host.with_host(|host| host.counts());
+        let snapshot = Arc::new(Mutex::new(NodeStatusSnapshot {
+            node_pid: std::process::id(),
+            server_running: false,
+            server_pid: None,
+            players_online: 0,
+            plugins_loaded,
+            plugins_installed,
+            version: ATLAS_VERSION.to_owned(),
+        }));
+        status_snapshot = Some(Arc::clone(&snapshot));
+        let options = LinkOptions {
+            addr,
+            node_id,
+            host_id,
+            key_path,
+            outbox_path: Some(outbox_path),
+            default_allow: true,
+            gate_timeout_ms: default_gate_timeout_ms(),
+            log_report: log_report_options,
+            status_snapshot: snapshot,
+        };
+        let (link_gate, handle) = spawn_link(options);
+        gate = Box::new(link_gate);
+        link_handle = Some(handle);
+    }
+
+    // 启动时加载的派生权限文件 → `perm.applied@v1`（load_method=restart；effective_time 取实际加载时刻，
+    // write_time 取文件头部记录的落盘时刻，不使用加载时刻代替）。手工维护文件无派生元数据，不回报。
+    if let Some(handle) = link_handle.as_ref() {
+        if let Some(meta) = runtime.permissions.derived.clone() {
+            handle.report_perm(PermReport::Applied {
+                version: meta.version.clone(),
+                write_time: meta.write_time,
+                effective_time: permission_loaded_at,
+                load_method: "restart".to_owned(),
+                summary: format!(
+                    "权限已生效（version={}，load_method=restart）",
+                    meta.version
+                ),
+            });
+        }
+    }
+
+    // 中断信号处理（Ctrl-C / SIGINT / SIGTERM）：置位后由主循环优雅停止服务端并退出。
+    if let Err(error) = signal::install() {
+        eprintln!("atlas-cli run: 安装中断信号处理器失败（Ctrl-C 将按系统默认处理）：{error}");
+    }
+
+    // 控制台 stdin 线程：EOF 只结束输入读取，不停止节点。
+    let console = spawn_console_thread();
+    let mut controller = NodeController::new(runtime).with_plugins(Box::new(plugin_host));
+
+    // 自动启动服务端（mcdr.server_start_pre gate）；缺配置/进程启动失败 → 退出 1。
+    match controller.start_server(gate.as_mut(), now_ms()) {
+        Ok(messages) => {
+            for message in &messages {
+                println!("{message}");
+                node_log.write_line((now_ms() / 1000) as i64, message);
+                if let Some(handle) = link_handle.as_ref() {
+                    handle.report_log(LogDraft::from_node_message(
+                        message,
+                        &handler_name,
+                        (now_ms() / 1000) as i64,
+                    ));
+                }
+            }
+            if !controller.is_running() {
+                // gate 拒绝启动：服务端未启动，节点不进入控制循环。
+                if let Some(mut handle) = link_handle.take() {
+                    handle.shutdown();
+                }
+                return 1;
+            }
+        }
+        Err(e) => {
+            eprintln!("atlas-cli run: {e}");
+            if let Some(mut handle) = link_handle.take() {
+                handle.shutdown();
+            }
+            return 1;
+        }
+    }
+
+    let mut console_closed = false;
+    let mut printed_plugin_failures = 0usize;
+    let mut reported_plugin_failures = 0usize;
+    let mut handled_signals = 0u32;
+    loop {
+        let now = now_ms();
+        // 权限快照同步：让插件权限查询 API（`atlas.permission_level`）看到最新权限
+        // （`!!atlas permission ...` / `reload permission` 后；未变化时执行器内部跳过）。
+        plugin_observer.with_host(|host| host.set_permissions(&controller.runtime().permissions));
+        // 节点状态快照（`node.status@v1` 载荷）：服务端状态/PID、在线玩家、插件计数、版本。
+        if let Some(snapshot) = &status_snapshot {
+            let (plugins_loaded, plugins_installed) =
+                plugin_observer.with_host(|host| host.counts());
+            if let Ok(mut guard) = snapshot.lock() {
+                guard.node_pid = std::process::id();
+                guard.server_running = controller.is_running();
+                guard.server_pid = controller.server_pid();
+                guard.players_online = controller.runtime().online_player_count();
+                guard.plugins_loaded = plugins_loaded;
+                guard.plugins_installed = plugins_installed;
+                guard.version = ATLAS_VERSION.to_owned();
+            }
+        }
+        let mut messages = controller.tick(gate.as_mut(), now);
+        if !console_closed {
+            loop {
+                match console.try_recv() {
+                    Ok(line) => messages.extend(controller.poll_console(&line, gate.as_mut(), now)),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        console_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for message in &messages {
+            println!("{message}");
+            node_log.write_line((now / 1000) as i64, message);
+            if let Some(handle) = link_handle.as_ref() {
+                handle.report_log(LogDraft::from_node_message(
+                    message,
+                    &handler_name,
+                    (now / 1000) as i64,
+                ));
+            }
+        }
+        // 权限重载结果（`!!atlas reload permission`/`reload all`）：加载生效/失败回报（不自动重载）。
+        if let Some(handle) = link_handle.as_ref() {
+            if messages
+                .iter()
+                .any(|message| message.contains("权限文件已重新加载"))
+            {
+                if let Some(meta) = controller.runtime().permissions.derived.clone() {
+                    handle.report_perm(PermReport::Applied {
+                        version: meta.version.clone(),
+                        write_time: meta.write_time,
+                        effective_time: (now / 1000) as i64,
+                        load_method: "reload_command".to_owned(),
+                        summary: format!(
+                            "权限已生效（version={}，load_method=reload_command）",
+                            meta.version
+                        ),
+                    });
+                }
+            } else if let Some(failure) = messages
+                .iter()
+                .find(|message| message.contains("重载权限失败"))
+            {
+                // 加载失败：从派生文件头部提取 version/write_time（手工文件无元数据 → 不回报）。
+                let path = controller.runtime().layout.permission_yml();
+                let meta = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| PermissionMeta::extract(&text));
+                if let Some(meta) = meta {
+                    let failure_reason = failure
+                        .trim_start_matches("[MCDR] ")
+                        .trim_start_matches("重载权限失败：")
+                        .trim()
+                        .to_owned();
+                    let failure_reason = if failure_reason.is_empty() {
+                        failure.clone()
+                    } else {
+                        failure_reason
+                    };
+                    handle.report_perm(PermReport::LoadFailed {
+                        version: meta.version.clone(),
+                        write_time: meta.write_time,
+                        load_method: "reload_command".to_owned(),
+                        summary: format!(
+                            "权限加载失败（version={}，load_method=reload_command）",
+                            meta.version
+                        ),
+                        failure_reason,
+                    });
+                }
+            }
+        }
+        // 服务端原始行（`mcdr.general_info` 采集）→ 本地运行日志 + 链路线程日志队列（无链路时仅写本地）。
+        let drafts: Vec<LogDraft> = {
+            let mut guard = log_collector.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for draft in drafts {
+            node_log.write_line((now / 1000) as i64, &draft.raw_line);
+            if let Some(handle) = link_handle.as_ref() {
+                handle.report_log(draft);
+            }
+        }
+        // 插件事件回调失败/自动禁用：增量打印（加载类失败已随命令消息输出）。
+        let plugin_failures = plugin_observer.with_host(|host| host.event_failure_lines());
+        for line in plugin_failures.iter().skip(printed_plugin_failures) {
+            println!("[plugin] {line}");
+        }
+        printed_plugin_failures = plugin_failures.len();
+        // FR-XS-26：全部插件失败（含加载/发现/依赖/事件/自动禁用）作为 `node.error@v1`（P0）上报模块
+        // （仅 `--link` 模式；未建立会话时进入 outbox，跨重连/重启续传）。
+        let all_failures = plugin_observer.with_host(|host| host.failures().to_vec());
+        for failure in all_failures.iter().skip(reported_plugin_failures) {
+            if let Some(handle) = link_handle.as_ref() {
+                handle.report_error(plugin_failure_report(failure));
+            }
+        }
+        reported_plugin_failures = all_failures.len();
+        // 插件日志（`atlas.log`）：增量输出到控制台（warn/error 带级别后缀）。
+        let plugin_logs = plugin_observer.with_host(|host| host.take_logs());
+        for log in plugin_logs {
+            print_plugin_log(&log.plugin_id, log.level, &log.message);
+            node_log.write_line(
+                (now / 1000) as i64,
+                &format!("[plugin:{}] {}", log.plugin_id, log.message),
+            );
+            if let Some(handle) = link_handle.as_ref() {
+                handle.report_log(LogDraft::from_plugin_log(
+                    &log.plugin_id,
+                    log.level,
+                    &log.message,
+                    &handler_name,
+                    (now / 1000) as i64,
+                ));
+            }
+        }
+        // 模块下发的受控动作与查询：`console.command@v1` / `console.server@v1` / `console.reload@v1`
+        // → `node.result@v1`；`query.request@v1` → `query.answer@v1`。
+        if let Some(handle) = link_handle.as_ref() {
+            while let Some(action) = handle.try_recv_action() {
+                let ts_event = (now / 1000) as i64;
+                match action {
+                    InboundAction::ConsoleCommand { event_id, command } => {
+                        if command.is_empty()
+                            || command.len() > 1024
+                            || command.contains('\n')
+                            || command.contains('\r')
+                        {
+                            let reason = "控制台命令为空、超过 1024 字节或含换行";
+                            let note = format!("[MCDR] 模块下发控制台命令失败：{reason}");
+                            println!("{note}");
+                            node_log.write_line(ts_event, &note);
+                            handle.report_log(LogDraft::from_node_message(
+                                &note,
+                                &handler_name,
+                                ts_event,
+                            ));
+                            handle.report_result(ResultReport {
+                                component: "console".to_owned(),
+                                related_event_id: event_id,
+                                ok: false,
+                                summary: format!("控制台命令执行失败：{reason}"),
+                                failure_reason: Some(reason.to_owned()),
+                                error_code: Some("NP.console.invalid_command".to_owned()),
+                            });
+                            continue;
+                        }
+                        let note = format!("[MCDR] 模块下发控制台命令：{command}");
+                        println!("{note}");
+                        node_log.write_line(ts_event, &note);
+                        handle.report_log(LogDraft::from_node_message(
+                            &note,
+                            &handler_name,
+                            ts_event,
+                        ));
+                        let report = match controller.send_server_command(&command) {
+                            Ok(()) => ResultReport {
+                                component: "console".to_owned(),
+                                related_event_id: event_id,
+                                ok: true,
+                                summary: format!("已执行控制台命令：{command}"),
+                                failure_reason: None,
+                                error_code: None,
+                            },
+                            Err(reason) => {
+                                let failure =
+                                    format!("[MCDR] 模块下发控制台命令失败：{reason}（{command}）");
+                                println!("{failure}");
+                                node_log.write_line(ts_event, &failure);
+                                handle.report_log(LogDraft::from_node_message(
+                                    &failure,
+                                    &handler_name,
+                                    ts_event,
+                                ));
+                                ResultReport {
+                                    component: "console".to_owned(),
+                                    related_event_id: event_id,
+                                    ok: false,
+                                    summary: format!("控制台命令执行失败：{reason}"),
+                                    failure_reason: Some(reason.clone()),
+                                    error_code: match reason.as_str() {
+                                        "服务端未运行" => {
+                                            Some("NP.console.server_not_running".to_owned())
+                                        }
+                                        "写入服务端 stdin 失败" => {
+                                            Some("NP.console.send_failed".to_owned())
+                                        }
+                                        _ => None,
+                                    },
+                                }
+                            }
+                        };
+                        handle.report_result(report);
+                    }
+                    InboundAction::ServerControl { event_id, action } => {
+                        if !matches!(
+                            action.as_str(),
+                            "start" | "stop" | "stop_exit" | "exit" | "restart" | "kill"
+                        ) {
+                            let reason = format!("未知的服务端控制动作 `{action}`");
+                            let note = format!("[MCDR] 模块下发服务端控制失败：{reason}");
+                            println!("{note}");
+                            node_log.write_line(ts_event, &note);
+                            handle.report_log(LogDraft::from_node_message(
+                                &note,
+                                &handler_name,
+                                ts_event,
+                            ));
+                            handle.report_result(ResultReport {
+                                component: "console".to_owned(),
+                                related_event_id: event_id,
+                                ok: false,
+                                summary: format!("服务端控制失败：{reason}"),
+                                failure_reason: Some(reason),
+                                error_code: Some("NP.console.unknown_action".to_owned()),
+                            });
+                            continue;
+                        }
+                        let line = format!("!!atlas server {action}");
+                        let (ok, messages) =
+                            controller.run_builtin_command(&line, gate.as_mut(), now);
+                        for message in &messages {
+                            println!("{message}");
+                            node_log.write_line(ts_event, message);
+                            handle.report_log(LogDraft::from_node_message(
+                                message,
+                                &handler_name,
+                                ts_event,
+                            ));
+                        }
+                        let failure_reason: String =
+                            messages.join("; ").chars().take(512).collect();
+                        handle.report_result(ResultReport {
+                            component: "console".to_owned(),
+                            related_event_id: event_id,
+                            ok,
+                            summary: if ok {
+                                format!("已执行服务端控制：{action}")
+                            } else {
+                                format!("服务端控制失败：{action}")
+                            },
+                            failure_reason: if ok { None } else { Some(failure_reason) },
+                            error_code: None,
+                        });
+                    }
+                    InboundAction::Reload { event_id, target } => {
+                        if !matches!(target.as_str(), "config" | "permission" | "plugins" | "all") {
+                            let reason = format!("未知的热重载目标 `{target}`");
+                            let note = format!("[MCDR] 模块下发热重载失败：{reason}");
+                            println!("{note}");
+                            node_log.write_line(ts_event, &note);
+                            handle.report_log(LogDraft::from_node_message(
+                                &note,
+                                &handler_name,
+                                ts_event,
+                            ));
+                            handle.report_result(ResultReport {
+                                component: "console".to_owned(),
+                                related_event_id: event_id,
+                                ok: false,
+                                summary: format!("热重载失败：{reason}"),
+                                failure_reason: Some(reason),
+                                error_code: Some("NP.console.unknown_reload_target".to_owned()),
+                            });
+                            continue;
+                        }
+                        let line = format!("!!atlas reload {target}");
+                        let (ok, messages) =
+                            controller.run_builtin_command(&line, gate.as_mut(), now);
+                        for message in &messages {
+                            println!("{message}");
+                            node_log.write_line(ts_event, message);
+                            handle.report_log(LogDraft::from_node_message(
+                                message,
+                                &handler_name,
+                                ts_event,
+                            ));
+                        }
+                        let failure_reason: String =
+                            messages.join("; ").chars().take(512).collect();
+                        handle.report_result(ResultReport {
+                            component: "console".to_owned(),
+                            related_event_id: event_id,
+                            ok,
+                            summary: if ok {
+                                format!("已执行热重载：{target}")
+                            } else {
+                                format!("热重载失败：{target}")
+                            },
+                            failure_reason: if ok { None } else { Some(failure_reason) },
+                            error_code: None,
+                        });
+                    }
+                    InboundAction::Query {
+                        event_id,
+                        kind,
+                        plugin_id,
+                    } => {
+                        let answer = build_query_answer(
+                            &controller,
+                            &plugin_observer,
+                            &kind,
+                            plugin_id.as_deref(),
+                            &event_id,
+                            now,
+                        );
+                        handle.report_query_answer(answer);
+                    }
+                    InboundAction::PlayerObserve {
+                        event_id,
+                        action,
+                        player,
+                        uuid,
+                    } => {
+                        let answer = build_player_observe_answer(
+                            &controller,
+                            &event_id,
+                            &action,
+                            player.as_deref(),
+                            uuid.as_deref(),
+                            now,
+                        );
+                        handle.report_query_answer(answer);
+                    }
+                    InboundAction::BridgeMessage { event_id, message } => {
+                        // 跨服消息 → 本地事件（`atlas.bridge_message`，载荷 `text:<message>`），
+                        // 经事件总线分发给本地插件与 CLI 打印（FR-EVT-05 / event.bridge@1 原型）。
+                        let event =
+                            Event::new(events::BRIDGE_MESSAGE, EventPayload::Text(message.clone()));
+                        let _ = controller.runtime_mut().bus.dispatch(&event);
+                        node_log.write_line(ts_event, &format!("[bridge] {message}"));
+                        let _ = event_id;
+                    }
+                    InboundAction::PermApply { event_id, payload } => {
+                        let write_time = (now / 1000) as i64;
+                        let path = controller.runtime().layout.permission_yml();
+                        match apply_permission_push(&path, &payload, write_time) {
+                            Ok(()) => {
+                                let note = format!(
+                                    "[MCDR] 已收到权限下发（version={}），已写入 permission.yml（待加载生效）",
+                                    payload.version
+                                );
+                                println!("{note}");
+                                node_log.write_line(ts_event, &note);
+                                handle.report_log(LogDraft::from_node_message(
+                                    &note,
+                                    &handler_name,
+                                    ts_event,
+                                ));
+                                handle.report_perm(PermReport::Written {
+                                    version: payload.version.clone(),
+                                    write_time,
+                                    summary: format!(
+                                        "权限内容已写入 permission.yml（version={}）",
+                                        payload.version
+                                    ),
+                                    related_event_id: Some(event_id),
+                                });
+                            }
+                            Err((error_code, reason)) => {
+                                let note = format!("[MCDR] 权限内容写入失败：{reason}");
+                                println!("{note}");
+                                node_log.write_line(ts_event, &note);
+                                handle.report_log(LogDraft::from_node_message(
+                                    &note,
+                                    &handler_name,
+                                    ts_event,
+                                ));
+                                // 未能原子落盘：不发 perm.written@v1，按 node.error@v1（NP.node.write_failed）上报。
+                                handle.report_error(ErrorReport::new(
+                                    "perm",
+                                    error_code,
+                                    format!("权限文件落盘失败：{reason}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 外部中断（Ctrl-C / SIGINT / SIGTERM）：按信号序号各处理一次；服务端运行中先走
+        // mcdr.server_stop，再走 mcdr.mcdr_stop 退出；被拒绝/超时则节点继续运行，可再次触发重试。
+        let signal_count = signal::count();
+        if signal::received() && signal_count > handled_signals {
+            handled_signals = signal_count;
+            println!(
+                "[MCDR] 收到中断信号（#{signal_count}），请求停止服务端并退出（mcdr.server_stop → mcdr.mcdr_stop）"
+            );
+            let messages = controller.request_signal_exit(gate.as_mut(), now);
+            for message in messages {
+                println!("{message}");
+            }
+        }
+        if controller.should_exit() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let code = controller.exit_code();
+    if let Some(mut handle) = link_handle.take() {
+        handle.shutdown();
+    }
+    if node_log.write_errors() > 0 || node_log.dropped_lines() > 0 {
+        eprintln!(
+            "[node-log] 本地日志统计：write_errors={} dropped_lines={} degraded={}",
+            node_log.write_errors(),
+            node_log.dropped_lines(),
+            node_log.degraded()
+        );
+    }
+    println!("[atlas-cli] exit code: {code}");
+    code
+}
+
+/// 原子写入模块下发的权限内容到派生 `permission.yml`：只覆盖五个等级列表，保留现有
+/// `default_level` 与未知字段，头部写来源/版本/写入时刻（先写临时文件再重命名替换）。
+///
+/// 返回 `Err((error_code, reason))`：现有文件无法解析或写入失败均报 `NP.node.write_failed`。
+fn apply_permission_push(
+    path: &std::path::Path,
+    payload: &PermissionPayload,
+    write_time: i64,
+) -> Result<(), (&'static str, String)> {
+    let mut file = match std::fs::read_to_string(path) {
+        Ok(text) => PermissionFile::parse(&text).map_err(|error| {
+            (
+                "NP.node.write_failed",
+                format!("现有 permission.yml 解析失败（无法保留现有配置）：{error}"),
+            )
+        })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PermissionFile::default(),
+        Err(error) => {
+            return Err((
+                "NP.node.write_failed",
+                format!("读取现有 permission.yml 失败：{error}"),
+            ))
+        }
+    };
+    for level in PermissionLevel::ALL {
+        let names = match level {
+            PermissionLevel::Owner => &payload.owner,
+            PermissionLevel::Admin => &payload.admin,
+            PermissionLevel::Helper => &payload.helper,
+            PermissionLevel::User => &payload.user,
+            PermissionLevel::Guest => &payload.guest,
+        };
+        *file.list_mut(level) = names.clone();
+    }
+    file.derived = Some(PermissionMeta {
+        source: "module".to_owned(),
+        version: payload.version.clone(),
+        write_time,
+    });
+    let yaml = file.to_yaml();
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            return Err((
+                "NP.node.write_failed",
+                format!("创建权限文件目录失败：{error}"),
+            ));
+        }
+    }
+    let tmp = path.with_extension("yml.tmp");
+    if let Err(error) = std::fs::write(&tmp, yaml.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err((
+            "NP.node.write_failed",
+            format!("写入临时权限文件失败：{error}"),
+        ));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err((
+            "NP.node.write_failed",
+            format!("原子替换 permission.yml 失败：{error}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 构造玩家观察反馈（`player.observe@v1` → `query.answer@v1`，FR-EVT-07 原型）：在线列表、
+/// 玩家名 → UUID、UUID → 玩家名（uuid 来自服务端 `usercache.json`；只读，不含任何处置）。
+fn build_player_observe_answer(
+    controller: &NodeController,
+    event_id: &str,
+    action: &str,
+    player: Option<&str>,
+    uuid: Option<&str>,
+    now_ms: u64,
+) -> QueryAnswer {
+    let answered_at_ms = now_ms as i64;
+    let kind = match action {
+        "list" => "player_list",
+        "uuid" => "player_uuid",
+        "name" => "player_name",
+        _ => "player_observe",
+    };
+    let fail = |reason: String, error_code: &'static str| QueryAnswer {
+        component: "player".to_owned(),
+        related_event_id: event_id.to_owned(),
+        kind: kind.to_owned(),
+        ok: false,
+        data: Vec::new(),
+        summary: format!("玩家观察失败：{reason}"),
+        failure_reason: Some(reason),
+        error_code: Some(error_code.to_owned()),
+        answered_at_ms,
+    };
+    let ok = |data: Vec<(String, Cbor)>| QueryAnswer {
+        component: "player".to_owned(),
+        related_event_id: event_id.to_owned(),
+        kind: kind.to_owned(),
+        ok: true,
+        data,
+        summary: format!("玩家观察：{action}"),
+        failure_reason: None,
+        error_code: None,
+        answered_at_ms,
+    };
+    let online = controller.runtime().online_players();
+    let server_config = controller.runtime().server_process_config();
+    let server_dir = server_config
+        .cwd
+        .unwrap_or_else(|| controller.runtime().layout.workdir().to_path_buf());
+    let cache = read_usercache(&server_dir);
+    let is_online = |name: &str| {
+        online
+            .iter()
+            .any(|online_name| online_name.eq_ignore_ascii_case(name))
+    };
+    match action {
+        "list" => {
+            let players: Vec<Cbor> = online
+                .iter()
+                .map(|name| {
+                    let mut entries: Vec<(String, Cbor)> =
+                        vec![("name".to_owned(), Cbor::text(name.clone()))];
+                    if let Some(entry) =
+                        cache.as_deref().and_then(|items| find_by_name(items, name))
+                    {
+                        entries.push(("uuid".to_owned(), Cbor::text(entry.uuid.clone())));
+                    }
+                    Cbor::map(entries)
+                })
+                .collect();
+            ok(vec![
+                ("players".to_owned(), Cbor::Array(players)),
+                ("players_online".to_owned(), Cbor::UInt(online.len() as u64)),
+                (
+                    "usercache_available".to_owned(),
+                    Cbor::Bool(cache.is_some()),
+                ),
+            ])
+        }
+        "uuid" => {
+            let Some(player) = player else {
+                return fail(
+                    "缺少 player 参数".to_owned(),
+                    "NP.bus.invalid_player_observe",
+                );
+            };
+            let Some(entries) = cache.as_deref() else {
+                return fail(
+                    format!("服务端 usercache.json 不存在或不可读，无法解析 `{player}` 的 UUID"),
+                    "NP.bus.player_uuid_unavailable",
+                );
+            };
+            let Some(entry) = find_by_name(entries, player) else {
+                return fail(
+                    format!("usercache.json 中未找到玩家 `{player}`"),
+                    "NP.bus.player_not_found",
+                );
+            };
+            ok(vec![
+                ("player".to_owned(), Cbor::text(entry.name.clone())),
+                ("uuid".to_owned(), Cbor::text(entry.uuid.clone())),
+                ("online".to_owned(), Cbor::Bool(is_online(&entry.name))),
+            ])
+        }
+        "name" => {
+            let Some(uuid) = uuid else {
+                return fail("缺少 uuid 参数".to_owned(), "NP.bus.invalid_player_observe");
+            };
+            let Some(entries) = cache.as_deref() else {
+                return fail(
+                    format!("服务端 usercache.json 不存在或不可读，无法解析 UUID `{uuid}`"),
+                    "NP.bus.player_uuid_unavailable",
+                );
+            };
+            let Some(entry) = find_by_uuid(entries, uuid) else {
+                return fail(
+                    format!("usercache.json 中未找到 UUID `{uuid}`"),
+                    "NP.bus.player_not_found",
+                );
+            };
+            ok(vec![
+                ("uuid".to_owned(), Cbor::text(entry.uuid.clone())),
+                ("player".to_owned(), Cbor::text(entry.name.clone())),
+                ("online".to_owned(), Cbor::Bool(is_online(&entry.name))),
+            ])
+        }
+        other => fail(
+            format!("未知的玩家观察动作 `{other}`"),
+            "NP.bus.unknown_player_action",
+        ),
+    }
+}
+
+/// 构造查询反馈（`query.request@v1` → `query.answer@v1`）：运行状态/启动配置/插件配置/插件列表/在线玩家。
+fn build_query_answer(
+    controller: &NodeController,
+    plugins: &SharedPluginHost,
+    kind: &str,
+    plugin_id: Option<&str>,
+    event_id: &str,
+    now_ms: u64,
+) -> QueryAnswer {
+    let answered_at_ms = now_ms as i64;
+    let fail = |reason: String, error_code: &'static str| -> QueryAnswer {
+        QueryAnswer {
+            component: "query".to_owned(),
+            related_event_id: event_id.to_owned(),
+            kind: kind.to_owned(),
+            ok: false,
+            data: Vec::new(),
+            summary: format!("查询失败：{reason}"),
+            failure_reason: Some(reason),
+            error_code: Some(error_code.to_owned()),
+            answered_at_ms,
+        }
+    };
+    let ok = |data: Vec<(String, Cbor)>| -> QueryAnswer {
+        QueryAnswer {
+            component: "query".to_owned(),
+            related_event_id: event_id.to_owned(),
+            kind: kind.to_owned(),
+            ok: true,
+            data,
+            summary: format!("查询反馈：{kind}"),
+            failure_reason: None,
+            error_code: None,
+            answered_at_ms,
+        }
+    };
+    let runtime = controller.runtime();
+    let (plugins_loaded, plugins_installed) = plugins.with_host(|host| host.counts());
+    match kind {
+        "runtime" => {
+            let players: Vec<Cbor> = runtime
+                .online_players()
+                .into_iter()
+                .map(Cbor::text)
+                .collect();
+            let mut data: Vec<(String, Cbor)> = vec![
+                (
+                    "server_running".to_owned(),
+                    Cbor::Bool(controller.is_running()),
+                ),
+                (
+                    "players_online".to_owned(),
+                    Cbor::UInt(players.len() as u64),
+                ),
+                ("online_players".to_owned(), Cbor::Array(players)),
+                (
+                    "plugins_loaded".to_owned(),
+                    Cbor::UInt(plugins_loaded as u64),
+                ),
+                (
+                    "plugins_installed".to_owned(),
+                    Cbor::UInt(plugins_installed as u64),
+                ),
+                (
+                    "node_pid".to_owned(),
+                    Cbor::UInt(u64::from(std::process::id())),
+                ),
+                ("version".to_owned(), Cbor::text(ATLAS_VERSION)),
+            ];
+            if let Some(pid) = controller.server_pid() {
+                data.push(("server_pid".to_owned(), Cbor::UInt(u64::from(pid))));
+            }
+            ok(data)
+        }
+        "startup_config" => {
+            let config = &runtime.config;
+            let list = |key: &str| -> Cbor {
+                let items: Vec<Cbor> = config
+                    .get_list(key)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(|value| value.as_str().map(Cbor::text))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Cbor::Array(items)
+            };
+            ok(vec![
+                (
+                    "handler".to_owned(),
+                    Cbor::text(config.get_str("handler").unwrap_or("")),
+                ),
+                (
+                    "server_start_command".to_owned(),
+                    Cbor::text(config.get_str("server_start_command").unwrap_or("")),
+                ),
+                (
+                    "server_stop_command".to_owned(),
+                    Cbor::text(config.get_str("server_stop_command").unwrap_or("")),
+                ),
+                (
+                    "working_directory".to_owned(),
+                    Cbor::text(config.get_str("working_directory").unwrap_or("")),
+                ),
+                ("plugin_directories".to_owned(), list("plugin_directories")),
+                (
+                    "watchdog_threshold".to_owned(),
+                    Cbor::UInt(config.get_i64("watchdog_threshold").unwrap_or(0).max(0) as u64),
+                ),
+                (
+                    "log_report_enabled".to_owned(),
+                    Cbor::Bool(config.get_bool("log_report.enabled").unwrap_or(false)),
+                ),
+                (
+                    "log_report_max_line_bytes".to_owned(),
+                    Cbor::UInt(
+                        config
+                            .get_i64("log_report.max_line_bytes")
+                            .unwrap_or(0)
+                            .max(0) as u64,
+                    ),
+                ),
+                (
+                    "log_report_max_queue".to_owned(),
+                    Cbor::UInt(config.get_i64("log_report.max_queue").unwrap_or(0).max(0) as u64),
+                ),
+                (
+                    "log_report_rate_per_second".to_owned(),
+                    Cbor::UInt(
+                        config
+                            .get_i64("log_report.rate_per_second")
+                            .unwrap_or(0)
+                            .max(0) as u64,
+                    ),
+                ),
+                (
+                    "log_report_privacy_filter".to_owned(),
+                    Cbor::Bool(
+                        config
+                            .get_bool("log_report.privacy_filter")
+                            .unwrap_or(false),
+                    ),
+                ),
+                (
+                    "log_report_batch_size".to_owned(),
+                    Cbor::UInt(config.get_i64("log_report.batch_size").unwrap_or(0).max(0) as u64),
+                ),
+            ])
+        }
+        "plugins" => {
+            let summaries = plugins.with_host(|host| host.plugin_summaries());
+            let items: Vec<Cbor> = summaries
+                .iter()
+                .map(|summary| {
+                    let mut entries: Vec<(String, Cbor)> = vec![
+                        ("id".to_owned(), Cbor::text(summary.id.clone())),
+                        ("version".to_owned(), Cbor::text(summary.version.clone())),
+                        ("state".to_owned(), Cbor::text(summary.state.label())),
+                        (
+                            "file_name".to_owned(),
+                            Cbor::text(summary.file_name.clone()),
+                        ),
+                        ("enabled".to_owned(), Cbor::Bool(summary.enabled)),
+                    ];
+                    if let Some(error) = &summary.error {
+                        entries.push(("error".to_owned(), Cbor::text(error.clone())));
+                    }
+                    Cbor::map(entries)
+                })
+                .collect();
+            ok(vec![
+                ("plugins".to_owned(), Cbor::Array(items)),
+                (
+                    "plugins_loaded".to_owned(),
+                    Cbor::UInt(plugins_loaded as u64),
+                ),
+                (
+                    "plugins_installed".to_owned(),
+                    Cbor::UInt(plugins_installed as u64),
+                ),
+            ])
+        }
+        "plugin_config" => {
+            let Some(plugin_id) = plugin_id else {
+                return fail("缺少 plugin_id".to_owned(), "NP.bus.query_invalid");
+            };
+            let known = plugins.with_host(|host| {
+                host.plugin_summaries()
+                    .iter()
+                    .any(|summary| summary.id == plugin_id)
+            });
+            if !known {
+                return fail(
+                    format!("插件 `{plugin_id}` 不存在"),
+                    "NP.bus.plugin_not_found",
+                );
+            }
+            let path = runtime
+                .layout
+                .config_dir()
+                .join(plugin_id)
+                .join("config.yml");
+            match std::fs::read_to_string(&path) {
+                Ok(yaml) => ok(vec![
+                    ("plugin_id".to_owned(), Cbor::text(plugin_id)),
+                    ("yaml".to_owned(), Cbor::text(yaml)),
+                ]),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => fail(
+                    format!("插件 `{plugin_id}` 尚无配置文件"),
+                    "NP.bus.plugin_config_missing",
+                ),
+                Err(error) => fail(
+                    format!("读取插件 `{plugin_id}` 配置失败：{error}"),
+                    "NP.bus.plugin_config_missing",
+                ),
+            }
+        }
+        "players" => {
+            let players: Vec<Cbor> = runtime
+                .online_players()
+                .into_iter()
+                .map(Cbor::text)
+                .collect();
+            ok(vec![
+                (
+                    "players_online".to_owned(),
+                    Cbor::UInt(players.len() as u64),
+                ),
+                ("online_players".to_owned(), Cbor::Array(players)),
+            ])
+        }
+        other => fail(
+            format!("未知查询类型 `{other}`"),
+            "NP.bus.unknown_query_kind",
+        ),
+    }
+}
+
+/// 读取 stdin 行并送入控制循环；EOF 时线程结束（通道断开）。
+fn spawn_console_thread() -> Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = line.trim_end_matches(['\r', '\n']).to_owned();
+                    if tx.send(text).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+/// 执行一条 `!!atlas` / `!!help` 内置命令（非内置命令返回退出码 2）。
+fn cmd_builtin(args: &[String]) -> i32 {
+    let dir = dir_arg(args);
+    let player = flag_arg(args, "--as-player");
+    let mut tokens = Vec::new();
+    let mut iter = args.iter().skip(1);
+    while let Some(token) = iter.next() {
+        match token.as_str() {
+            "--dir" | "--as-player" | "--signature-policy" | "--trust" => {
+                let _ = iter.next();
+            }
+            other => tokens.push(other.to_owned()),
+        }
+    }
+    let line = tokens.join(" ");
+    if line.trim().is_empty() {
+        eprintln!("atlas-cli cmd: 缺少命令文本，例如 `atlas-cli cmd --dir . !!atlas status`");
+        return 2;
+    }
+    let mut runtime = match NodeRuntime::load(&dir) {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("atlas-cli cmd: {e}");
+            return 1;
+        }
+    };
+    let source = match player {
+        Some(name) => CommandSource::Player(name),
+        None => CommandSource::Console,
+    };
+    let commands = BuiltinCommands::new();
+    let wasm_runtime = match WasmRuntime::new(WasmRuntimeConfig::default()) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("atlas-cli cmd: 初始化 WASM 运行时失败：{error}");
+            return 1;
+        }
+    };
+    let (signature_policy, trust_store) = match signature_options(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("atlas-cli cmd: {error}");
+            return 1;
+        }
+    };
+    let mut plugin_host = PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
+        .with_signature_policy(signature_policy, trust_store)
+        .with_config_dir(runtime.layout.config_dir())
+        .with_permissions(runtime.permissions.clone());
+    let outcome =
+        commands.execute_with_plugins(&mut runtime, &line, source, Some(&mut plugin_host));
+    for log in plugin_host.take_logs() {
+        print_plugin_log(&log.plugin_id, log.level, &log.message);
+    }
+    match outcome {
+        CommandOutcome::NotBuiltin => {
+            eprintln!(
+                "atlas-cli cmd: 不是可执行命令（支持 `!!atlas ...` 与 `!!help`；插件命令需在 `atlas-cli run` 中使用）：{line}"
+            );
+            2
+        }
+        CommandOutcome::Handled {
+            ok,
+            messages,
+            server,
+        } => {
+            for message in messages {
+                println!("{message}");
+            }
+            if let Some(command) = server {
+                eprintln!(
+                    "atlas-cli cmd: `!!atlas {}` 需要在运行中的控制循环内执行（`atlas-cli run`；`!!atlas server ...` 属于内置命令）",
+                    command.name()
+                );
+                return 1;
+            }
+            if ok {
+                0
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// 插件包相关子命令：`plugin pack` / `plugin validate`。
+fn cmd_plugin(args: &[String]) -> i32 {
+    match args.get(1).map(String::as_str) {
+        Some("pack") => cmd_plugin_pack(args),
+        Some("sign") => cmd_plugin_sign(args),
+        Some("validate") => cmd_plugin_validate(args),
+        _ => {
+            eprintln!(
+                "usage:\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]"
+            );
+            2
+        }
+    }
+}
+
+fn cmd_plugin_pack(args: &[String]) -> i32 {
+    let Some(source) = args.get(2).filter(|token| !token.starts_with("--")) else {
+        eprintln!(
+            "atlas-cli plugin pack: 缺少源目录（用法：atlas-cli plugin pack <source-dir> [--output FILE]）"
+        );
+        return 2;
+    };
+    let output = flag_arg(args, "--output").unwrap_or_else(|| format!("{source}.atlas"));
+    match AtlasPackage::pack_directory(std::path::Path::new(source), std::path::Path::new(&output))
+    {
+        Ok(package) => {
+            println!(
+                "packed: {} (id={}, version={}, payload={} bytes)",
+                output,
+                package.manifest.id,
+                package.manifest.version,
+                package.payload.len()
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("atlas-cli plugin pack: {error}");
+            1
+        }
+    }
+}
+
+/// 解析签名校验选项：`--signature-policy off|warn|enforce`（默认 `warn`，原型取值）与 `--trust FILE`。
+fn signature_options(args: &[String]) -> Result<(SignaturePolicy, TrustStore), String> {
+    let policy = match flag_arg(args, "--signature-policy") {
+        Some(text) => SignaturePolicy::parse(&text).map_err(|error| error.to_string())?,
+        None => SignaturePolicy::default(),
+    };
+    let trust_store = match flag_arg(args, "--trust") {
+        Some(path) => {
+            TrustStore::load(std::path::Path::new(&path)).map_err(|error| error.to_string())?
+        }
+        None => TrustStore::default(),
+    };
+    Ok((policy, trust_store))
+}
+
+fn signature_label(verdict: &atlas_plugin::signature::SignatureVerdict) -> &'static str {
+    use atlas_plugin::signature::SignatureVerdict as V;
+    match verdict {
+        V::Unsigned => "unsigned",
+        V::Trusted { .. } => "trusted",
+        V::Untrusted { .. } => "untrusted",
+        V::Invalid(_) => "invalid",
+        V::Revoked { .. } => "revoked",
+        V::Expired { .. } => "expired",
+        V::NotYetValid { .. } => "not_yet_valid",
+    }
+}
+
+/// `plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]`
+/// 用 Ed25519 私钥（`atlas-node-key-v1` 密钥文件格式）签发 `.atlas` v2 包。
+fn cmd_plugin_sign(args: &[String]) -> i32 {
+    let Some(source) = args.get(2).filter(|token| !token.starts_with("--")) else {
+        eprintln!(
+            "atlas-cli plugin sign: 缺少源（用法：atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]）"
+        );
+        return 2;
+    };
+    let Some(key_path) = flag_arg(args, "--key") else {
+        eprintln!(
+            "atlas-cli plugin sign: 缺少 --key FILE（Ed25519 私钥文件，格式同 `atlas-node-key-v1`；可由 `atlas-cli --link` 生成或自行创建）"
+        );
+        return 2;
+    };
+    let identity = match load_private_key(std::path::Path::new(&key_path)) {
+        Ok(identity) => identity,
+        Err(error) => {
+            eprintln!("atlas-cli plugin sign: 读取签名密钥 {key_path} 失败：{error}");
+            return 1;
+        }
+    };
+    let package = match AtlasPackage::load(std::path::Path::new(source)) {
+        Ok(package) => package,
+        Err(error) => {
+            eprintln!("atlas-cli plugin sign: {error}");
+            return 1;
+        }
+    };
+    let signed_at = match flag_arg(args, "--signed-at") {
+        Some(value) => match value.parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("atlas-cli plugin sign: --signed-at 需要非负整数 Unix 秒");
+                return 2;
+            }
+        },
+        None => unix_now(),
+    };
+    let expires_at = match flag_arg(args, "--expires-at") {
+        Some(value) => match value.parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!(
+                    "atlas-cli plugin sign: --expires-at 需要非负整数 Unix 秒（0 = 永不过期）"
+                );
+                return 2;
+            }
+        },
+        None => 0,
+    };
+    let signed = match package.sign(&identity.seed(), signed_at, expires_at) {
+        Ok(signed) => signed,
+        Err(error) => {
+            eprintln!("atlas-cli plugin sign: {error}");
+            return 1;
+        }
+    };
+    let default_output = match source.strip_suffix(".atlas") {
+        Some(stem) => format!("{stem}.signed.atlas"),
+        None => format!("{source}.signed.atlas"),
+    };
+    let output = flag_arg(args, "--output").unwrap_or(default_output);
+    if let Err(error) = signed.save(std::path::Path::new(&output)) {
+        eprintln!("atlas-cli plugin sign: {error}");
+        return 1;
+    }
+    let public_key = identity.public_key_hex();
+    println!(
+        "signed: {output} (id={}, version={}, signed_at={signed_at}, expires_at={expires_at})",
+        signed.manifest.id, signed.manifest.version
+    );
+    println!("public_key: {public_key}");
+    println!("trust entry: trusted {public_key}");
+    0
+}
+
+fn cmd_plugin_validate(args: &[String]) -> i32 {
+    let mut paths: Vec<&String> = Vec::new();
+    let mut skip_next = false;
+    for token in args.iter().skip(2) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        match token.as_str() {
+            "--trust" | "--policy" => skip_next = true,
+            other if other.starts_with("--") => {}
+            _ => paths.push(token),
+        }
+    }
+    if paths.is_empty() {
+        eprintln!("atlas-cli plugin validate: 缺少要校验的插件包或目录");
+        return 2;
+    }
+    let policy = match flag_arg(args, "--policy") {
+        Some(text) => match SignaturePolicy::parse(&text) {
+            Ok(policy) => policy,
+            Err(error) => {
+                eprintln!("atlas-cli plugin validate: {error}");
+                return 2;
+            }
+        },
+        None => SignaturePolicy::default(),
+    };
+    let trust_store = match flag_arg(args, "--trust") {
+        Some(path) => match TrustStore::load(std::path::Path::new(&path)) {
+            Ok(trust) => trust,
+            Err(error) => {
+                eprintln!("atlas-cli plugin validate: {error}");
+                return 2;
+            }
+        },
+        None => TrustStore::default(),
+    };
+    let mut failed = false;
+    for path in paths {
+        match AtlasPackage::load(std::path::Path::new(path)) {
+            Ok(package) => {
+                let verdict = package.verify(unix_now(), &trust_store);
+                let warning = match atlas_plugin::signature::apply_policy(&verdict, policy) {
+                    Ok(warning) => warning,
+                    Err(error) => {
+                        eprintln!("atlas-cli plugin validate: {path}: {error}");
+                        failed = true;
+                        continue;
+                    }
+                };
+                let manifest = &package.manifest;
+                println!(
+                    "valid: {path} (id={}, version={}, entry={}, payload={} bytes)",
+                    manifest.id,
+                    manifest.version,
+                    manifest.entry,
+                    package.payload.len()
+                );
+                println!(
+                    "  permissions: {}",
+                    if manifest.permissions.is_empty() {
+                        "（无）".to_owned()
+                    } else {
+                        manifest.permissions.join(", ")
+                    }
+                );
+                let dependencies: Vec<String> = manifest
+                    .dependencies
+                    .iter()
+                    .map(|dependency| dependency.describe())
+                    .collect();
+                println!(
+                    "  dependencies: {}",
+                    if dependencies.is_empty() {
+                        "（无）".to_owned()
+                    } else {
+                        dependencies.join(", ")
+                    }
+                );
+                println!(
+                    "  signature: {} ({}) [policy={}]",
+                    signature_label(&verdict),
+                    verdict.detail(),
+                    policy
+                );
+                if let Some(detail) = warning {
+                    println!("  signature warning: {detail}");
+                }
+            }
+            Err(error) => {
+                eprintln!("atlas-cli plugin validate: {path}: {error}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        1
+    } else {
+        0
+    }
+}

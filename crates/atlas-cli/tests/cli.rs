@@ -1,0 +1,3759 @@
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use atlas_link::batch::Batch;
+use atlas_link::cbor::Cbor;
+use atlas_link::client::EventAck;
+use atlas_link::envelope::{EventEnvelope, EventSource};
+use atlas_link::frame::{types, Frame, FrameDecoder};
+use atlas_link::gate::{GateDecision, GateRequest, GateVote};
+use atlas_link::handshake::{HandshakeMessage, ProtocolVersion};
+use atlas_link::identity::Ed25519Verifier;
+use atlas_link::session::{ModuleConfig, ModuleHandshake};
+use atlas_link::ulid::UlidGenerator;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_atlas-cli")
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    // 测试目录放在工作区 target/ 下，避免受系统临时目录权限/沙箱影响。
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("test-tmp")
+        .join(format!("atlas-cli-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn init_creates_layout_and_default_files() {
+    let dir = temp_dir("init");
+    let out = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .expect("run atlas-cli init");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.join("config.yml").is_file());
+    assert!(dir.join("permission.yml").is_file());
+    assert!(dir.join(".atlas").join("node.yml").is_file());
+    assert!(dir.join("plugins").is_dir());
+    assert!(dir.join("logs").is_dir());
+    let cfg = fs::read_to_string(dir.join("config.yml")).unwrap();
+    assert!(cfg.contains("handler: vanilla"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_starts_server_and_emits_events() {
+    let dir = temp_dir("run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fs::write(
+        dir.join("config.yml"),
+        "handler: vanilla\nserver_start_command: echo hello-atlas\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .output()
+        .expect("run atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("hello-atlas"), "stdout={stdout}");
+    assert!(stdout.contains("mcdr.general_info"), "stdout={stdout}");
+    assert!(stdout.contains("mcdr.server_start"), "stdout={stdout}");
+
+    // 缺失的默认键在加载时补齐并写回。
+    let cfg = fs::read_to_string(dir.join("config.yml")).unwrap();
+    assert!(cfg.contains("plugin_directories"), "cfg={cfg}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_without_server_start_command_fails_cleanly() {
+    let dir = temp_dir("nostart");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let out = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .output()
+        .expect("run atlas-cli run");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("server_start_command"), "stderr={stderr}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn version_flag_prints_version() {
+    let out = Command::new(bin()).arg("--version").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("atlas-cli "), "stdout={stdout}");
+}
+
+// ---------------------------------------------------------------------------
+// `run --link`：mock 模块（真实 ModuleHandshake + 帧编解码 + Ed25519 验签）与 node gate 桥接。
+// CLI 使用 .atlas/keys/node.key 的 Ed25519 身份；mock 以真实 Ed25519Verifier 验签。
+// ---------------------------------------------------------------------------
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+#[derive(Default)]
+struct CliMockState {
+    allow_gates: bool,
+    gate_events: Vec<String>,
+    event_types: Vec<String>,
+    /// 收到的完整事件信封（`node.error@v1` 等载荷校验用）。
+    envelopes: Vec<EventEnvelope>,
+    registers: usize,
+    sessions: usize,
+    /// 会话建立后向节点下发的受控动作/查询（事件类型, 载荷）；只发一次。
+    inject_events: Vec<(String, Cbor)>,
+    /// 已下发的事件 `(类型, 事件 ID)`（供 `related_event_id` 断言）。
+    injected: Vec<(String, String)>,
+    /// 收到的批次帧数量（日志批量上报）。
+    batches: usize,
+    /// 收到的心跳帧状态载荷（解码后的 CBOR；空心跳不记录）。
+    heartbeats: Vec<Cbor>,
+}
+
+struct CliMock {
+    addr: String,
+    state: Arc<Mutex<CliMockState>>,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl CliMock {
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn write_frame(stream: &mut TcpStream, frame: &Frame) {
+    let _ = stream.write_all(&frame.encode().unwrap());
+    let _ = stream.flush();
+}
+
+fn spawn_cli_mock(allow_gates: bool) -> CliMock {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    listener.set_nonblocking(true).unwrap();
+    let state = Arc::new(Mutex::new(CliMockState {
+        allow_gates,
+        ..CliMockState::default()
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let state_thread = Arc::clone(&state);
+    let stop_thread = Arc::clone(&stop);
+    let join = thread::spawn(move || {
+        let config = ModuleConfig {
+            supported_versions: vec![ProtocolVersion::new(1, 0)],
+            supported_capabilities: vec![
+                "console.command@1".to_owned(),
+                "console.server@1".to_owned(),
+                "console.reload@1".to_owned(),
+                "event.report@1".to_owned(),
+                "event.bridge@1".to_owned(),
+                "player.observe@1".to_owned(),
+                "gate.request@1".to_owned(),
+                "query.answer@1".to_owned(),
+                "log.report@1".to_owned(),
+            ],
+            known_hosts: vec!["host-a".to_owned()],
+            session_ttl_secs: 86_400,
+            ts_window_secs: 300,
+        };
+        let mut module = ModuleHandshake::new(config);
+        while !stop_thread.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    handle_cli_connection(stream, &mut module, &state_thread, &stop_thread)
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    CliMock {
+        addr,
+        state,
+        stop,
+        join: Some(join),
+    }
+}
+
+fn handle_cli_connection(
+    mut stream: TcpStream,
+    module: &mut ModuleHandshake,
+    state: &Arc<Mutex<CliMockState>>,
+    stop: &Arc<AtomicBool>,
+) {
+    stream.set_nonblocking(false).unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let mut decoder = FrameDecoder::new();
+    let mut buf = [0u8; 8192];
+    let mut inject_ulid = UlidGenerator::new();
+    while !stop.load(Ordering::SeqCst) {
+        match stream.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                let frames = match decoder.push(&buf[..n]) {
+                    Ok(frames) => frames,
+                    Err(_) => return,
+                };
+                for frame in frames {
+                    match frame.kind {
+                        types::REGISTER => {
+                            if let Ok(HandshakeMessage::Register(register)) =
+                                HandshakeMessage::from_frame(&frame)
+                            {
+                                let _ = module.handle_frame(frame, &Ed25519Verifier, now_secs());
+                                module.approve(&register.node_id);
+                                state.lock().unwrap().registers += 1;
+                            }
+                        }
+                        types::HELLO | types::SIGNED | types::SESSION_RESUME => {
+                            if let Ok(replies) =
+                                module.handle_frame(frame, &Ed25519Verifier, now_secs())
+                            {
+                                let mut established_now = false;
+                                for reply in &replies {
+                                    if reply.kind == types::SESSION_OK {
+                                        state.lock().unwrap().sessions += 1;
+                                        established_now = true;
+                                    }
+                                    write_frame(&mut stream, reply);
+                                }
+                                // 仅在会话真正建立（收到 SESSION_OK）后按需下发受控动作/查询事件
+                                // （模块 → 节点）。
+                                let inject = if established_now {
+                                    std::mem::take(&mut state.lock().unwrap().inject_events)
+                                } else {
+                                    Vec::new()
+                                };
+                                for (event_type, payload) in inject {
+                                    let event_id =
+                                        inject_ulid.generate((now_secs() * 1000) as u64).encode();
+                                    let idempotency_key = format!("module:{event_type}:{event_id}");
+                                    if let Ok(envelope) = EventEnvelope::new(
+                                        event_id.clone(),
+                                        idempotency_key,
+                                        event_type.clone(),
+                                        EventSource {
+                                            host_id: Some("host-a".to_owned()),
+                                            node_id: None,
+                                            component: Some("module".to_owned()),
+                                        },
+                                        now_secs(),
+                                        "info",
+                                        "P0",
+                                        payload,
+                                    ) {
+                                        if let Ok(frame) = envelope.to_frame() {
+                                            write_frame(&mut stream, &frame);
+                                            state
+                                                .lock()
+                                                .unwrap()
+                                                .injected
+                                                .push((event_type, event_id));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        types::HEARTBEAT => {
+                            if !frame.payload.is_empty() {
+                                if let Ok(value) = Cbor::decode(&frame.payload) {
+                                    state.lock().unwrap().heartbeats.push(value);
+                                }
+                            }
+                            write_frame(
+                                &mut stream,
+                                &Frame::new(types::HEARTBEAT, Vec::new()).unwrap(),
+                            );
+                        }
+                        types::BATCH => {
+                            if let Ok(batch) = Batch::from_frame(&frame) {
+                                state.lock().unwrap().batches += 1;
+                                for message in batch.messages {
+                                    if message.kind != types::EVENT {
+                                        continue;
+                                    }
+                                    let Ok(inner) =
+                                        Frame::new(types::EVENT, message.payload.clone())
+                                    else {
+                                        continue;
+                                    };
+                                    let Ok(envelope) = EventEnvelope::from_frame(&inner) else {
+                                        continue;
+                                    };
+                                    {
+                                        let mut s = state.lock().unwrap();
+                                        s.event_types.push(envelope.event_type.clone());
+                                        s.envelopes.push(envelope.clone());
+                                    }
+                                    if let Ok(ack) = (EventAck {
+                                        event_id: envelope.event_id,
+                                    })
+                                    .to_frame()
+                                    {
+                                        write_frame(&mut stream, &ack);
+                                    }
+                                }
+                            }
+                        }
+                        types::EVENT => {
+                            if let Ok(envelope) = EventEnvelope::from_frame(&frame) {
+                                {
+                                    let mut s = state.lock().unwrap();
+                                    s.event_types.push(envelope.event_type.clone());
+                                    s.envelopes.push(envelope.clone());
+                                }
+                                if let Ok(ack) = (EventAck {
+                                    event_id: envelope.event_id,
+                                })
+                                .to_frame()
+                                {
+                                    write_frame(&mut stream, &ack);
+                                }
+                            }
+                        }
+                        types::GATE_REQUEST => {
+                            if let Ok(request) = GateRequest::from_frame(&frame) {
+                                let allow = {
+                                    let mut s = state.lock().unwrap();
+                                    s.gate_events.push(request.event.clone());
+                                    s.allow_gates
+                                };
+                                let decision = GateDecision::aggregate(
+                                    request.gate_id,
+                                    vec![GateVote {
+                                        decider: "cli-mock-module".to_owned(),
+                                        allow,
+                                        reason: None,
+                                    }],
+                                )
+                                .unwrap();
+                                write_frame(&mut stream, &decision.to_frame().unwrap());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn init_temp(tag: &str, config: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fs::write(dir.join("config.yml"), config).unwrap();
+    dir
+}
+
+#[test]
+fn run_with_link_uses_module_gate_decision() {
+    let mock = spawn_cli_mock(true);
+    let state = Arc::clone(&mock.state);
+    let dir = init_temp(
+        "link-allow",
+        "handler: vanilla\nserver_start_command: echo linked-server-ok\n",
+    );
+    let out = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .output()
+        .expect("run atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("linked-server-ok"), "stdout={stdout}");
+    assert!(stdout.contains("mcdr.server_start"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已启动"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("[link] generated node key"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("[link] node public key:"),
+        "stderr={stderr}"
+    );
+    let key_path = dir.join(".atlas").join("keys").join("node.key");
+    assert!(
+        key_path.is_file(),
+        "node key should be generated on first run"
+    );
+    let key_text = fs::read_to_string(&key_path).unwrap();
+    assert!(
+        key_text.contains("atlas-node-key-v1"),
+        "key_text={key_text}"
+    );
+    assert!(
+        stderr.contains("[gate] mcdr.server_start_pre -> allow (source=module"),
+        "stderr={stderr}"
+    );
+    // 服务端自然退出后节点退出前还会询问 mcdr.mcdr_stop。
+    assert!(
+        stderr.contains("[gate] mcdr.mcdr_stop -> allow (source=module"),
+        "stderr={stderr}"
+    );
+    let s = state.lock().unwrap();
+    assert_eq!(
+        s.gate_events,
+        vec![
+            "mcdr.server_start_pre".to_owned(),
+            "mcdr.mcdr_stop".to_owned()
+        ]
+    );
+    assert!(s.registers >= 1, "registers={}", s.registers);
+    assert!(s.sessions >= 1, "sessions={}", s.sessions);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_with_link_denied_gate_blocks_server_start() {
+    let mock = spawn_cli_mock(false);
+    let state = Arc::clone(&mock.state);
+    let dir = init_temp(
+        "link-deny",
+        "handler: vanilla\nserver_start_command: echo denied-server-should-not-run\n",
+    );
+    let out = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .output()
+        .expect("run atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+
+    assert!(!out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        !stdout.contains("denied-server-should-not-run"),
+        "server must not start; stdout={stdout}"
+    );
+    assert!(
+        stderr.contains("[gate] mcdr.server_start_pre -> deny (source=module"),
+        "stderr={stderr}"
+    );
+    // 控制循环输出启动被拒绝的明确提示；服务端未被拉起。
+    assert!(stdout.contains("启动被拒绝"), "stdout={stdout}");
+    assert!(stdout.contains("mcdr.server_start_pre"), "stdout={stdout}");
+    let s = state.lock().unwrap();
+    assert_eq!(s.gate_events, vec!["mcdr.server_start_pre".to_owned()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_with_link_unreachable_module_falls_back_to_local_decision() {
+    let dir = init_temp(
+        "link-down",
+        "handler: vanilla\nserver_start_command: echo offline-fallback-ok\n",
+    );
+    // 取一个当前空闲端口并立即释放，模拟模块不可达。
+    let addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().to_string()
+    };
+    let out = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args(["--link", &addr, "--node-id", "node-1"])
+        .output()
+        .expect("run atlas-cli run --link (unreachable)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("offline-fallback-ok"), "stdout={stdout}");
+    assert!(
+        stderr.contains("[gate] mcdr.server_start_pre -> allow (source=local_fallback"),
+        "stderr={stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_with_link_reuses_existing_node_key() {
+    let mock = spawn_cli_mock(true);
+    let dir = init_temp(
+        "link-key",
+        "handler: vanilla\nserver_start_command: echo key-reuse-ok\n",
+    );
+    let run_once = || {
+        Command::new(bin())
+            .args(["run", "--dir"])
+            .arg(&dir)
+            .args([
+                "--link",
+                &mock.addr,
+                "--node-id",
+                "node-1",
+                "--host-id",
+                "host-a",
+            ])
+            .output()
+            .expect("run atlas-cli run --link")
+    };
+    let first = run_once();
+    assert!(
+        first.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let key_path = dir.join(".atlas").join("keys").join("node.key");
+    let first_key = fs::read_to_string(&key_path).unwrap();
+    assert!(first_key.contains("atlas-node-key-v1"));
+
+    let second = run_once();
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    let second_stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        second.status.success(),
+        "stdout={second_stdout}\nstderr={second_stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&key_path).unwrap(),
+        first_key,
+        "existing node key must be reused, not regenerated"
+    );
+    assert!(
+        second_stderr.contains("[link] node key:"),
+        "stderr={second_stderr}"
+    );
+    assert!(
+        !second_stderr.contains("generated node key"),
+        "stderr={second_stderr}"
+    );
+    mock.finish();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// `atlas-cli cmd`：执行 `!!atlas` / `!!help` 内置命令。
+// ---------------------------------------------------------------------------
+
+fn run_cmd(dir: &PathBuf, extra: &[&str]) -> std::process::Output {
+    Command::new(bin())
+        .args(["cmd", "--dir"])
+        .arg(dir)
+        .args(extra)
+        .output()
+        .expect("run atlas-cli cmd")
+}
+
+fn init_dir(tag: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    dir
+}
+
+#[test]
+fn cmd_status_help_and_reload() {
+    let dir = init_dir("cmd-status");
+
+    let out = run_cmd(&dir, &["!!atlas", "status"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("Atlas-MCDR 版本"), "stdout={stdout}");
+    assert!(stdout.contains("handler：vanilla"), "stdout={stdout}");
+    assert!(stdout.contains("default_level=user"), "stdout={stdout}");
+    assert!(stdout.contains("(owner) config："), "stdout={stdout}");
+
+    let out = run_cmd(&dir, &["!!atlas"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("reload (r)"), "stdout={stdout}");
+
+    let out = run_cmd(&dir, &["!!help"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("可用命令"), "stdout={stdout}");
+
+    // 改盘上配置后 reload config，再由 status 反映新 handler。
+    fs::write(
+        dir.join("config.yml"),
+        "handler: paper\nserver_start_command: echo hi\n",
+    )
+    .unwrap();
+    let out = run_cmd(&dir, &["!!atlas", "reload", "config"]);
+    assert!(
+        out.status.success(),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = run_cmd(&dir, &["!!atlas", "status"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("handler：paper"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cmd_permission_changes_persist_across_runs() {
+    let dir = init_dir("cmd-perm");
+
+    let out = run_cmd(&dir, &["!!atlas", "permission", "set", "Steve", "admin"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(stdout.contains("admin (3)"), "stdout={stdout}");
+    let on_disk = fs::read_to_string(dir.join("permission.yml")).unwrap();
+    assert!(on_disk.contains("- Steve"), "disk={on_disk}");
+
+    // 权限变更跨进程生效。
+    let out = run_cmd(&dir, &["!!atlas", "perm", "q", "Steve"]);
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Steve 的权限等级为 admin (3)"),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 普通玩家：管理命令被拒绝（ok=false → 退出码 1）；裸 !!atlas 显示版本。
+    let out = run_cmd(&dir, &["--as-player", "Bob", "!!atlas", "status"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("权限不足"),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = run_cmd(&dir, &["--as-player", "Bob", "!!atlas"]);
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("至少需要 admin"),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 被授予 admin 的玩家可执行管理命令。
+    let out = run_cmd(&dir, &["--as-player", "Steve", "!!atlas", "status"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(!stdout.contains("(owner)"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cmd_reports_unavailable_subcommands_and_rejects_non_builtin() {
+    let dir = init_dir("cmd-misc");
+
+    // 非内置命令 → 退出码 2。
+    let out = run_cmd(&dir, &["say", "hi"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("不是可执行命令"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 空命令文本 → 退出码 2。
+    let out = run_cmd(&dir, &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("缺少命令文本"));
+
+    // 插件命令已接入：空插件目录下 `plugin list` 正常返回（退出码 0）。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "list"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("没有已安装的插件"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[MCDR] 已加载 0 个 / 已安装 0 个"),
+        "stdout={stdout}"
+    );
+
+    // 尚未接入的子命令：退出码 1，但输出明确提示（不静默失败）。
+    let out = run_cmd(&dir, &["!!atlas", "preference", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("尚未接入"), "stdout={stdout}");
+
+    // 服务端控制命令需要控制循环：`atlas-cli cmd` 说明原因并退出 1。
+    let out = run_cmd(&dir, &["!!atlas", "server", "start"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("控制循环"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 未知子命令：退出码 1。
+    let out = run_cmd(&dir, &["!!atlas", "frobnicate"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("未知子命令或参数"),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 参数错误：无效等级。
+    let out = run_cmd(
+        &dir,
+        &["!!atlas", "permission", "set", "Steve", "superuser"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("参数 `level` 无效"),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// `atlas-cli run` 控制循环：stdin 控制台输入、转发服务端、`!!atlas server ...` 真正执行。
+// ---------------------------------------------------------------------------
+
+/// 假服务端：启动后打印一行；读完每行 stdin 后回显；读到 `stop` 或 EOF 时退出。
+/// 返回 `server_start_command` 的命令串（Windows 用 PowerShell 脚本文件；Unix 用 sh 读循环）。
+#[cfg(windows)]
+fn write_fake_server(dir: &PathBuf) -> String {
+    let path = dir.join("fake_server.ps1");
+    let script = "Write-Output '[12:00:00] [Server thread/INFO]: Fake server started'\n\
+while ($true) {\n\
+    $line = [Console]::In.ReadLine()\n\
+    if ($line -eq $null) { break }\n\
+    if ($line -eq 'stop') { Write-Output '[12:00:00] [Server thread/INFO]: Stopping server'; exit 0 }\n\
+    if ($line.StartsWith('println ')) { Write-Output ('[12:00:00] [Server thread/INFO]: ' + $line.Substring(8)); continue }\n\
+    Write-Output ('[12:00:00] [Server thread/INFO]: echo ' + $line)\n\
+}\n";
+    fs::write(&path, script).unwrap();
+    format!(
+        "powershell -NoProfile -ExecutionPolicy Bypass -File {}",
+        path.display()
+    )
+}
+
+#[cfg(not(windows))]
+fn write_fake_server(dir: &PathBuf) -> String {
+    let path = dir.join("fake_server.sh");
+    let script = "echo '[12:00:00] [Server thread/INFO]: Fake server started'\n\
+while IFS= read -r line; do\n\
+  if [ \"$line\" = \"stop\" ]; then echo '[12:00:00] [Server thread/INFO]: Stopping server'; exit 0; fi\n\
+  if [ \"${line#println }\" != \"$line\" ]; then echo \"[12:00:00] [Server thread/INFO]: ${line#println }\"; continue; fi\n\
+  echo \"[12:00:00] [Server thread/INFO]: echo $line\"\n\
+done\n\
+exit 0\n";
+    fs::write(&path, script).unwrap();
+    format!("sh {}", path.display())
+}
+
+/// 启动 `atlas-cli run --dir DIR`，把 `stdin_text` 写入其 stdin 后关闭，等待退出并收集输出。
+fn spawn_run_with_stdin(dir: &PathBuf, stdin_text: &str) -> std::process::Output {
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    {
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        stdin.write_all(stdin_text.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+    child.wait_with_output().expect("wait atlas-cli run")
+}
+
+fn init_with_fake_server(tag: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!("handler: vanilla\nserver_start_command: {command}\nserver_stop_command: stop\n"),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn run_console_forwards_input_and_executes_server_control() {
+    let dir = init_with_fake_server("console-control");
+    let out = spawn_run_with_stdin(
+        &dir,
+        "hello world\n!!atlas server stop\n!!atlas server exit\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("服务端已启动"), "stdout={stdout}");
+    // 控制台普通输入 → mcdr.user_info 事件；转发服务端后回显 → mcdr.general_info 事件。
+    assert!(
+        stdout.contains("mcdr.user_info | hello world"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("mcdr.general_info | echo hello world"),
+        "stdout={stdout}"
+    );
+    // server stop 真正停止服务端（节点继续运行），随后 server exit 退出。
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    assert!(!stdout.contains("仍在运行"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_console_builtin_commands_and_unknown_command() {
+    let dir = init_with_fake_server("console-builtin");
+    let out = spawn_run_with_stdin(
+        &dir,
+        "!!help\n!!atlas status\n!!foo bar\n!!atlas server stop\n!!atlas server exit\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("可用命令"), "stdout={stdout}");
+    assert!(stdout.contains("Atlas-MCDR 版本"), "stdout={stdout}");
+    assert!(stdout.contains("(owner) config："), "stdout={stdout}");
+    // 未知 `!!` 命令明确提示，且不转发给服务端（假服务端会回显 `echo !!foo bar`）。
+    assert!(stdout.contains("未知命令：!!foo bar"), "stdout={stdout}");
+    assert!(!stdout.contains("echo !!foo"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_game_chat_command_replies_via_tell() {
+    let dir = init_with_fake_server("console-chat");
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    // 借控制台输入触发假服务端打印一条玩家聊天：`<Alice> !!atlas`。
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin.write_all(b"println <Alice> !!atlas\n").unwrap();
+        stdin.flush().unwrap();
+    }
+    // 等服务端启动、聊天行被解析、游戏内命令执行并经 `tell` 回复（假服务端回显该行）。
+    thread::sleep(Duration::from_millis(2_500));
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin
+            .write_all(b"!!atlas server stop\n!!atlas server exit\n")
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    // 玩家（默认 user）裸 !!atlas → 版本回复；经 tell 发回玩家，假服务端回显 tell 行。
+    assert!(stdout.contains("echo tell Alice [MCDR]"), "stdout={stdout}");
+    assert!(stdout.contains("至少需要 admin"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_natural_server_exit_propagates_nonzero_code_without_link() {
+    let dir = temp_dir("run-code3");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let command = if cfg!(windows) {
+        "cmd /C exit 3"
+    } else {
+        "sh -c \"exit 3\""
+    };
+    fs::write(
+        dir.join("config.yml"),
+        format!("handler: vanilla\nserver_start_command: {command}\n"),
+    )
+    .unwrap();
+    let out = spawn_run_with_stdin(&dir, "");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("服务端已退出"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 3"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// `atlas-cli plugin pack` / `plugin validate`：`.atlas` 单文件打包与校验。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plugin_pack_and_validate_commands() {
+    let dir = temp_dir("plugin-pack");
+    let dev = dir.join("demo_plugin");
+    fs::create_dir_all(&dev).unwrap();
+    fs::write(
+        dev.join("manifest.yml"),
+        concat!(
+            "id: demo_plugin\n",
+            "version: 1.2.3\n",
+            "entry: plugin.wasm\n",
+            "permissions:\n",
+            "  - event.listen\n",
+            "  - command.register\n",
+            "dependencies:\n",
+            "  - \"base@^1.0.0\"\n",
+        ),
+    )
+    .unwrap();
+    fs::write(dev.join("plugin.wasm"), b"\0asm\x01\0\0\0fake-component").unwrap();
+
+    // 默认输出：`<source-dir>.atlas`。
+    let out = Command::new(bin())
+        .args(["plugin", "pack"])
+        .arg(&dev)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("packed:") && stdout.contains("demo_plugin"),
+        "stdout={stdout}"
+    );
+    let default_atlas = dir.join("demo_plugin.atlas");
+    assert!(default_atlas.is_file());
+    let bytes = fs::read(&default_atlas).unwrap();
+    assert_eq!(&bytes[..8], b"ATLASP01");
+
+    // 显式 --output。
+    let explicit = dir.join("out").join("demo.atlas");
+    let out = Command::new(bin())
+        .args(["plugin", "pack"])
+        .arg(&dev)
+        .args(["--output"])
+        .arg(&explicit)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(explicit.is_file());
+
+    // 校验 `.atlas` 包：打印 manifest 摘要。
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(&explicit)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("valid:"), "stdout={stdout}");
+    assert!(stdout.contains("demo_plugin"), "stdout={stdout}");
+    assert!(stdout.contains("1.2.3"), "stdout={stdout}");
+    assert!(stdout.contains("event.listen"), "stdout={stdout}");
+    assert!(stdout.contains("base@^1.0.0"), "stdout={stdout}");
+
+    // 校验开发形态目录：与 `.atlas` 同一套校验。
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(&dev)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(stdout.contains("entry=plugin.wasm"), "stdout={stdout}");
+
+    // 非法包 / 非法 manifest：退出码 1 且给出明确错误。
+    let bad = dir.join("bad.atlas");
+    fs::write(&bad, b"not an atlas package").unwrap();
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(&bad)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("atlas-cli plugin validate"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bad_dev = dir.join("bad_dev");
+    fs::create_dir_all(&bad_dev).unwrap();
+    fs::write(
+        bad_dev.join("manifest.yml"),
+        "id: Bad\nversion: 1.0.0\nentry: plugin.wasm\n",
+    )
+    .unwrap();
+    fs::write(bad_dev.join("plugin.wasm"), b"x").unwrap();
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(&bad_dev)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("manifest"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 缺少参数：退出码 2。
+    let out = Command::new(bin())
+        .args(["plugin", "pack"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let out = Command::new(bin()).args(["plugin"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 最小可执行 WASM 插件：`atlas_on_event` 立即返回 0（原型 ABI v1）。
+fn minimal_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module (func (export "atlas_on_event") (param i64 i64) (result i32) i32.const 0))"#,
+    )
+    .expect("valid WAT")
+}
+
+/// 写日志的 WASM 插件：`atlas_on_load` 写 info `boot-ok`；`atlas_on_event` 写 warn `evt-ok`。
+fn logging_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "atlas" "log" (func $log (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "boot-ok")
+  (data (i32.const 8) "evt-ok")
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 0
+    i32.const 7
+    call $log
+    drop
+    i32.const 0)
+  (func (export "atlas_on_event") (param i64 i64) (result i32)
+    i32.const 1
+    i32.const 8
+    i32.const 6
+    call $log
+    drop
+    i32.const 0))"#,
+    )
+    .expect("valid WAT")
+}
+
+/// 在 `dir/plugins/<id>/` 写一个开发形态插件（wasmtime 执行器会真正实例化 `plugin.wasm`）。
+fn write_dev_plugin(dir: &PathBuf, id: &str, version: &str, deps: &[&str], payload: &[u8]) {
+    let plugin_dir = dir.join("plugins").join(id);
+    fs::create_dir_all(&plugin_dir).unwrap();
+    let mut yaml = format!(
+        "id: {id}\nversion: {version}\nentry: plugin.wasm\npermissions:\n  - event.listen\n  - command.register\n  - config.read\n  - config.write\n  - permission.read\n"
+    );
+    if deps.is_empty() {
+        yaml.push_str("dependencies: []\n");
+    } else {
+        yaml.push_str("dependencies:\n");
+        for dep in deps {
+            yaml.push_str(&format!("  - \"{dep}\"\n"));
+        }
+    }
+    fs::write(plugin_dir.join("manifest.yml"), yaml).unwrap();
+    fs::write(plugin_dir.join("plugin.wasm"), payload).unwrap();
+}
+
+#[test]
+fn plugin_lifecycle_commands_via_cmd_and_run() {
+    let dir = init_dir("plugin-life");
+    write_dev_plugin(&dir, "demo", "1.0.0", &[], &minimal_plugin_wasm());
+
+    // list：发现插件；每次 `cmd` 都是新进程，故为未加载状态。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "list"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(stdout.contains("demo (1.0.0) [未加载]"), "stdout={stdout}");
+    assert!(stdout.contains("文件：demo"), "stdout={stdout}");
+
+    // info：manifest 详情。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "info", "demo"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(stdout.contains("插件 ID：demo"), "stdout={stdout}");
+    assert!(stdout.contains("版本：1.0.0"), "stdout={stdout}");
+    assert!(stdout.contains("状态：未加载"), "stdout={stdout}");
+
+    // reloadall：校验并登记全部未禁用插件（占位执行器不执行 WASM）。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(
+        stdout.contains("已加载插件 `demo` (1.0.0)"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("插件同步完成"), "stdout={stdout}");
+
+    // disable：文件改名 `.disabled`；list 显示已禁用。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "disable", "demo"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(stdout.contains("已禁用插件 `demo`"), "stdout={stdout}");
+    assert!(dir.join("plugins").join("demo.disabled").is_dir());
+    assert!(!dir.join("plugins").join("demo").exists());
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "list"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("demo (1.0.0) [已禁用]"), "stdout={stdout}");
+
+    // enable：改名回启用并加载。
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "enable", "demo.disabled"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(
+        stdout.contains("已启用并加载插件 `demo` (1.0.0)"),
+        "stdout={stdout}"
+    );
+    assert!(dir.join("plugins").join("demo").is_dir());
+    let _ = fs::remove_dir_all(&dir);
+
+    // `run`：启动时加载插件；控制台 `status`/`plugin list`/`plugin reload` 走插件宿主。
+    let run_dir = temp_dir("plugin-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(&run_dir, "demo", "1.0.0", &[], &minimal_plugin_wasm());
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+    let out = spawn_run_with_stdin(
+        &run_dir,
+        "!!atlas status\n!!atlas plugin list\n!!atlas plugin reload demo\n!!atlas server stop\n!!atlas server exit\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("已加载插件 `demo` (1.0.0)"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("已加载插件：1（已安装 1）"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("demo (1.0.0) [已加载]"), "stdout={stdout}");
+    assert!(
+        stdout.contains("已重载插件 `demo` (1.0.0)"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn plugin_host_receives_bus_events_during_run() {
+    let dir = init_dir("plugin-events");
+    write_dev_plugin(&dir, "demo", "1.0.0", &[], &minimal_plugin_wasm());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // 等待假服务端启动并输出日志，让内置事件经总线转发给已加载插件。
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all(
+            "!!atlas plugin info demo\n!!atlas server stop\n!!atlas server exit\n".as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("已加载插件 `demo` (1.0.0)"),
+        "stdout={stdout}"
+    );
+    // 事件经事件总线转发给插件：`mcdr.server_start` + 假服务端输出产生的 general_info 至少各一次。
+    let delivered: usize = stdout
+        .lines()
+        .find_map(|line| line.split("已分发事件：").nth(1))
+        .and_then(|rest| rest.trim().parse().ok())
+        .unwrap_or_else(|| panic!("缺少已分发事件行：{stdout}"));
+    assert!(delivered >= 2, "delivered={delivered}\nstdout={stdout}");
+    assert!(stdout.contains("mcdr.server_start"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 命令插件：`atlas_on_load` 注册 `ping`（level 0）与 `adm`（level 3）；`atlas_on_command` 回复 `cmd-ok`。
+fn command_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "atlas" "register_command" (func $register (param i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "reply" (func $reply (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "ping")
+  (data (i32.const 8) "reply pong")
+  (data (i32.const 24) "adm")
+  (data (i32.const 32) "admin command")
+  (data (i32.const 48) "cmd-ok")
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 4
+    i32.const 8
+    i32.const 10
+    i32.const 0
+    call $register
+    drop
+    i32.const 24
+    i32.const 3
+    i32.const 32
+    i32.const 13
+    i32.const 3
+    call $register
+    drop
+    i32.const 0)
+  (func (export "atlas_on_command") (param i64 i64 i32 i64) (result i32)
+    i32.const 48
+    i32.const 6
+    call $reply
+    drop
+    i32.const 0))"#,
+    )
+    .expect("valid WAT")
+}
+
+/// 配置插件：`atlas_on_load` 读写本插件配置（`config/cfg/config.yml`），以日志回显结果。
+fn config_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "atlas" "config_get" (func $config_get (param i32 i32 i32 i32) (result i32)))
+  (import "atlas" "config_set" (func $config_set (param i32 i32 i32 i32) (result i32)))
+  (import "atlas" "log" (func $log (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "boot")
+  (data (i32.const 8) "yes")
+  (data (i32.const 16) "nested.host")
+  (data (i32.const 32) "example.org")
+  (data (i32.const 48) "missing")
+  (data (i32.const 60) "bad..key")
+  (data (i32.const 72) "missing-ok")
+  (data (i32.const 88) "short-ok")
+  (data (i32.const 100) "badkey-ok")
+  (data (i32.const 112) "set-ok")
+  (func $log_if_eq (param $actual i32) (param $expected i32) (param $ptr i32) (param $len i32)
+    local.get $actual
+    local.get $expected
+    i32.eq
+    if
+      i32.const 0
+      local.get $ptr
+      local.get $len
+      call $log
+      drop
+    end)
+  (func (export "atlas_on_event") (param i64 i64) (result i32)
+    i32.const 0)
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 4
+    i32.const 8
+    i32.const 3
+    call $config_set
+    i32.const 0
+    i32.const 112
+    i32.const 6
+    call $log_if_eq
+    i32.const 0
+    i32.const 4
+    i32.const 128
+    i32.const 16
+    call $config_get
+    i32.const 3
+    i32.const 128
+    i32.const 3
+    call $log_if_eq
+    i32.const 16
+    i32.const 11
+    i32.const 32
+    i32.const 11
+    call $config_set
+    drop
+    i32.const 16
+    i32.const 11
+    i32.const 160
+    i32.const 32
+    call $config_get
+    i32.const 11
+    i32.const 160
+    i32.const 11
+    call $log_if_eq
+    i32.const 48
+    i32.const 7
+    i32.const 128
+    i32.const 16
+    call $config_get
+    i32.const -1
+    i32.const 72
+    i32.const 10
+    call $log_if_eq
+    i32.const 0
+    i32.const 4
+    i32.const 128
+    i32.const 1
+    call $config_get
+    i32.const 3
+    i32.const 88
+    i32.const 8
+    call $log_if_eq
+    i32.const 60
+    i32.const 8
+    i32.const 8
+    i32.const 3
+    call $config_set
+    i32.const -2
+    i32.const 100
+    i32.const 9
+    call $log_if_eq
+    i32.const 0))"#,
+    )
+    .expect("valid WAT")
+}
+
+/// 权限查询命令插件：`atlas_on_command` 查询 Alice 的等级：admin(3) 回复 `admin-yes`，否则 `guest-yes`。
+fn permission_command_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "atlas" "permission_level" (func $permission_level (param i32 i32) (result i32)))
+  (import "atlas" "register_command" (func $register_command (param i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "reply" (func $reply (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "who")
+  (data (i32.const 8) "whoami")
+  (data (i32.const 16) "Alice")
+  (data (i32.const 24) "admin-yes")
+  (data (i32.const 36) "guest-yes")
+  (func (export "atlas_on_event") (param i64 i64) (result i32)
+    i32.const 0)
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 3
+    i32.const 8
+    i32.const 6
+    i32.const 0
+    call $register_command
+    drop
+    i32.const 0)
+  (func (export "atlas_on_command") (param i64 i64 i32 i64) (result i32)
+    i32.const 16
+    i32.const 5
+    call $permission_level
+    i32.const 3
+    i32.eq
+    if
+      i32.const 24
+      i32.const 9
+      call $reply
+      drop
+    else
+      i32.const 36
+      i32.const 9
+      call $reply
+      drop
+    end
+    i32.const 0))"#,
+    )
+    .expect("valid WAT")
+}
+
+/// 载荷为 `none`（`mcdr.server_start` 等无载荷事件）时 trap 的插件。
+fn trap_on_none_wasm() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+  (import "atlas" "handle_len" (func $handle_len (param i64) (result i32)))
+  (func (export "atlas_on_event") (param $name i64) (param $payload i64) (result i32)
+    local.get $payload
+    call $handle_len
+    i32.const 4
+    i32.eq
+    if
+      unreachable
+    end
+    i32.const 0))"#,
+    )
+    .expect("valid WAT")
+}
+
+#[test]
+fn plugin_event_failure_is_reported_and_queryable_in_run() {
+    let dir = init_dir("plugin-fail");
+    write_dev_plugin(&dir, "demo", "1.0.0", &[], &trap_on_none_wasm());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // 启动事件 `mcdr.server_start`（载荷 none）会触发插件 trap；之后假服务端日志的
+    // general_info 事件成功，使连续失败清零。等待这些事件完成后再查询与停止。
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all(
+            "!!atlas plugin info demo\n!!atlas server stop\n!!atlas server exit\n".as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 事件失败被主循环增量打印（`[plugin]`），含 trap 类型。
+    assert!(
+        stdout.contains("[plugin] 插件 `demo` [event] 事件 `mcdr.server_start`"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("trap"), "stdout={stdout}");
+    assert!(stdout.contains("Unreachable"), "stdout={stdout}");
+    // `plugin info` 可查询失败记录/最近错误/连续失败（成功回调后清零，插件保持已加载）。
+    assert!(stdout.contains("状态：已加载"), "stdout={stdout}");
+    assert!(stdout.contains("失败记录：1"), "stdout={stdout}");
+    assert!(stdout.contains("最近错误：[event]"), "stdout={stdout}");
+    assert!(stdout.contains("连续失败：0"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_sign_validate_and_signature_policy() {
+    let dir = init_dir("plugin-sign");
+    write_dev_plugin(&dir, "demo", "1.0.0", &[], &minimal_plugin_wasm());
+    let key_path = dir.join("signing.key");
+    fs::write(
+        &key_path,
+        format!("atlas-node-key-v1\n{}\n", "33".repeat(32)),
+    )
+    .unwrap();
+    let signed_atlas = dir.join("signed.atlas");
+
+    // 签发：输出 public_key 与信任根条目；产物为 ATLASP02。
+    let out = Command::new(bin())
+        .args(["plugin", "sign"])
+        .arg(dir.join("plugins").join("demo"))
+        .args(["--key"])
+        .arg(&key_path)
+        .args(["--output"])
+        .arg(&signed_atlas)
+        .args(["--expires-at", "0"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("signed:"), "stdout={stdout}");
+    let public_key = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("public_key: "))
+        .expect("public_key line")
+        .trim()
+        .to_owned();
+    assert_eq!(public_key.len(), 64, "public_key={public_key}");
+    assert!(
+        stdout.contains(&format!("trust entry: trusted {public_key}")),
+        "stdout={stdout}"
+    );
+    assert_eq!(&fs::read(&signed_atlas).unwrap()[..8], b"ATLASP02");
+
+    // 信任根文件。
+    let trust_path = dir.join("trust.txt");
+    fs::write(&trust_path, format!("# test trust\ntrusted {public_key}\n")).unwrap();
+
+    // validate：受信任 + enforce → 通过。
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(&signed_atlas)
+        .args(["--trust"])
+        .arg(&trust_path)
+        .args(["--policy", "enforce"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("valid:"), "stdout={stdout}");
+    assert!(stdout.contains("signature: trusted"), "stdout={stdout}");
+    assert!(stdout.contains("[policy=enforce]"), "stdout={stdout}");
+    assert!(!stdout.contains("signature warning"), "stdout={stdout}");
+
+    // enforce 但不受信任 → 失败。
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(&signed_atlas)
+        .args(["--policy", "enforce"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("签名校验未通过") && stderr.contains("不受信任"),
+        "stderr={stderr}"
+    );
+
+    // 未签名开发目录 + enforce → 失败（未签名）。
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(dir.join("plugins").join("demo"))
+        .args(["--trust"])
+        .arg(&trust_path)
+        .args(["--policy", "enforce"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("签名校验未通过") && stderr.contains("未签名"),
+        "stderr={stderr}"
+    );
+
+    // 默认策略 warn：未签名目录通过但告警。
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(dir.join("plugins").join("demo"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(stdout.contains("signature: unsigned"), "stdout={stdout}");
+    assert!(stdout.contains("signature warning:"), "stdout={stdout}");
+    assert!(stdout.contains("未签名"), "stdout={stdout}");
+
+    // off：不校验、无告警。
+    let out = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(&signed_atlas)
+        .args(["--policy", "off"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(!stdout.contains("signature warning"), "stdout={stdout}");
+
+    // cmd：受信任签名 + enforce → 加载成功且无告警。
+    let signed_dir = temp_dir("plugin-sign-cmd");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&signed_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fs::copy(&signed_atlas, signed_dir.join("plugins").join("demo.atlas")).unwrap();
+    let out = Command::new(bin())
+        .args(["cmd", "--dir"])
+        .arg(&signed_dir)
+        .args(["--signature-policy", "enforce", "--trust"])
+        .arg(&trust_path)
+        .args(["!!atlas", "plugin", "reloadall"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("已加载插件 `demo` (1.0.0)"),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("警告"), "stdout={stdout}");
+
+    // cmd：未签名插件 + enforce → 退出 1，明确提示未签名。
+    let unsigned_dir = temp_dir("plugin-sign-unsigned");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&unsigned_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(
+        &unsigned_dir,
+        "unsigned",
+        "1.0.0",
+        &[],
+        &minimal_plugin_wasm(),
+    );
+    let out = Command::new(bin())
+        .args(["cmd", "--dir"])
+        .arg(&unsigned_dir)
+        .args(["--signature-policy", "enforce", "--trust"])
+        .arg(&trust_path)
+        .args(["!!atlas", "plugin", "reloadall"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("签名校验未通过") && stdout.contains("未签名"),
+        "stdout={stdout}"
+    );
+
+    // cmd 默认 warn：未签名插件可加载但输出告警。
+    let out = Command::new(bin())
+        .args(["cmd", "--dir"])
+        .arg(&unsigned_dir)
+        .args(["!!atlas", "plugin", "reloadall"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(
+        stdout.contains("警告：插件 `unsigned` 未签名（策略 warn，仍加载）"),
+        "stdout={stdout}"
+    );
+
+    // run：受信任签名 + enforce → 启动加载成功、无告警。
+    let run_dir = temp_dir("plugin-sign-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fs::copy(&signed_atlas, run_dir.join("plugins").join("demo.atlas")).unwrap();
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+    // 显式 enforce + 信任根运行（默认 warn 下未签名插件才会告警）。
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .args(["--signature-policy", "enforce", "--trust"])
+        .arg(&trust_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    {
+        let mut stdin = child.stdin.take().expect("stdin piped");
+        stdin
+            .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("已加载插件 `demo` (1.0.0)"),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("警告：插件"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&signed_dir);
+    let _ = fs::remove_dir_all(&unsigned_dir);
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn run_with_link_reports_plugin_failures_as_node_error_events() {
+    let mock = spawn_cli_mock(true);
+    let state = Arc::clone(&mock.state);
+    let dir = temp_dir("link-node-error");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(&dir, "demo", "1.0.0", &[], &trap_on_none_wasm());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // 启动事件 `mcdr.server_start`（载荷 none）触发插件 trap → 宿主记录失败 → 主循环经链路
+    // 上报 `node.error@v1`；等待会话建立、事件入 outbox 并送达模块后停止。
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("[plugin] 插件 `demo` [event]"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+
+    let s = state.lock().unwrap();
+    assert_eq!(
+        s.gate_events,
+        vec![
+            "mcdr.server_start_pre".to_owned(),
+            "mcdr.server_stop".to_owned(),
+            "mcdr.mcdr_stop".to_owned()
+        ]
+    );
+    // 外发数据项只允许已定义子类：`node.error@v1`、`node.status@v1`、`log.entry@v1`、`node.result@v1`
+    // 与 `gate.decided@v1`；内置 `mcdr.*` 总线事件不得作为节点外发事件上报（FR-XS-08 / 架构 §7.1）。
+    assert!(
+        s.event_types.iter().any(|t| t == "node.error@v1"),
+        "event_types={:?}",
+        s.event_types
+    );
+    assert!(
+        s.event_types.iter().all(|t| matches!(
+            t.as_str(),
+            "node.error@v1"
+                | "node.status@v1"
+                | "node.result@v1"
+                | "log.entry@v1"
+                | "gate.decided@v1"
+                | "perm.written@v1"
+                | "perm.applied@v1"
+                | "perm.load_failed@v1"
+                | "query.answer@v1"
+        )),
+        "event_types={:?}",
+        s.event_types
+    );
+    assert!(
+        !s.event_types.iter().any(|t| t.starts_with("mcdr.")),
+        "内置事件不应外发：{:?}",
+        s.event_types
+    );
+    let envelope = s
+        .envelopes
+        .iter()
+        .find(|envelope| envelope.event_type == "node.error@v1")
+        .expect("应为 node.error@v1 事件信封");
+    assert_eq!(envelope.droppability, "P0");
+    assert_eq!(envelope.severity, "error");
+    assert_eq!(envelope.source.node_id.as_deref(), Some("node-1"));
+    assert_eq!(envelope.source.host_id.as_deref(), Some("host-a"));
+    assert_eq!(envelope.source.component.as_deref(), Some("plugin:demo"));
+    assert_eq!(envelope.event_id.len(), 26);
+    assert!(
+        envelope.idempotency_key.contains(&envelope.event_id),
+        "idempotency_key={}",
+        envelope.idempotency_key
+    );
+    assert!(envelope.ts_event > 0);
+    assert!(envelope.ts_received.is_none());
+    assert!(envelope.seq.is_none());
+    let payload = &envelope.payload;
+    assert_eq!(
+        payload.get("error_code").and_then(|value| value.as_text()),
+        Some("NP.node.plugin_event_failed")
+    );
+    let summary = payload
+        .get("summary")
+        .and_then(|value| value.as_text())
+        .unwrap_or("");
+    assert!(
+        summary.contains("插件 `demo`") && summary.contains("mcdr.server_start"),
+        "summary={summary}"
+    );
+    assert_eq!(
+        payload.get("plugin_id").and_then(|value| value.as_text()),
+        Some("demo")
+    );
+    assert_eq!(
+        payload.get("stage").and_then(|value| value.as_text()),
+        Some("event")
+    );
+    let detail = payload
+        .get("detail")
+        .and_then(|value| value.as_text())
+        .unwrap_or("");
+    assert!(
+        detail.contains("trap") || detail.contains("Unreachable"),
+        "detail={detail}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_logs_are_printed_in_cmd_and_run() {
+    // cmd：加载插件时 `atlas_on_load` 写的日志经 `[plugin:<id>]` 输出。
+    let dir = init_dir("plugin-logs-cmd");
+    write_dev_plugin(&dir, "demo", "1.0.0", &[], &logging_plugin_wasm());
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(
+        stdout.contains("已加载插件 `demo` (1.0.0)"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("[plugin:demo] boot-ok"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+
+    // run：启动加载日志 + 每个事件的日志（warn 级别带 `:warn` 后缀）。
+    let run_dir = temp_dir("plugin-logs-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(&run_dir, "demo", "1.0.0", &[], &logging_plugin_wasm());
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all(
+            "!!atlas plugin info demo\n!!atlas server stop\n!!atlas server exit\n".as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("[plugin:demo] boot-ok"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[plugin:demo:warn] evt-ok"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("状态：已加载"), "stdout={stdout}");
+    assert!(stdout.contains("已分发事件："), "stdout={stdout}");
+    assert!(!stdout.contains("已分发事件：0"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn plugin_commands_dispatch_and_help_in_run() {
+    let run_dir = temp_dir("plugin-cmd-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(&run_dir, "demo", "1.0.0", &[], &command_plugin_wasm());
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // 控制台命令（console=owner=4）与游戏内命令（Alice/Bob 默认 user=1）：
+    // 插件命令 `!!ping` 需 guest(0) 两处均允许；`!!adm` 需 admin(3)，Bob 被拒；`!!help` 列出完整触发词；
+    // `!!atlas ping` 不得执行插件 `!!ping`（按内置未知子命令处理）。
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all(
+            "!!ping\n!!adm\n!!help\n!!atlas ping\nprintln <Alice> !!ping\nprintln <Bob> !!adm\n"
+                .as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 控制台 `!!ping` / `!!adm` → 插件回复行经内置命令层加 `[MCDR] ` 前缀。
+    assert!(stdout.contains("[MCDR] cmd-ok"), "stdout={stdout}");
+    // `!!atlas ping` 不执行插件 `!!ping`：按内置未知子命令提示。
+    assert!(stdout.contains("未知子命令或参数：ping"), "stdout={stdout}");
+    // 游戏内：Alice ping 允许，经 `tell` 回复。
+    assert!(
+        stdout.contains("echo tell Alice [MCDR] cmd-ok"),
+        "stdout={stdout}"
+    );
+    // 游戏内：Bob adm 权限不足（user=1 < admin=3），经 `tell` 回复且不执行回调。
+    assert!(stdout.contains("echo tell Bob [MCDR]"), "stdout={stdout}");
+    assert!(stdout.contains("admin (3)"), "stdout={stdout}");
+    assert!(
+        !stdout.contains("echo tell Bob [MCDR] cmd-ok"),
+        "Bob 不应拿到命令回复：stdout={stdout}"
+    );
+    // `!!help` 列出插件注册的命令：完整触发词、描述、所需等级与所属插件。
+    assert!(stdout.contains("!!ping：reply pong"), "stdout={stdout}");
+    assert!(stdout.contains("!!adm：admin command"), "stdout={stdout}");
+    assert!(stdout.contains("需要 guest (0)"), "stdout={stdout}");
+    assert!(stdout.contains("需要 admin (3)"), "stdout={stdout}");
+    assert!(stdout.contains("插件 `demo`"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn plugin_config_api_persists_in_run() {
+    let run_dir = temp_dir("plugin-config-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(&run_dir, "cfg", "1.0.0", &[], &config_plugin_wasm());
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all(b"!!atlas server stop\n!!atlas server exit\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 插件日志回显：写入成功、读取成功、点分键、缺失键(-1)、短缓冲(返回长度而不写入)、非法键(-2)。
+    for marker in [
+        "[plugin:cfg] set-ok",
+        "[plugin:cfg] yes",
+        "[plugin:cfg] example.org",
+        "[plugin:cfg] missing-ok",
+        "[plugin:cfg] short-ok",
+        "[plugin:cfg] badkey-ok",
+    ] {
+        assert!(stdout.contains(marker), "missing {marker}: stdout={stdout}");
+    }
+    // 配置落盘到 `config/cfg/config.yml`（MCDR 原位插件数据目录下的 `config.yml`）。
+    let config_path = run_dir.join("config").join("cfg").join("config.yml");
+    let text = fs::read_to_string(&config_path).expect("config file written");
+    let config = atlas_core::config::Config::parse(&text).unwrap();
+    assert_eq!(config.get_str("boot"), Some("yes"), "text={text}");
+    assert_eq!(
+        config.get_str("nested.host"),
+        Some("example.org"),
+        "text={text}"
+    );
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn plugin_permission_snapshot_syncs_in_run() {
+    let run_dir = temp_dir("plugin-perm-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fs::write(
+        run_dir.join("permission.yml"),
+        "default_level: user\nowner: []\nadmin: [Alice]\nhelper: []\nuser: []\nguest: []\n",
+    )
+    .unwrap();
+    write_dev_plugin(
+        &run_dir,
+        "who",
+        "1.0.0",
+        &[],
+        &permission_command_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    // 初始 Alice=admin → 插件查询到 admin(3)。
+    stdin.write_all(b"!!who\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(900));
+    // 控制台修改权限 → 主循环把新快照同步给插件（无需重载插件）。
+    stdin
+        .write_all(b"!!atlas permission set Alice guest\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(900));
+    stdin.write_all(b"!!who\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(900));
+    stdin
+        .write_all(b"!!atlas server stop\n!!atlas server exit\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    assert!(stdout.contains("[MCDR] admin-yes"), "stdout={stdout}");
+    assert!(stdout.contains("[MCDR] guest-yes"), "stdout={stdout}");
+    let admin_at = stdout.find("[MCDR] admin-yes").unwrap();
+    let guest_at = stdout.find("[MCDR] guest-yes").unwrap();
+    assert!(
+        admin_at < guest_at,
+        "先查 admin 再查 guest：stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("已设置 Alice 的权限等级为 guest (0)"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn run_with_link_reports_status_logs_and_console_command_result() {
+    let mock = spawn_cli_mock(true);
+    mock.state.lock().unwrap().inject_events = vec![(
+        "console.command@v1".to_owned(),
+        Cbor::map([("command", Cbor::text("say hi"))]),
+    )];
+    let state = Arc::clone(&mock.state);
+    let dir = temp_dir("link-reporting");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(&dir, "demo", "1.0.0", &[], &logging_plugin_wasm());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nlog_report:\n  enabled: true\n  max_line_bytes: 4096\n  max_queue: 100\n  rate_per_second: 1000\n  privacy_filter: false\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // 等待会话建立、模块下发 console.command@v1（`say hi`）、节点执行并上报、日志上报与状态变更送达。
+    thread::sleep(Duration::from_millis(3200));
+    stdin
+        .write_all(b"!!atlas server stop\n!!atlas server exit\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("[link] node status -> online"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("[log-report]"),
+        "应输出日志上报统计：stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 模块下发控制台命令：say hi"),
+        "stdout={stdout}"
+    );
+
+    let s = state.lock().unwrap();
+    // 外发类型仅限已定义子类，且不含内置 `mcdr.*` 总线事件。
+    assert!(
+        s.event_types.iter().all(|t| matches!(
+            t.as_str(),
+            "node.error@v1"
+                | "node.status@v1"
+                | "node.result@v1"
+                | "log.entry@v1"
+                | "gate.decided@v1"
+                | "perm.written@v1"
+                | "perm.applied@v1"
+                | "perm.load_failed@v1"
+                | "query.answer@v1"
+        )),
+        "event_types={:?}",
+        s.event_types
+    );
+    assert!(!s.event_types.iter().any(|t| t.starts_with("mcdr.")));
+
+    // node.status@v1：上线通知 + 状态字段快照。
+    let status = s
+        .envelopes
+        .iter()
+        .find(|envelope| {
+            envelope.event_type == "node.status@v1"
+                && envelope.payload.get("state").and_then(Cbor::as_text) == Some("online")
+        })
+        .expect("应收到 node.status@v1(online)");
+    assert_eq!(status.droppability, "P0");
+    assert_eq!(status.source.node_id.as_deref(), Some("node-1"));
+    assert_eq!(status.source.host_id.as_deref(), Some("host-a"));
+    assert_eq!(status.source.component.as_deref(), Some("node"));
+    assert!(
+        status
+            .payload
+            .get("node_pid")
+            .and_then(Cbor::as_u64)
+            .unwrap_or(0)
+            > 0,
+        "node_pid 应为正数"
+    );
+    assert!(status
+        .payload
+        .get("server_running")
+        .and_then(Cbor::as_bool)
+        .is_some());
+    assert_eq!(
+        status.payload.get("plugins_loaded").and_then(Cbor::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        status
+            .payload
+            .get("plugins_installed")
+            .and_then(Cbor::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        status.payload.get("version").and_then(Cbor::as_text),
+        Some("0.1.0")
+    );
+    assert!(
+        status
+            .payload
+            .get("summary")
+            .and_then(Cbor::as_text)
+            .unwrap_or("")
+            .contains("节点在线"),
+        "summary={:?}",
+        status.payload.get("summary")
+    );
+
+    // node.result@v1：模块下发控制台命令的执行结果（P0，related_event_id 关联下行事件）。
+    let injected_id = s
+        .injected
+        .iter()
+        .find(|(event_type, _)| event_type == "console.command@v1")
+        .map(|(_, event_id)| event_id.clone())
+        .expect("mock 已下发 console.command@v1");
+    let result = s
+        .envelopes
+        .iter()
+        .find(|envelope| envelope.event_type == "node.result@v1")
+        .expect("应收到 node.result@v1");
+    assert_eq!(result.droppability, "P0");
+    assert_eq!(result.source.component.as_deref(), Some("console"));
+    assert_eq!(
+        result
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text),
+        Some(injected_id.as_str())
+    );
+    assert_eq!(
+        result.payload.get("result").and_then(Cbor::as_text),
+        Some("success")
+    );
+    assert!(
+        result
+            .payload
+            .get("summary")
+            .and_then(Cbor::as_text)
+            .unwrap_or("")
+            .contains("say hi"),
+        "summary={:?}",
+        result.payload.get("summary")
+    );
+    assert!(result.payload.get("failure_reason").is_none());
+
+    // log.entry@v1：服务端原始行 / 插件日志 / 节点输出；P1；字段齐备。
+    let logs: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "log.entry@v1")
+        .collect();
+    assert!(!logs.is_empty(), "应收到 log.entry@v1");
+    assert!(logs.iter().all(|entry| entry.droppability == "P1"));
+    let server_logs: Vec<&&EventEnvelope> = logs
+        .iter()
+        .filter(|entry| entry.source.component.as_deref() == Some("server"))
+        .collect();
+    assert!(!server_logs.is_empty(), "应有服务端日志条目");
+    let started = server_logs
+        .iter()
+        .find(|entry| {
+            entry
+                .payload
+                .get("raw_line")
+                .and_then(Cbor::as_text)
+                .unwrap_or("")
+                .contains("Fake server started")
+        })
+        .expect("应包含假服务端启动行");
+    assert_eq!(
+        started.payload.get("thread").and_then(Cbor::as_text),
+        Some("Server thread")
+    );
+    assert_eq!(
+        started.payload.get("log_format").and_then(Cbor::as_text),
+        Some("vanilla")
+    );
+    assert_eq!(
+        started.payload.get("truncated").and_then(Cbor::as_bool),
+        Some(false)
+    );
+    assert!(
+        server_logs.iter().any(|entry| {
+            entry
+                .payload
+                .get("raw_line")
+                .and_then(Cbor::as_text)
+                .unwrap_or("")
+                .contains("echo say hi")
+        }),
+        "模块下发命令应写入服务端 stdin 并在日志中出现 echo say hi"
+    );
+
+    let plugin_logs: Vec<&&EventEnvelope> = logs
+        .iter()
+        .filter(|entry| entry.source.component.as_deref() == Some("plugin:demo"))
+        .collect();
+    assert!(
+        plugin_logs.iter().any(|entry| {
+            entry.payload.get("raw_line").and_then(Cbor::as_text) == Some("boot-ok")
+                && entry.severity == "info"
+        }),
+        "应有插件 on_load 日志 boot-ok"
+    );
+    assert!(
+        plugin_logs.iter().any(|entry| {
+            entry.payload.get("raw_line").and_then(Cbor::as_text) == Some("evt-ok")
+                && entry.severity == "warn"
+        }),
+        "应有插件事件 warn 日志 evt-ok"
+    );
+    let node_logs: Vec<&&EventEnvelope> = logs
+        .iter()
+        .filter(|entry| entry.source.component.as_deref() == Some("node"))
+        .collect();
+    assert!(
+        node_logs.iter().any(|entry| {
+            entry
+                .payload
+                .get("raw_line")
+                .and_then(Cbor::as_text)
+                .unwrap_or("")
+                .contains("[MCDR] 服务端已启动")
+        }),
+        "应有节点自身输出日志"
+    );
+    // 心跳状态载荷（FR-MGR-02 原型）：首跳随会话建立立即发送，携带状态快照与日志累计计数。
+    let heartbeat = s.heartbeats.first().expect("应收到带状态载荷的心跳帧");
+    assert!(
+        heartbeat
+            .get("node_pid")
+            .and_then(Cbor::as_u64)
+            .unwrap_or(0)
+            > 0,
+        "heartbeat={heartbeat:?}"
+    );
+    assert!(
+        heartbeat
+            .get("server_running")
+            .and_then(Cbor::as_bool)
+            .is_some(),
+        "heartbeat={heartbeat:?}"
+    );
+    assert_eq!(
+        heartbeat.get("plugins_loaded").and_then(Cbor::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        heartbeat.get("plugins_installed").and_then(Cbor::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        heartbeat.get("version").and_then(Cbor::as_text),
+        Some("0.1.0")
+    );
+    // 日志累计计数（丢弃计数上报）：首跳时尚无发送/丢弃/过滤/错误。
+    assert_eq!(heartbeat.get("log_dropped").and_then(Cbor::as_u64), Some(0));
+    assert_eq!(
+        heartbeat.get("log_filtered").and_then(Cbor::as_u64),
+        Some(0)
+    );
+    assert_eq!(heartbeat.get("log_errors").and_then(Cbor::as_u64), Some(0));
+    assert!(
+        heartbeat.get("log_sent").and_then(Cbor::as_u64).is_some(),
+        "heartbeat={heartbeat:?}"
+    );
+
+    // 日志批量帧：同一轮次多条日志合并为一个 BATCH 帧（仍按事件逐条 ACK、逐条记录）。
+    assert!(
+        s.batches >= 1,
+        "应至少收到一个日志批量帧（batches={}）",
+        s.batches
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_with_link_executes_server_control_reload_and_answers_queries() {
+    let mock = spawn_cli_mock(true);
+    mock.state.lock().unwrap().inject_events = vec![
+        (
+            "query.request@v1".to_owned(),
+            Cbor::map([("kind", Cbor::text("runtime"))]),
+        ),
+        (
+            "query.request@v1".to_owned(),
+            Cbor::map([("kind", Cbor::text("startup_config"))]),
+        ),
+        (
+            "query.request@v1".to_owned(),
+            Cbor::map([("kind", Cbor::text("plugins"))]),
+        ),
+        (
+            "query.request@v1".to_owned(),
+            Cbor::map([
+                ("kind", Cbor::text("plugin_config")),
+                ("plugin_id", Cbor::text("demo")),
+            ]),
+        ),
+        (
+            "query.request@v1".to_owned(),
+            Cbor::map([("kind", Cbor::text("players"))]),
+        ),
+        (
+            "query.request@v1".to_owned(),
+            Cbor::map([("kind", Cbor::text("bogus"))]),
+        ),
+        (
+            "console.reload@v1".to_owned(),
+            Cbor::map([("target", Cbor::text("config"))]),
+        ),
+        (
+            "console.server@v1".to_owned(),
+            Cbor::map([("action", Cbor::text("stop"))]),
+        ),
+    ];
+    let state = Arc::clone(&mock.state);
+    let dir = temp_dir("link-actions");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(&dir, "demo", "1.0.0", &[], &config_plugin_wasm());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nlog_report:\n  enabled: false\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // 等待模块下发查询/动作并执行；然后由 stdin 触发节点退出（服务端已被模块 stop）。
+    thread::sleep(Duration::from_millis(3200));
+    stdin.write_all(b"!!atlas server exit\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    assert!(stdout.contains("配置文件已重新加载"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+
+    let s = state.lock().unwrap();
+    let injected_id = |event_type: &str| -> String {
+        s.injected
+            .iter()
+            .find(|(kind, _)| kind == event_type)
+            .map(|(_, id)| id.clone())
+            .unwrap_or_else(|| panic!("未注入 {event_type}"))
+    };
+
+    // query.answer@v1：6 个查询（5 个成功 + 1 个未知类型失败）。
+    let answers: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "query.answer@v1")
+        .collect();
+    assert_eq!(answers.len(), 6, "answers={answers:?}");
+    assert!(answers.iter().all(|answer| {
+        answer.droppability == "P0"
+            && answer.source.component.as_deref() == Some("query")
+            && answer
+                .payload
+                .get("answered_at_ms")
+                .and_then(Cbor::as_u64)
+                .is_some()
+    }));
+    let answer_by_kind = |kind: &str| -> Vec<&&EventEnvelope> {
+        answers
+            .iter()
+            .filter(|answer| answer.payload.get("kind").and_then(Cbor::as_text) == Some(kind))
+            .collect()
+    };
+    // runtime：服务端运行中/插件计数/版本/进程号/在线玩家。
+    let runtime = answer_by_kind("runtime");
+    assert_eq!(runtime.len(), 1);
+    assert_eq!(
+        runtime[0].payload.get("ok").and_then(Cbor::as_bool),
+        Some(true)
+    );
+    let data = runtime[0].payload.get("data").expect("data");
+    assert_eq!(
+        data.get("server_running").and_then(Cbor::as_bool),
+        Some(true)
+    );
+    assert_eq!(data.get("plugins_loaded").and_then(Cbor::as_u64), Some(1));
+    assert_eq!(data.get("players_online").and_then(Cbor::as_u64), Some(0));
+    assert_eq!(data.get("version").and_then(Cbor::as_text), Some("0.1.0"));
+    assert_eq!(
+        runtime[0]
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text),
+        Some(injected_id("query.request@v1").as_str()),
+        "related_event_id 取首个 query.request 的 event_id（runtime 为第一条）"
+    );
+    // startup_config：启动命令/处理器/日志上报开关。
+    let startup = answer_by_kind("startup_config");
+    assert_eq!(startup.len(), 1);
+    let data = startup[0].payload.get("data").expect("data");
+    assert_eq!(data.get("handler").and_then(Cbor::as_text), Some("vanilla"));
+    assert!(data
+        .get("server_start_command")
+        .and_then(Cbor::as_text)
+        .unwrap_or("")
+        .contains("fake_server"));
+    assert_eq!(
+        data.get("log_report_enabled").and_then(Cbor::as_bool),
+        Some(false)
+    );
+    // plugins：列表含 demo（已加载）。
+    let plugins = answer_by_kind("plugins");
+    assert_eq!(plugins.len(), 1);
+    let data = plugins[0].payload.get("data").expect("data");
+    assert_eq!(data.get("plugins_loaded").and_then(Cbor::as_u64), Some(1));
+    let list = data
+        .get("plugins")
+        .and_then(Cbor::as_array)
+        .expect("plugins");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].get("id").and_then(Cbor::as_text), Some("demo"));
+    assert_eq!(list[0].get("state").and_then(Cbor::as_text), Some("已加载"));
+    // plugin_config：demo 的 config.yml（示例插件 on_load 写入 greeting）。
+    let plugin_config = answer_by_kind("plugin_config");
+    assert_eq!(plugin_config.len(), 1);
+    let data = plugin_config[0].payload.get("data").expect("data");
+    assert_eq!(data.get("plugin_id").and_then(Cbor::as_text), Some("demo"));
+    assert!(data
+        .get("yaml")
+        .and_then(Cbor::as_text)
+        .unwrap_or("")
+        .contains("boot"));
+    // players：空列表。
+    let players = answer_by_kind("players");
+    assert_eq!(players.len(), 1);
+    let data = players[0].payload.get("data").expect("data");
+    assert_eq!(data.get("players_online").and_then(Cbor::as_u64), Some(0));
+    // 未知类型：ok=false + failure_reason + error_code。
+    let unknown = answers
+        .iter()
+        .find(|answer| answer.payload.get("ok").and_then(Cbor::as_bool) == Some(false))
+        .expect("应有失败反馈");
+    assert_eq!(
+        unknown.payload.get("kind").and_then(Cbor::as_text),
+        Some("bogus")
+    );
+    assert!(
+        unknown
+            .payload
+            .get("failure_reason")
+            .and_then(Cbor::as_text)
+            .unwrap_or("")
+            .contains("未知查询类型"),
+        "answer={unknown:?}"
+    );
+    assert_eq!(
+        unknown.payload.get("error_code").and_then(Cbor::as_text),
+        Some("NP.bus.unknown_query_kind")
+    );
+
+    // node.result@v1：reload config 与 server stop 各一条，均成功且 related_event_id 对应下行事件。
+    let results: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "node.result@v1")
+        .collect();
+    assert_eq!(results.len(), 2, "results={results:?}");
+    assert!(results.iter().all(|result| {
+        result.droppability == "P0"
+            && result.payload.get("result").and_then(Cbor::as_text) == Some("success")
+    }));
+    assert!(results.iter().any(|result| {
+        result
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text)
+            == Some(injected_id("console.reload@v1").as_str())
+            && result
+                .payload
+                .get("summary")
+                .and_then(Cbor::as_text)
+                .unwrap_or("")
+                .contains("热重载：config")
+    }));
+    assert!(results.iter().any(|result| {
+        result
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text)
+            == Some(injected_id("console.server@v1").as_str())
+            && result
+                .payload
+                .get("summary")
+                .and_then(Cbor::as_text)
+                .unwrap_or("")
+                .contains("服务端控制：stop")
+    }));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_with_link_applies_permissions_and_reports_perm_lifecycle() {
+    let mock = spawn_cli_mock(true);
+    mock.state.lock().unwrap().inject_events = vec![(
+        "perm.apply@v1".to_owned(),
+        Cbor::map([
+            ("version", Cbor::text("v1")),
+            ("owner", Cbor::Array(vec![Cbor::text("Alice")])),
+            ("admin", Cbor::Array(Vec::new())),
+            ("helper", Cbor::Array(Vec::new())),
+            ("user", Cbor::Array(vec![Cbor::text("Bob")])),
+            ("guest", Cbor::Array(Vec::new())),
+        ]),
+    )];
+    let state = Arc::clone(&mock.state);
+    let dir = temp_dir("link-perm-apply");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // 手工维护的初始权限文件：default_level 与未知字段必须在派生写入后保留。
+    fs::write(
+        dir.join("permission.yml"),
+        "default_level: helper\n\
+         owner: []\n\
+         admin:\n\
+         \x20 - Original\n\
+         helper: []\n\
+         user: []\n\
+         guest: []\n\
+         custom_field: keep-me\n\
+         extra_list:\n\
+         \x20 - x\n",
+    )
+    .unwrap();
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nlog_report:\n  enabled: false\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // 等待权限下发落盘（不自动重载）→ 重载前查询（仍为旧等级）→ reload permission（生效）→ 退出。
+    thread::sleep(Duration::from_millis(2800));
+    stdin
+        .write_all(b"!!atlas permission query Alice\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(700));
+    stdin.write_all(b"!!atlas reload permission\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(700));
+    stdin
+        .write_all(b"!!atlas permission query Alice\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(700));
+    stdin
+        .write_all(b"!!atlas server stop\n!!atlas server exit\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("已收到权限下发（version=v1），已写入 permission.yml（待加载生效）"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 权限文件已重新加载"),
+        "stdout={stdout}"
+    );
+    // 下发后未自动重载：重载前查询仍为初始等级 helper；重载后为下发等级 owner。
+    let before = stdout
+        .find("[MCDR] Alice 的权限等级为 helper (2)")
+        .unwrap_or_else(|| panic!("重载前查询应为旧等级：stdout={stdout}"));
+    let after = stdout
+        .find("[MCDR] Alice 的权限等级为 owner (4)")
+        .unwrap_or_else(|| panic!("重载后查询应为新等级：stdout={stdout}"));
+    assert!(before < after, "重载前后顺序不对：stdout={stdout}");
+
+    // 派生文件：头部元数据 + 五列表 + 保留 default_level 与未知字段。
+    let permission = fs::read_to_string(dir.join("permission.yml")).unwrap();
+    assert!(
+        permission.contains("# atlas-derived: module"),
+        "{permission}"
+    );
+    assert!(permission.contains("# atlas-version: v1"), "{permission}");
+    assert!(
+        permission
+            .lines()
+            .any(|line| line.starts_with("# atlas-write-time: ")),
+        "{permission}"
+    );
+    assert!(permission.contains("default_level: helper"), "{permission}");
+    assert!(permission.contains("owner:\n  - Alice"), "{permission}");
+    // 五个等级列表由下发内容覆盖（初始 admin 列表中的 Original 被替换为空）。
+    assert!(permission.contains("admin: []"), "{permission}");
+    assert!(!permission.contains("Original"), "{permission}");
+    assert!(permission.contains("user:\n  - Bob"), "{permission}");
+    assert!(permission.contains("custom_field: keep-me"), "{permission}");
+    assert!(permission.contains("extra_list:\n  - x"), "{permission}");
+
+    let s = state.lock().unwrap();
+    let apply_id = s
+        .injected
+        .iter()
+        .find(|(event_type, _)| event_type == "perm.apply@v1")
+        .map(|(_, event_id)| event_id.clone())
+        .expect("应注入 perm.apply@v1");
+    // perm.written@v1：写入完成即回报（version/write_time/summary/related_event_id）。
+    let written: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "perm.written@v1")
+        .collect();
+    assert_eq!(written.len(), 1, "written={written:?}");
+    let written = written[0];
+    assert_eq!(written.droppability, "P0");
+    assert_eq!(written.source.component.as_deref(), Some("perm"));
+    assert_eq!(
+        written.payload.get("version").and_then(Cbor::as_text),
+        Some("v1")
+    );
+    let write_time = written
+        .payload
+        .get("write_time")
+        .and_then(Cbor::as_u64)
+        .expect("write_time");
+    assert!(write_time > 1_700_000_000, "write_time={write_time}");
+    assert_eq!(
+        written
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text),
+        Some(apply_id.as_str())
+    );
+    assert!(written.payload.get("effective_time").is_none());
+    assert!(written.payload.get("load_method").is_none());
+    assert!(written.payload.get("failure_reason").is_none());
+    assert!(written
+        .payload
+        .get("summary")
+        .and_then(Cbor::as_text)
+        .unwrap_or("")
+        .contains("permission.yml"));
+
+    // perm.applied@v1：reload 成功 → load_method=reload_command；write_time 与 written 一致。
+    let applied: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "perm.applied@v1")
+        .collect();
+    assert_eq!(applied.len(), 1, "applied={applied:?}");
+    let applied = applied[0];
+    assert_eq!(applied.droppability, "P0");
+    assert_eq!(applied.severity, "info");
+    assert_eq!(applied.source.component.as_deref(), Some("perm"));
+    assert_eq!(
+        applied.payload.get("version").and_then(Cbor::as_text),
+        Some("v1")
+    );
+    assert_eq!(
+        applied.payload.get("write_time").and_then(Cbor::as_u64),
+        Some(write_time)
+    );
+    assert_eq!(
+        applied.payload.get("load_method").and_then(Cbor::as_text),
+        Some("reload_command")
+    );
+    let effective_time = applied
+        .payload
+        .get("effective_time")
+        .and_then(Cbor::as_u64)
+        .expect("effective_time");
+    assert!(
+        effective_time >= write_time,
+        "effective_time={effective_time} write_time={write_time}"
+    );
+    assert!(applied.payload.get("failure_reason").is_none());
+    assert!(!s.event_types.iter().any(|t| t == "perm.load_failed@v1"));
+    assert!(!s.event_types.iter().any(|t| t == "node.error@v1"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_with_link_reports_perm_applied_on_restart_and_load_failed() {
+    let mock = spawn_cli_mock(true);
+    let state = Arc::clone(&mock.state);
+    let dir = temp_dir("link-perm-restart");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // 预置派生权限文件（模拟此前已下发版本 v7）：启动加载应回报 restart 生效。
+    fs::write(
+        dir.join("permission.yml"),
+        "# Atlas 派生权限文件（由模块下发；机器生成，请勿手工编辑）\n\
+         # atlas-derived: module\n\
+         # atlas-version: v7\n\
+         # atlas-write-time: 1700000000\n\
+         default_level: user\n\
+         owner:\n\
+         \x20 - Alice\n\
+         admin: []\n\
+         helper: []\n\
+         user: []\n\
+         guest: []\n",
+    )
+    .unwrap();
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nlog_report:\n  enabled: false\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2600));
+    // 破坏派生文件（保留头部版本 v8，正文非法）→ reload permission 应失败并回报 perm.load_failed@v1。
+    fs::write(
+        dir.join("permission.yml"),
+        "# atlas-derived: module\n\
+         # atlas-version: v8\n\
+         # atlas-write-time: 1700000100\n\
+         default_level: not-a-level\n",
+    )
+    .unwrap();
+    stdin.write_all(b"!!atlas reload permission\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(700));
+    stdin
+        .write_all(b"!!atlas server stop\n!!atlas server exit\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("[MCDR] 重载权限失败"), "stdout={stdout}");
+
+    let s = state.lock().unwrap();
+    // 启动加载派生文件 → perm.applied@v1(restart)；write_time 取文件头部落盘时刻，不用加载时刻代替。
+    let applied: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "perm.applied@v1")
+        .collect();
+    assert_eq!(applied.len(), 1, "applied={applied:?}");
+    let applied = applied[0];
+    assert_eq!(
+        applied.payload.get("version").and_then(Cbor::as_text),
+        Some("v7")
+    );
+    assert_eq!(
+        applied.payload.get("write_time").and_then(Cbor::as_u64),
+        Some(1_700_000_000)
+    );
+    assert_eq!(
+        applied.payload.get("load_method").and_then(Cbor::as_text),
+        Some("restart")
+    );
+    let effective_time = applied
+        .payload
+        .get("effective_time")
+        .and_then(Cbor::as_u64)
+        .expect("effective_time");
+    assert!(
+        effective_time > 1_700_000_000,
+        "effective_time={effective_time}"
+    );
+    assert!(!s.event_types.iter().any(|t| t == "perm.written@v1"));
+
+    // 重载失败 → perm.load_failed@v1（error；version/write_time 取自头部；带 load_method 与 failure_reason）。
+    let failed: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "perm.load_failed@v1")
+        .collect();
+    assert_eq!(failed.len(), 1, "failed={failed:?}");
+    let failed = failed[0];
+    assert_eq!(failed.droppability, "P0");
+    assert_eq!(failed.severity, "error");
+    assert_eq!(failed.source.component.as_deref(), Some("perm"));
+    assert_eq!(
+        failed.payload.get("version").and_then(Cbor::as_text),
+        Some("v8")
+    );
+    assert_eq!(
+        failed.payload.get("write_time").and_then(Cbor::as_u64),
+        Some(1_700_000_100)
+    );
+    assert_eq!(
+        failed.payload.get("load_method").and_then(Cbor::as_text),
+        Some("reload_command")
+    );
+    let reason = failed
+        .payload
+        .get("failure_reason")
+        .and_then(Cbor::as_text)
+        .expect("failure_reason");
+    assert!(!reason.is_empty(), "failure_reason 不应为空");
+    assert!(failed.payload.get("effective_time").is_none());
+    assert!(failed
+        .payload
+        .get("summary")
+        .and_then(Cbor::as_text)
+        .unwrap_or("")
+        .contains("权限加载失败"));
+    // 加载失败只报 perm.load_failed@v1，不另发 node.error@v1。
+    assert!(!s.event_types.iter().any(|t| t == "node.error@v1"));
+    // 未生效：无 v8 的 applied 回报。
+    assert!(!s.envelopes.iter().any(|envelope| {
+        envelope.event_type == "perm.applied@v1"
+            && envelope.payload.get("version").and_then(Cbor::as_text) == Some("v8")
+    }));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_writes_local_run_log_and_prunes_expired_files() {
+    let dir = temp_dir("local-log");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // `.atlas/node.yml`：节点侧日志保留（CAP-02 原型；独立于模块侧 `log.*`）。
+    fs::write(
+        dir.join(".atlas").join("node.yml"),
+        "node_logs:\n  enabled: true\n  retention_days: 7\n  max_storage_mb: 8\n  max_file_mb: 4\n",
+    )
+    .unwrap();
+    // 预置超期轮转文件（2000-01-01）应被清理。
+    fs::write(dir.join("logs").join("MCDR-2000-01-01.log"), "expired\n").unwrap();
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(1500));
+    stdin
+        .write_all(b"!!atlas server stop\n!!atlas server exit\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 本地运行日志：节点输出 + 服务端原始行均落 logs/MCDR.log。
+    let local =
+        fs::read_to_string(dir.join("logs").join("MCDR.log")).expect("应生成 logs/MCDR.log");
+    assert!(local.contains("[MCDR] 服务端已启动"), "local={local}");
+    assert!(local.contains("Fake server started"), "local={local}");
+    assert!(local.contains("[MCDR] 服务端已停止"), "local={local}");
+    // 超期轮转文件被删除。
+    assert!(!dir.join("logs").join("MCDR-2000-01-01.log").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_with_link_player_observe_event_bridge_and_failure_paths() {
+    let mock = spawn_cli_mock(true);
+    mock.state.lock().unwrap().inject_events = vec![
+        (
+            "event.bridge@v1".to_owned(),
+            Cbor::map([("message", Cbor::text("hello from node-2"))]),
+        ),
+        (
+            "player.observe@v1".to_owned(),
+            Cbor::map([
+                ("action", Cbor::text("uuid")),
+                ("player", Cbor::text("Alice")),
+            ]),
+        ),
+        (
+            "player.observe@v1".to_owned(),
+            Cbor::map([
+                ("action", Cbor::text("name")),
+                ("uuid", Cbor::text("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")),
+            ]),
+        ),
+        (
+            "player.observe@v1".to_owned(),
+            Cbor::map([("action", Cbor::text("list"))]),
+        ),
+        (
+            "player.observe@v1".to_owned(),
+            Cbor::map([
+                ("action", Cbor::text("uuid")),
+                ("player", Cbor::text("Nobody")),
+            ]),
+        ),
+        (
+            "player.observe@v1".to_owned(),
+            Cbor::map([("action", Cbor::text("bogus"))]),
+        ),
+        (
+            "console.server@v1".to_owned(),
+            Cbor::map([("action", Cbor::text("bogus"))]),
+        ),
+        (
+            "console.reload@v1".to_owned(),
+            Cbor::map([("target", Cbor::text("bogus"))]),
+        ),
+        (
+            "console.command@v1".to_owned(),
+            Cbor::map([("command", Cbor::text("   "))]),
+        ),
+    ];
+    let state = Arc::clone(&mock.state);
+    let dir = temp_dir("link-observe-bridge");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // 服务端 usercache.json（名称 ↔ UUID；服务端工作目录为节点目录）。
+    fs::write(
+        dir.join("usercache.json"),
+        r#"[
+  {"name": "Alice", "uuid": "11111111-2222-3333-4444-555555555555", "expiresOn": "2027-01-01 00:00:00 +0000"},
+  {"name": "Bob", "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "expiresOn": "2027-01-01 00:00:00 +0000"}
+]"#,
+    )
+    .unwrap();
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nworking_directory: .\nlog_report:\n  enabled: false\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(3000));
+    stdin
+        .write_all(b"!!atlas server stop\n!!atlas server exit\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+
+    // 跨服消息桥接：event.bridge@v1 → 本地事件 atlas.bridge_message（经总线分发给插件与 CLI 打印）。
+    assert!(
+        stdout.contains("[event] atlas.bridge_message | hello from node-2"),
+        "stdout={stdout}"
+    );
+    // 非法/未知动作的失败提示（不再静默丢弃）。
+    assert!(
+        stdout.contains("[MCDR] 模块下发服务端控制失败：未知的服务端控制动作 `bogus`"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 模块下发热重载失败：未知的热重载目标 `bogus`"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 模块下发控制台命令失败：控制台命令为空、超过 1024 字节或含换行"),
+        "stdout={stdout}"
+    );
+
+    let s = state.lock().unwrap();
+    let injected = |index: usize| -> (String, String) { s.injected[index].clone() };
+    // 注入顺序：0 bridge、1 uuid、2 name、3 list、4 nobody、5 bogus、6 server、7 reload、8 command。
+    assert_eq!(injected(0).0, "event.bridge@v1");
+
+    // 玩家观察：5 条 query.answer@v1（3 成功 + 2 失败）。
+    let answers: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "query.answer@v1")
+        .collect();
+    assert_eq!(answers.len(), 5, "answers={answers:?}");
+    assert!(answers.iter().all(|answer| {
+        answer.droppability == "P0"
+            && answer.source.component.as_deref() == Some("player")
+            && answer
+                .payload
+                .get("answered_at_ms")
+                .and_then(Cbor::as_u64)
+                .is_some()
+    }));
+    let by_kind = |kind: &str| -> Vec<&&EventEnvelope> {
+        answers
+            .iter()
+            .filter(|answer| answer.payload.get("kind").and_then(Cbor::as_text) == Some(kind))
+            .collect()
+    };
+    // uuid 查询：Alice → UUID；online=false（玩家未上线）。
+    let uuid_answers = by_kind("player_uuid");
+    let uuid_ok = uuid_answers
+        .iter()
+        .find(|answer| answer.payload.get("ok").and_then(Cbor::as_bool) == Some(true))
+        .expect("应有 player_uuid 成功反馈");
+    assert_eq!(
+        uuid_ok
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text),
+        Some(injected(1).1.as_str())
+    );
+    let data = uuid_ok.payload.get("data").expect("data");
+    assert_eq!(data.get("player").and_then(Cbor::as_text), Some("Alice"));
+    assert_eq!(
+        data.get("uuid").and_then(Cbor::as_text),
+        Some("11111111-2222-3333-4444-555555555555")
+    );
+    assert_eq!(data.get("online").and_then(Cbor::as_bool), Some(false));
+    // UUID → 名称（Bob）：大小写/连字符不敏感，返回规范记录。
+    let name_answers = by_kind("player_name");
+    assert_eq!(name_answers.len(), 1, "name={name_answers:?}");
+    let name_ok = name_answers[0];
+    assert_eq!(
+        name_ok.payload.get("ok").and_then(Cbor::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        name_ok
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text),
+        Some(injected(2).1.as_str())
+    );
+    let data = name_ok.payload.get("data").expect("data");
+    assert_eq!(data.get("player").and_then(Cbor::as_text), Some("Bob"));
+    assert_eq!(
+        data.get("uuid").and_then(Cbor::as_text),
+        Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    );
+    // 在线列表：当前无玩家在线；usercache 可用。
+    let list_answers = by_kind("player_list");
+    assert_eq!(list_answers.len(), 1);
+    assert_eq!(
+        list_answers[0].payload.get("ok").and_then(Cbor::as_bool),
+        Some(true)
+    );
+    let data = list_answers[0].payload.get("data").expect("data");
+    assert_eq!(data.get("players_online").and_then(Cbor::as_u64), Some(0));
+    assert_eq!(
+        data.get("usercache_available").and_then(Cbor::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        data.get("players")
+            .and_then(Cbor::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
+    // 未知玩家 → player_not_found；未知动作 → unknown_player_action。
+    let nobody = uuid_answers
+        .iter()
+        .find(|answer| answer.payload.get("ok").and_then(Cbor::as_bool) == Some(false))
+        .expect("应有 player_uuid 失败反馈");
+    assert_eq!(
+        nobody.payload.get("error_code").and_then(Cbor::as_text),
+        Some("NP.bus.player_not_found")
+    );
+    assert!(
+        nobody
+            .payload
+            .get("failure_reason")
+            .and_then(Cbor::as_text)
+            .unwrap_or("")
+            .contains("Nobody"),
+        "nobody={nobody:?}"
+    );
+    let bogus = by_kind("player_observe");
+    assert_eq!(bogus.len(), 1, "bogus={bogus:?}");
+    assert_eq!(
+        bogus[0].payload.get("ok").and_then(Cbor::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        bogus[0].payload.get("error_code").and_then(Cbor::as_text),
+        Some("NP.bus.unknown_player_action")
+    );
+    assert_eq!(
+        bogus[0]
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text),
+        Some(injected(5).1.as_str())
+    );
+
+    // node.result@v1：未知 action / 未知 target / 无效命令 各一条失败回报。
+    let results: Vec<&EventEnvelope> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "node.result@v1")
+        .collect();
+    assert_eq!(results.len(), 3, "results={results:?}");
+    assert!(results.iter().all(|result| {
+        result.droppability == "P0"
+            && result.payload.get("result").and_then(Cbor::as_text) == Some("failed")
+    }));
+    let result_for = |event_type: &str| -> &EventEnvelope {
+        let expected_id = s
+            .injected
+            .iter()
+            .find(|(kind, _)| kind == event_type)
+            .map(|(_, id)| id.as_str())
+            .unwrap_or_else(|| panic!("未注入 {event_type}"));
+        results
+            .iter()
+            .find(|result| {
+                result
+                    .payload
+                    .get("related_event_id")
+                    .and_then(Cbor::as_text)
+                    == Some(expected_id)
+            })
+            .unwrap_or_else(|| panic!("未找到 {event_type} 的 node.result：{results:?}"))
+    };
+    let server_result = result_for("console.server@v1");
+    assert_eq!(
+        server_result
+            .payload
+            .get("error_code")
+            .and_then(Cbor::as_text),
+        Some("NP.console.unknown_action")
+    );
+    assert!(server_result
+        .payload
+        .get("failure_reason")
+        .and_then(Cbor::as_text)
+        .unwrap_or("")
+        .contains("bogus"));
+    let reload_result = result_for("console.reload@v1");
+    assert_eq!(
+        reload_result
+            .payload
+            .get("error_code")
+            .and_then(Cbor::as_text),
+        Some("NP.console.unknown_reload_target")
+    );
+    let command_result = result_for("console.command@v1");
+    assert_eq!(
+        command_result
+            .payload
+            .get("error_code")
+            .and_then(Cbor::as_text),
+        Some("NP.console.invalid_command")
+    );
+    assert!(!s.event_types.iter().any(|t| t.starts_with("mcdr.")));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 前缀插件命令夹具（与 `crates/atlas-plugin/tests/fixtures/prefix_commands.wat` 共用）：
+/// 注册 `!!pb`、`!!here`、`@foo`、`@@bar` 并尝试保留命名空间 `!!atlas`/`!!help`/`!!mcdr`/`!!MCDRx`。
+fn prefix_command_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/prefix_commands.wat"
+    ))
+    .expect("valid prefix commands WAT")
+}
+
+#[test]
+fn run_custom_prefix_plugin_commands_and_help_in_run() {
+    let run_dir = temp_dir("prefix-cmd-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin(
+        &run_dir,
+        "prefixed",
+        "1.0.0",
+        &[],
+        &prefix_command_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    // 控制台：自定义前缀命令 + 内置命名空间隔离 + 旧根失效 + 帮助 + 插件详情。
+    stdin
+        .write_all(
+            "!!pb hello world\n!!here\n@foo Alice 2\n@@bar baz\n!!atlas pb\n!!MCDR pb\n!!help\n!!atlas plugin info prefixed\n"
+                .as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    // 游戏内（Bob 默认 user=1）：`@foo`(1) 与 `!!pb`(0) 允许；`@@bar`(2) 被拒；`!!atlas status` 命中根 admin 门（不触达插件）。
+    stdin
+        .write_all(
+            "println <Bob> @foo x\nprintln <Bob> @@bar\nprintln <Bob> !!atlas status\nprintln <Bob> !!pb hi\n"
+                .as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 1) 自定义前缀命令执行：参数原文回复 + 触发词传入回调（插件日志）。
+    assert!(stdout.contains("[MCDR] hello world"), "stdout={stdout}");
+    assert!(stdout.contains("[MCDR] ok"), "stdout={stdout}");
+    assert!(stdout.contains("[MCDR] Alice 2"), "stdout={stdout}");
+    assert!(stdout.contains("[MCDR] baz"), "stdout={stdout}");
+    for trigger in ["!!pb", "!!here", "@foo", "@@bar"] {
+        assert!(
+            stdout.contains(&format!("[plugin:prefixed] {trigger}")),
+            "缺插件日志 {trigger}: stdout={stdout}"
+        );
+    }
+    // 控制台 `!!pb hello world` → 1 次；`!!atlas pb`、`!!MCDR pb` 不触达插件（`!!MCDR pb` 按未知命令提示）。
+    assert!(stdout.contains("未知子命令或参数：pb"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[MCDR] 未知命令：!!MCDR pb（输入 !!help 查看帮助）"),
+        "stdout={stdout}"
+    );
+    // 2) `!!help` 列出完整触发词/用法/等级/插件 id，不得只列 `!!atlas <name>`。
+    for expected in [
+        "!!pb：players bridge（需要 guest (0)；插件 `prefixed`）",
+        "!!here：here now（需要 guest (0)；插件 `prefixed`）",
+        "@foo <who> [times]：at foo（需要 user (1)；插件 `prefixed`）",
+        "@@bar：double at bar（需要 helper (2)；插件 `prefixed`）",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "缺帮助行 {expected}: stdout={stdout}"
+        );
+    }
+    // `!!help` 中不得出现 `!!atlas <插件命令>` 形式的帮助行（`[event] mcdr.user_info` 回显输入不算）。
+    assert!(!stdout.contains("!!atlas pb："), "stdout={stdout}");
+    assert!(!stdout.contains("!!atlas @foo"), "stdout={stdout}");
+    // 注册失败也纳入 `!!help`：阶段 + 涉及插件 + 最近失败摘要。
+    assert!(
+        stdout.contains("[MCDR] 插件命令注册/执行失败：4 条（阶段 `command`；涉及插件：prefixed；"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("最近命令失败：插件 `prefixed` [command]") && stdout.contains("旧根"),
+        "stdout={stdout}"
+    );
+    // 3) `!!atlas plugin info <id>`：命令列表显示完整触发词与用法；失败记录 4 条保留命名空间尝试。
+    assert!(
+        stdout.contains("命令：!!here, !!pb, @@bar, @foo <who> [times]"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("失败记录：4"), "stdout={stdout}");
+    assert!(
+        stdout.contains("最近错误：[command]") && stdout.contains("旧根"),
+        "stdout={stdout}"
+    );
+
+    // 4) 游戏内：`@foo`(1) 与 `!!pb`(0) 允许并经 tell 回复；`@@bar`(2) 与 `!!atlas status` 被宿主机拒绝。
+    assert!(stdout.contains("echo tell Bob [MCDR] x"), "stdout={stdout}");
+    assert!(
+        stdout.contains("echo tell Bob [MCDR] hi"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("echo tell Bob [MCDR] 权限不足：命令 `@@bar` 需要 helper (2) 权限"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("echo tell Bob [MCDR] 权限不足：需要 admin (3) 权限"),
+        "stdout={stdout}"
+    );
+    // `@@bar` 只执行控制台 1 次（Bob 被拒，不触达插件）；`!!pb` 执行 2 次（控制台 + Bob 聊天）。
+    assert_eq!(
+        stdout.matches("[plugin:prefixed] @@bar").count(),
+        1,
+        "stdout={stdout}"
+    );
+    assert_eq!(
+        stdout.matches("[plugin:prefixed] !!pb").count(),
+        2,
+        "stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("[plugin:prefixed] !!atlas"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn cmd_rejects_retired_root_and_plugin_commands_without_run_loop() {
+    // `atlas-cli cmd` 不加载插件（一次性执行内置命令）；插件命令需在 `run` 中使用。
+    let dir = init_dir("cmd-prefixed");
+    write_dev_plugin(
+        &dir,
+        "prefixed",
+        "1.0.0",
+        &[],
+        &prefix_command_plugin_wasm(),
+    );
+
+    // `!!atlas pb`：内置未知子命令（退出码 1），不执行插件 `!!pb`。
+    let out = run_cmd(&dir, &["!!atlas", "pb"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("未知子命令或参数：pb"), "stdout={stdout}");
+    assert!(!stdout.contains("[plugin:prefixed]"), "stdout={stdout}");
+
+    // 旧根 `!!MCDR` / `!!mcdr` 不再有效：明确未知命令提示（退出码 1），不执行内置/插件。
+    for line in [vec!["!!MCDR", "status"], vec!["!!mcdr", "status"]] {
+        let out = run_cmd(&dir, &line);
+        assert_eq!(out.status.code(), Some(1), "line={line:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("未知命令：") && stdout.contains("输入 !!help 查看帮助"),
+            "line={line:?} stdout={stdout}"
+        );
+        assert!(
+            !stdout.contains("服务端状态"),
+            "line={line:?} stdout={stdout}"
+        );
+        assert!(
+            !stdout.contains("[plugin:prefixed]"),
+            "line={line:?} stdout={stdout}"
+        );
+    }
+
+    // `!!atlasfoo` 不误匹配 `!!atlas`：按未知命令处理。
+    let out = run_cmd(&dir, &["!!atlasfoo"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("[MCDR] 未知命令：!!atlasfoo"),
+        "stdout={stdout}"
+    );
+
+    // `cmd` 不自动加载插件：`!!pb` 在干净 `cmd` 进程中按未知命令提示（退出码 1），不触达插件。
+    let out = run_cmd(&dir, &["!!pb"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("[MCDR] 未知命令：!!pb（输入 !!help 查看帮助）"),
+        "stdout={stdout}"
+    );
+    assert!(!stdout.contains("[plugin:prefixed]"), "stdout={stdout}");
+
+    // `!!help` 仍可用（列出内置总览；无已加载插件故无插件命令帮助）。
+    let out = run_cmd(&dir, &["!!help"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(stdout.contains("!!atlas ..."), "stdout={stdout}");
+    assert!(stdout.contains("!!help"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}

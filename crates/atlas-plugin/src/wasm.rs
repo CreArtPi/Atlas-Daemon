@@ -1,0 +1,1625 @@
+//! 真正的 WASM 插件执行器（wasmtime；S0 第 3 条线结论的 M1 实现）。
+//!
+//! 阶段：**原型 ABI v1**（原生插件 API 的完整形态待 host API 增量；此处先让 `.wasm` 真正执行起来）。
+//! 数据与配额策略来自 `spike/wasm-host/REPORT.md`：
+//! - 1 个 `Store`+`Instance`/插件；`Store` 保留宿主状态（句柄表、日志），trap 后惰性重建实例；
+//! - 大 payload 不走线性内存：事件名与事件载荷放进宿主句柄表，经导入函数按需读取；
+//! - 配额：内存 `StoreLimits`、每次回调 fuel 预算 + epoch deadline（墙钟看门狗）、
+//!   `max_wasm_stack`（调用深度/栈）、句柄数上限（`max_handles`，事件回调固定占 2 个句柄）；
+//! - trap / 非零返回码 / 非法导出均映射为 `PluginError`（由 `PluginHost` 记录到 `failures`）。
+//!
+//! ## 原型 ABI v1 + 命令/配置扩展（草案，后续由原生插件 API/SDK 取代）
+//!
+//! 导入模块 `"atlas"`：
+//! - `handle_len(handle: i64) -> i32`：句柄字节数；无效句柄返回 `-1`；
+//! - `handle_read(handle: i64, offset: i32, dst: i32, len: i32) -> i32`：把句柄数据从 `offset` 起
+//!   最多 `len` 字节复制到 guest 线性内存 `dst` 处，返回实际复制字节数；无效句柄 `-1`、参数/内存越界 `-2`；
+//! - `log(level: i32, ptr: i32, len: i32) -> i32`：记录一条插件日志（UTF-8）；0=info、1=warn、2=error；
+//! - `register_command_with_prefix(prefix_ptr, prefix_len, name_ptr, name_len, desc_ptr, desc_len, level) -> i32`：
+//!   注册插件命令，完整触发词 = `prefix + name`（如 `prefix="!!"` + `name="pb"` → `!!pb`；`@` + `foo` → `@foo`；
+//!   `@@` + `bar` → `@@bar`）；需 manifest 声明 `command.register`；`register_command` 返回 `0` 仅表示入队，
+//!   权限/前缀与名称合法性/保留命名空间/重名由宿主在回调结束后的 drain 校验（失败记 `stage="command"`）；
+//! - `register_command(name_ptr, name_len, desc_ptr, desc_len, level) -> i32`（旧 ABI 兼容）：等价于前缀 `!!`
+//!   （**不再**挂到 `!!atlas` 下），例如 `register_command("pb", ...)` → 触发词 `!!pb`；
+//! - `set_command_args_with_prefix(prefix_ptr, prefix_len, name_ptr, name_len, spec_ptr, spec_len) -> i32`：
+//!   为已注册命令（按 `prefix + name` 归属校验）声明参数规格（`<player> [count:1|2|3]` 形式；宿主据此校验
+//!   参数数量、生成用法并补全候选）；规格非法返回 `-2`；
+//! - `set_command_args(name_ptr, name_len, spec_ptr, spec_len) -> i32`（旧 ABI 兼容）：等价于前缀 `!!`；
+//! - `reply(ptr: i32, len: i32) -> i32`：在命令回调中追加一行回复（UTF-8）；
+//! - `config_get(key_ptr, key_len, out_ptr, out_len) -> i32`：读本插件配置标量（`config/<plugin_id>/config.yml`；
+//!   需 `config.read`）；返回值的 UTF-8 字节长度（`>=0`；`out_ptr != 0 && out_len >= len` 时写入），
+//!   键不存在/非标量 `-1`、参数非法 `-2`、权限不足 `-3`（记录 `permission` 违规）、存储不可用 `-4`；
+//! - `config_set(key_ptr, key_len, value_ptr, value_len) -> i32`：写本插件配置（字符串值；需 `config.write`；
+//!   键为点分路径 `[A-Za-z0-9_-]+` 每段、最多 8 层；值 ≤64 KiB；原子写入）；成功 `0`，错误码同上；
+//! - `permission_level(name_ptr, name_len) -> i32`：查询来源权限等级（需 `permission.read`）；
+//!   `name` 为 `console`、`plugin:<id>`、`remote:<principal>` 或玩家名；返回 0–4；
+//!   `-1` 参数非法、`-2` 权限不足（记录 `permission` 违规）、`-3` 尚无权限快照；
+//! - `event_field(field_ptr, field_len, out_ptr, out_len) -> i32`：读取当前事件的结构化字段
+//!   （在事件回调内有效；`out_ptr != 0 && out_len >= 长度` 时写入，否则只返回长度；字段不存在/不在
+//!   事件回调中 `-1`、参数非法 `-2`）。字段：`kind`（`none`/`info`/`player`/`plugin`/`text`）、
+//!   `info.raw`、`info.message`、`info.source`（`server`/`user`）、`info.player`、
+//!   `player.name`、`plugin.id`、`text.value`；事件句柄 1 的文本载荷保留作兼容；
+//! - `subscribe(pattern_ptr, pattern_len) -> i32`：声明只接收匹配的事件（需 `event.listen`）；
+//!   `pattern` 为精确事件名、`*`（全部）或尾部通配（`mcdr.*`、`mcdr.player_*`）；可多次调用累加；未调用则接收全部事件；
+//! - `config_get_int(key_ptr, key_len, out_ptr) -> i32`：读整数配置（`Int` 或可解析为 i64 的字符串）；
+//!   把 8 字节小端 i64 写入 `out_ptr`；成功 `0`、缺失 `-1`、类型不符/参数非法 `-2`、权限 `-3`、存储 `-4`；
+//! - `config_get_bool(key_ptr, key_len) -> i32`：读布尔配置（`Bool` 或 `"true"`/`"false"` 字符串）；
+//!   返回 `1`/`0`；缺失 `-1`、类型不符/参数非法 `-2`、权限 `-3`、存储 `-4`；
+//! - `config_set_int(key_ptr, key_len, value: i64) -> i32` / `config_set_bool(key_ptr, key_len, value: i32)`：
+//!   写入带类型的配置值（`Int` / `Bool`）；成功 `0`、错误码同上（`-2` 含 value 非 0/1）。
+//!   manifest 可声明 `config` 默认值映射；加载时合并进 `<config>/<plugin_id>/config.yml`（仅补缺失键）。
+//!
+//! 导出：
+//! - `atlas_on_event(name_handle: i64, payload_handle: i64) -> i32`：事件回调；`payload_handle` 为载荷文本：
+//!   `none` / `info:<message>` / `player:<name>` / `text:<text>` / `plugin:<id>`；
+//! - `atlas_on_command(name_handle: i64, args_handle: i64, level: i32, source_handle: i64) -> i32`：
+//!   命令回调（`name` 为**完整触发词**，如 `!!pb`、`@foo`、`@@bar`；`args` 为触发词之后的原始参数文本；
+//!   `level` 为调用者权限等级（0–4），`source` 为 `console` 或玩家名）；
+//! - `atlas_on_event` 与 `atlas_on_command` **至少导出其一**；`atlas_on_load`/`atlas_on_unload` 可选；
+//!   返回 `0` 表示成功，非零为插件错误码。
+//!
+//! 句柄在**单次回调内**有效（每次回调前清空）；事件回调占 2 个句柄（name、payload），命令回调占 3 个
+//! （name、args、source）；配置 API 直接用线性内存指针/长度。
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use atlas_core::command::{CommandSource, PermissionResolver};
+use atlas_core::config::{Config as PluginConfig, ConfigValue};
+use atlas_core::event::{Event, EventPayload, InfoSource};
+use atlas_core::permission::PermissionFile;
+use wasmtime::{
+    AsContextMut, Caller, Config, Engine, Extern, Instance, Linker, Module, Store, StoreLimits,
+    StoreLimitsBuilder, Trap, TypedFunc, WasmParams, WasmResults,
+};
+
+use crate::command_args;
+use crate::host::{
+    CapabilityViolation, CommandArgsUpdate, CommandRegistration, PluginLogLine, PluginRuntime,
+    SubscriptionUpdate,
+};
+use crate::manifest::{PluginError, PluginManifest};
+
+/// 插件日志级别（原型 ABI v1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info = 0,
+    Warn = 1,
+    Error = 2,
+}
+
+/// 一条插件日志（`atlas.log` 导入函数产生；与宿主 [`PluginLogLine`] 同型，供宿主收集/诊断）。
+pub type PluginLog = PluginLogLine;
+
+/// 执行器统计（供诊断/测试）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WasmRuntimeStats {
+    pub loads: u64,
+    pub unloads: u64,
+    pub events_ok: u64,
+    pub events_failed: u64,
+    pub commands_ok: u64,
+    pub commands_failed: u64,
+    pub traps: u64,
+    pub rebuilds: u64,
+}
+
+/// WASM 执行器配额配置（占位默认值，待 FR-PLG-15 定稿；均可在配置/插件 manifest 中收紧）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmRuntimeConfig {
+    /// 单插件线性内存上限（字节）。
+    pub memory_limit_bytes: usize,
+    /// 表元素上限（间接调用表）。
+    pub table_elements: usize,
+    /// 单次回调 fuel 预算（确定性指令计数；S0 实测 5,000,000 ≈ 0.87 ms）。
+    pub fuel_per_call: u64,
+    /// epoch ticker 周期（毫秒）。
+    pub epoch_tick_ms: u64,
+    /// 单次回调的 epoch deadline（tick 数；墙钟看门狗）。
+    pub epoch_deadline_ticks: u64,
+    /// wasm 栈上限（字节；约束调用深度）。
+    pub max_wasm_stack_bytes: usize,
+    /// 单次回调可用句柄数上限（事件回调固定占 2 个）。
+    pub max_handles: usize,
+}
+
+impl Default for WasmRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            memory_limit_bytes: 64 * 1024 * 1024,
+            table_elements: 1024,
+            fuel_per_call: 50_000_000,
+            epoch_tick_ms: 5,
+            epoch_deadline_ticks: 4,
+            max_wasm_stack_bytes: 512 * 1024,
+            max_handles: 64,
+        }
+    }
+}
+
+impl WasmRuntimeConfig {
+    fn validate(&self) -> Result<(), PluginError> {
+        if self.memory_limit_bytes == 0 {
+            return Err(PluginError::Io("WASM 内存上限不能为 0".to_owned()));
+        }
+        if self.fuel_per_call == 0 {
+            return Err(PluginError::Io("WASM fuel 预算不能为 0".to_owned()));
+        }
+        if self.epoch_tick_ms == 0 || self.epoch_deadline_ticks == 0 {
+            return Err(PluginError::Io(
+                "WASM epoch tick / deadline 不能为 0".to_owned(),
+            ));
+        }
+        if self.max_wasm_stack_bytes < 32 * 1024 {
+            return Err(PluginError::Io("WASM 栈上限不得小于 32 KiB".to_owned()));
+        }
+        if self.max_handles < 2 {
+            return Err(PluginError::Io(
+                "WASM 句柄上限至少为 2（事件名 + 载荷）".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct LogEntry {
+    level: i32,
+    message: String,
+}
+
+/// 每个插件 Store 的宿主状态：句柄表、待收集日志/命令注册/命令回复、配额限制器。
+struct WasmState {
+    handles: Vec<Vec<u8>>,
+    logs: Vec<LogEntry>,
+    /// `atlas.register_command(_with_prefix)` 暂存的命令注册 `(prefix, name, description, level)`。
+    registrations: Vec<(String, String, String, u8)>,
+    /// `atlas.reply` 在本次命令回调中产生的回复行。
+    replies: Vec<String>,
+    /// 插件 manifest 声明的权限（`config.read`/`config.write` 等）。
+    permissions: Vec<String>,
+    /// 本插件配置文件路径（`<config_dir>/<plugin_id>/config.yml`）；未启用配置存储时为 `None`。
+    config_path: Option<PathBuf>,
+    /// 本次回调中因未声明权限被拒绝的 host API 调用 `(capability, api)`。
+    violations: Vec<(&'static str, &'static str)>,
+    /// 权限快照（`atlas.permission_level` 查询用；宿主在权限变化后同步）。
+    permission_file: Option<PermissionFile>,
+    /// 当前正在回调的事件载荷（`atlas.event_field` 用；仅事件回调期间为 `Some`）。
+    event_payload: Option<EventPayload>,
+    /// `atlas.subscribe` 注册的事件订阅模式（空 = 接收全部事件）。
+    subscriptions: Vec<String>,
+    /// `atlas.set_command_args(_with_prefix)` 暂存的命令参数规格 `(prefix, name, 规格文本)`。
+    command_args: Vec<(String, String, String)>,
+    /// epoch deadline 增量（宿主内做阻塞 I/O 后据此重新布防，避免 I/O 耗时触发 Interrupt）。
+    epoch_deadline_ticks: u64,
+    limits: StoreLimits,
+}
+
+/// 插件的 wasmtime 实例（`Store` 保留宿主状态；trap 后由 `needs_rebuild` 标记惰性重建）。
+struct WasmInstance {
+    module: Module,
+    store: Store<WasmState>,
+    on_event: Option<TypedFunc<(i64, i64), i32>>,
+    on_load: Option<TypedFunc<(), i32>>,
+    on_unload: Option<TypedFunc<(), i32>>,
+    on_command: Option<TypedFunc<(i64, i64, i32, i64), i32>>,
+    needs_rebuild: bool,
+}
+
+/// epoch ticker：按周期推进引擎 epoch；Drop 时停止并回收线程。
+struct EpochTicker {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl EpochTicker {
+    fn start(engine: Engine, tick_ms: u64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(tick_ms.max(1)));
+                engine.increment_epoch();
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for EpochTicker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn config_engine(config: &WasmRuntimeConfig) -> Result<Engine, PluginError> {
+    let mut wasm_config = Config::new();
+    wasm_config.epoch_interruption(true);
+    wasm_config.consume_fuel(true);
+    wasm_config.max_wasm_stack(config.max_wasm_stack_bytes);
+    Engine::new(&wasm_config).map_err(|error| wasm_error("创建引擎", error))
+}
+
+fn wasm_error(context: &str, error: wasmtime::Error) -> PluginError {
+    let kind = error
+        .downcast_ref::<Trap>()
+        .map(|trap| format!("{trap:?}"))
+        .unwrap_or_else(|| "Error".to_owned());
+    PluginError::Io(format!("{context} 失败：{kind}: {error}"))
+}
+
+fn trap_kind(error: &wasmtime::Error) -> Option<String> {
+    error.downcast_ref::<Trap>().map(|trap| format!("{trap:?}"))
+}
+
+/// 从 guest 线性内存读取 UTF-8 字符串。
+fn read_guest_string(caller: &mut Caller<'_, WasmState>, ptr: i32, len: i32) -> Option<String> {
+    if ptr < 0 || len < 0 {
+        return None;
+    }
+    let memory = caller.get_export("memory").and_then(Extern::into_memory)?;
+    let (ptr, len) = (ptr as usize, len as usize);
+    let end = ptr.checked_add(len)?;
+    let data = memory.data(&*caller);
+    if end > data.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&data[ptr..end]).into_owned())
+}
+
+/// 把字节写入 guest 线性内存；越界或内存不存在返回 `false`。
+fn write_guest_bytes(caller: &mut Caller<'_, WasmState>, ptr: i32, bytes: &[u8]) -> bool {
+    if ptr < 0 {
+        return false;
+    }
+    let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
+        return false;
+    };
+    let start = ptr as usize;
+    let Some(end) = start.checked_add(bytes.len()) else {
+        return false;
+    };
+    let data = memory.data_mut(&mut *caller);
+    if end > data.len() {
+        return false;
+    }
+    data[start..end].copy_from_slice(bytes);
+    true
+}
+
+/// 校验插件配置键：点分路径，每段 `[A-Za-z0-9_-]+`，最多 8 层、总长 ≤128。
+fn validate_config_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 128 {
+        return Err("键长度必须为 1–128".to_owned());
+    }
+    let segments: Vec<&str> = key.split('.').collect();
+    if segments.len() > 8 {
+        return Err("键最多 8 层".to_owned());
+    }
+    for segment in segments {
+        if segment.is_empty() || segment.len() > 64 {
+            return Err("键段非法".to_owned());
+        }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err("键段仅允许字母、数字、下划线、连字符".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// 读取插件配置；文件不存在视为空配置。解析失败返回错误（调用方映射为 `-4`）。
+fn load_plugin_config(path: &Path) -> Result<PluginConfig, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => PluginConfig::parse(&text).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(PluginConfig::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// 原子写插件配置（同目录临时文件 + rename，保留原文件直到写入完成）。
+fn save_plugin_config(path: &Path, config: &PluginConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let tmp = path.with_extension("yml.tmp");
+    std::fs::write(&tmp, config.to_yaml()).map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// 标量配置值转文本；Null/List/Map 不支持（`config_get` 返回 `-1`）。
+fn config_value_text(value: &ConfigValue) -> Option<String> {
+    match value {
+        ConfigValue::Str(text) => Some(text.clone()),
+        ConfigValue::Int(number) => Some(number.to_string()),
+        ConfigValue::Float(number) => Some(number.to_string()),
+        ConfigValue::Bool(flag) => Some(flag.to_string()),
+        ConfigValue::Null | ConfigValue::List(_) | ConfigValue::Map(_) => None,
+    }
+}
+
+/// 把 `atlas.permission_level` 的来源名解析为 `CommandSource`。
+fn permission_source_from_name(name: &str) -> CommandSource {
+    if name == "console" {
+        return CommandSource::Console;
+    }
+    if let Some(id) = name.strip_prefix("plugin:") {
+        return CommandSource::Plugin(id.to_owned());
+    }
+    if let Some(principal) = name.strip_prefix("remote:") {
+        return CommandSource::Remote {
+            principal: principal.to_owned(),
+        };
+    }
+    CommandSource::Player(name.to_owned())
+}
+
+/// 结构化事件字段取值（`atlas.event_field`）；字段不存在或与载荷类型不匹配返回 `None`。
+fn event_field_value(payload: &EventPayload, field: &str) -> Option<String> {
+    match field {
+        "kind" => Some(
+            match payload {
+                EventPayload::None => "none",
+                EventPayload::Info(_) => "info",
+                EventPayload::Player { .. } => "player",
+                EventPayload::Plugin { .. } => "plugin",
+                EventPayload::Text(_) => "text",
+            }
+            .to_owned(),
+        ),
+        "info.raw" => match payload {
+            EventPayload::Info(info) => Some(info.raw.clone()),
+            _ => None,
+        },
+        "info.message" => match payload {
+            EventPayload::Info(info) => Some(info.message.clone()),
+            _ => None,
+        },
+        "info.source" => match payload {
+            EventPayload::Info(info) => Some(
+                match info.source {
+                    InfoSource::Server => "server",
+                    InfoSource::User => "user",
+                }
+                .to_owned(),
+            ),
+            _ => None,
+        },
+        "info.player" => match payload {
+            EventPayload::Info(info) => info.player.clone(),
+            _ => None,
+        },
+        "player.name" => match payload {
+            EventPayload::Player { name } => Some(name.clone()),
+            _ => None,
+        },
+        "plugin.id" => match payload {
+            EventPayload::Plugin { id } => Some(id.clone()),
+            _ => None,
+        },
+        "text.value" => match payload {
+            EventPayload::Text(text) => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 校验事件订阅模式：`*`（全部）、`mcdr.*`/`mcdr.player_*` 尾部通配，或精确事件名（字母数字与 `_`/`-`/`.`）。
+fn validate_subscription_pattern(pattern: &str) -> bool {
+    if pattern.is_empty() || pattern.len() > 128 {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        if prefix.is_empty() {
+            return false;
+        }
+        return prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+    }
+    if pattern.contains('*') {
+        return false;
+    }
+    pattern
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// 订阅模式是否匹配事件名（`*`、`prefix.*`、精确名）。
+pub fn subscription_matches(patterns: &[String], event_name: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        if pattern == "*" {
+            return true;
+        }
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            return event_name.starts_with(prefix);
+        }
+        pattern == event_name
+    })
+}
+
+/// 读取插件配置值（权限/键校验/存储/epoch 重布）；`Err(code)` 为错误返回码，`Ok(None)` 键缺失。
+fn config_read_value(
+    caller: &mut Caller<'_, WasmState>,
+    key_ptr: i32,
+    key_len: i32,
+    capability: &'static str,
+    api: &'static str,
+) -> Result<Option<ConfigValue>, i32> {
+    let Some(key) = read_guest_string(caller, key_ptr, key_len) else {
+        return Err(-2);
+    };
+    if validate_config_key(&key).is_err() {
+        return Err(-2);
+    }
+    let deadline_ticks = caller.data().epoch_deadline_ticks;
+    let state = caller.data_mut();
+    if !state.permissions.iter().any(|p| p == capability) {
+        state.violations.push((capability, api));
+        return Err(-3);
+    }
+    let Some(path) = state.config_path.clone() else {
+        return Err(-4);
+    };
+    // 宿主的文件 I/O 可能跨越多个 epoch tick：读完后重新布防，避免误触发 Interrupt。
+    let loaded = load_plugin_config(&path);
+    caller.as_context_mut().set_epoch_deadline(deadline_ticks);
+    let Ok(config) = loaded else {
+        return Err(-4);
+    };
+    Ok(config.get(&key).cloned())
+}
+
+/// 写入插件配置值（权限/键校验/存储/epoch 重布）；`Err(code)` 为错误返回码。
+fn config_write_value(
+    caller: &mut Caller<'_, WasmState>,
+    key_ptr: i32,
+    key_len: i32,
+    value: ConfigValue,
+    capability: &'static str,
+    api: &'static str,
+) -> Result<(), i32> {
+    let Some(key) = read_guest_string(caller, key_ptr, key_len) else {
+        return Err(-2);
+    };
+    if validate_config_key(&key).is_err() {
+        return Err(-2);
+    }
+    let deadline_ticks = caller.data().epoch_deadline_ticks;
+    let state = caller.data_mut();
+    if !state.permissions.iter().any(|p| p == capability) {
+        state.violations.push((capability, api));
+        return Err(-3);
+    }
+    let Some(path) = state.config_path.clone() else {
+        return Err(-4);
+    };
+    // 宿主的文件 I/O 可能跨越多个 epoch tick：读完/写完后重新布防。
+    let loaded = load_plugin_config(&path);
+    caller.as_context_mut().set_epoch_deadline(deadline_ticks);
+    let Ok(mut config) = loaded else {
+        return Err(-4);
+    };
+    config.set(&key, value);
+    let saved = save_plugin_config(&path, &config);
+    caller.as_context_mut().set_epoch_deadline(deadline_ticks);
+    if saved.is_err() {
+        return Err(-4);
+    }
+    Ok(())
+}
+
+fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
+    let mut linker: Linker<WasmState> = Linker::new(engine);
+    linker
+        .func_wrap(
+            "atlas",
+            "handle_len",
+            |caller: Caller<'_, WasmState>, handle: i64| -> i32 {
+                if handle < 0 {
+                    return -1;
+                }
+                caller
+                    .data()
+                    .handles
+                    .get(handle as usize)
+                    .map(|bytes| bytes.len() as i32)
+                    .unwrap_or(-1)
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 handle_len", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "handle_read",
+            |mut caller: Caller<'_, WasmState>,
+             handle: i64,
+             offset: i32,
+             dst: i32,
+             len: i32|
+             -> i32 {
+                if handle < 0 || offset < 0 || dst < 0 || len < 0 {
+                    return -1;
+                }
+                let Some(bytes) = caller.data().handles.get(handle as usize).cloned() else {
+                    return -1;
+                };
+                let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
+                    return -2;
+                };
+                let (offset, dst, len) = (offset as usize, dst as usize, len as usize);
+                if offset > bytes.len() {
+                    return -1;
+                }
+                let available = (bytes.len() - offset).min(len);
+                let Some(end) = dst.checked_add(available) else {
+                    return -2;
+                };
+                let data = memory.data_mut(&mut caller);
+                if end > data.len() {
+                    return -2;
+                }
+                data[dst..end].copy_from_slice(&bytes[offset..offset + available]);
+                available as i32
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 handle_read", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "log",
+            |mut caller: Caller<'_, WasmState>, level: i32, ptr: i32, len: i32| -> i32 {
+                if ptr < 0 || len < 0 {
+                    return -2;
+                }
+                let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
+                    return -2;
+                };
+                let (ptr, len) = (ptr as usize, len as usize);
+                let Some(end) = ptr.checked_add(len) else {
+                    return -2;
+                };
+                let data = memory.data(&caller);
+                if end > data.len() {
+                    return -2;
+                }
+                let message = String::from_utf8_lossy(&data[ptr..end]).into_owned();
+                caller.data_mut().logs.push(LogEntry { level, message });
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 log", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "register_command",
+            |mut caller: Caller<'_, WasmState>,
+             name_ptr: i32,
+             name_len: i32,
+             desc_ptr: i32,
+             desc_len: i32,
+             level: i32|
+             -> i32 {
+                // 旧 ABI 兼容：默认前缀 `!!`（例如 `pb` → `!!pb`）；不再挂在 `!!atlas` 下。
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                let Some(description) = read_guest_string(&mut caller, desc_ptr, desc_len) else {
+                    return -2;
+                };
+                let level = level.clamp(0, 4) as u8;
+                caller
+                    .data_mut()
+                    .registrations
+                    .push(("!!".to_owned(), name, description, level));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 register_command", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "register_command_with_prefix",
+            |mut caller: Caller<'_, WasmState>,
+             prefix_ptr: i32,
+             prefix_len: i32,
+             name_ptr: i32,
+             name_len: i32,
+             desc_ptr: i32,
+             desc_len: i32,
+             level: i32|
+             -> i32 {
+                let Some(prefix) = read_guest_string(&mut caller, prefix_ptr, prefix_len) else {
+                    return -2;
+                };
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                let Some(description) = read_guest_string(&mut caller, desc_ptr, desc_len) else {
+                    return -2;
+                };
+                let level = level.clamp(0, 4) as u8;
+                caller
+                    .data_mut()
+                    .registrations
+                    .push((prefix, name, description, level));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 register_command_with_prefix", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "reply",
+            |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i32 {
+                let Some(text) = read_guest_string(&mut caller, ptr, len) else {
+                    return -2;
+                };
+                caller.data_mut().replies.push(text);
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 reply", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_get",
+            |mut caller: Caller<'_, WasmState>,
+             key_ptr: i32,
+             key_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                match config_read_value(&mut caller, key_ptr, key_len, "config.read", "config_get")
+                {
+                    Err(code) => code,
+                    Ok(None) => -1,
+                    Ok(Some(value)) => {
+                        let Some(text) = config_value_text(&value) else {
+                            return -1;
+                        };
+                        let bytes = text.as_bytes();
+                        let len = bytes.len();
+                        if out_ptr != 0
+                            && (out_len as usize) >= len
+                            && !write_guest_bytes(&mut caller, out_ptr, bytes)
+                        {
+                            return -2;
+                        }
+                        len.min(i32::MAX as usize) as i32
+                    }
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_get", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_set",
+            |mut caller: Caller<'_, WasmState>,
+             key_ptr: i32,
+             key_len: i32,
+             value_ptr: i32,
+             value_len: i32|
+             -> i32 {
+                let Some(value) = read_guest_string(&mut caller, value_ptr, value_len) else {
+                    return -2;
+                };
+                if value.len() > 64 * 1024 {
+                    return -2;
+                }
+                match config_write_value(
+                    &mut caller,
+                    key_ptr,
+                    key_len,
+                    ConfigValue::Str(value),
+                    "config.write",
+                    "config_set",
+                ) {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_set", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_get_int",
+            |mut caller: Caller<'_, WasmState>, key_ptr: i32, key_len: i32, out_ptr: i32| -> i32 {
+                if out_ptr < 0 {
+                    return -2;
+                }
+                let value = match config_read_value(
+                    &mut caller,
+                    key_ptr,
+                    key_len,
+                    "config.read",
+                    "config_get_int",
+                ) {
+                    Err(code) => return code,
+                    Ok(None) => return -1,
+                    Ok(Some(value)) => value,
+                };
+                let number = match value {
+                    ConfigValue::Int(number) => number,
+                    ConfigValue::Str(text) => match text.trim().parse::<i64>() {
+                        Ok(number) => number,
+                        Err(_) => return -2,
+                    },
+                    _ => return -2,
+                };
+                if !write_guest_bytes(&mut caller, out_ptr, &number.to_le_bytes()) {
+                    return -2;
+                }
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_get_int", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_get_bool",
+            |mut caller: Caller<'_, WasmState>, key_ptr: i32, key_len: i32| -> i32 {
+                let value = match config_read_value(
+                    &mut caller,
+                    key_ptr,
+                    key_len,
+                    "config.read",
+                    "config_get_bool",
+                ) {
+                    Err(code) => return code,
+                    Ok(None) => return -1,
+                    Ok(Some(value)) => value,
+                };
+                match value {
+                    ConfigValue::Bool(flag) => i32::from(flag),
+                    ConfigValue::Str(text) => match text.trim().to_ascii_lowercase().as_str() {
+                        "true" => 1,
+                        "false" => 0,
+                        _ => -2,
+                    },
+                    _ => -2,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_get_bool", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_set_int",
+            |mut caller: Caller<'_, WasmState>, key_ptr: i32, key_len: i32, value: i64| -> i32 {
+                match config_write_value(
+                    &mut caller,
+                    key_ptr,
+                    key_len,
+                    ConfigValue::Int(value),
+                    "config.write",
+                    "config_set_int",
+                ) {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_set_int", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "config_set_bool",
+            |mut caller: Caller<'_, WasmState>, key_ptr: i32, key_len: i32, value: i32| -> i32 {
+                let flag = match value {
+                    0 => false,
+                    1 => true,
+                    _ => return -2,
+                };
+                match config_write_value(
+                    &mut caller,
+                    key_ptr,
+                    key_len,
+                    ConfigValue::Bool(flag),
+                    "config.write",
+                    "config_set_bool",
+                ) {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 config_set_bool", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "subscribe",
+            |mut caller: Caller<'_, WasmState>, pattern_ptr: i32, pattern_len: i32| -> i32 {
+                let Some(pattern) = read_guest_string(&mut caller, pattern_ptr, pattern_len) else {
+                    return -2;
+                };
+                if !validate_subscription_pattern(&pattern) {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "event.listen") {
+                    state.violations.push(("event.listen", "subscribe"));
+                    return -3;
+                }
+                if !state.subscriptions.contains(&pattern) {
+                    if state.subscriptions.len() >= 64 {
+                        return -2;
+                    }
+                    state.subscriptions.push(pattern);
+                }
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 subscribe", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "permission_level",
+            |mut caller: Caller<'_, WasmState>, name_ptr: i32, name_len: i32| -> i32 {
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -1;
+                };
+                if name.is_empty() {
+                    return -1;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "permission.read") {
+                    state
+                        .violations
+                        .push(("permission.read", "permission_level"));
+                    return -2;
+                }
+                let Some(file) = state.permission_file.as_ref() else {
+                    return -3;
+                };
+                let source = permission_source_from_name(&name);
+                i32::from(file.level_of(&source).as_u8())
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 permission_level", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "event_field",
+            |mut caller: Caller<'_, WasmState>,
+             field_ptr: i32,
+             field_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                let Some(field) = read_guest_string(&mut caller, field_ptr, field_len) else {
+                    return -2;
+                };
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let value = {
+                    let state = caller.data();
+                    match state.event_payload.as_ref() {
+                        Some(payload) => event_field_value(payload, &field),
+                        None => None,
+                    }
+                };
+                let Some(text) = value else {
+                    return -1;
+                };
+                let bytes = text.as_bytes();
+                let len = bytes.len();
+                if out_ptr != 0
+                    && (out_len as usize) >= len
+                    && !write_guest_bytes(&mut caller, out_ptr, bytes)
+                {
+                    return -2;
+                }
+                len.min(i32::MAX as usize) as i32
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 subscribe", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "set_command_args",
+            |mut caller: Caller<'_, WasmState>,
+             name_ptr: i32,
+             name_len: i32,
+             spec_ptr: i32,
+             spec_len: i32|
+             -> i32 {
+                // 旧 ABI 兼容：默认前缀 `!!`（例如 `give` → `!!give`）。
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                let Some(spec) = read_guest_string(&mut caller, spec_ptr, spec_len) else {
+                    return -2;
+                };
+                if name.is_empty()
+                    || name.len() > 32
+                    || command_args::parse_arg_spec(&spec).is_err()
+                {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                state.command_args.push(("!!".to_owned(), name, spec));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 set_command_args", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "set_command_args_with_prefix",
+            |mut caller: Caller<'_, WasmState>,
+             prefix_ptr: i32,
+             prefix_len: i32,
+             name_ptr: i32,
+             name_len: i32,
+             spec_ptr: i32,
+             spec_len: i32|
+             -> i32 {
+                let Some(prefix) = read_guest_string(&mut caller, prefix_ptr, prefix_len) else {
+                    return -2;
+                };
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                let Some(spec) = read_guest_string(&mut caller, spec_ptr, spec_len) else {
+                    return -2;
+                };
+                if prefix.is_empty()
+                    || prefix.len() > 16
+                    || name.is_empty()
+                    || name.len() > 32
+                    || command_args::parse_arg_spec(&spec).is_err()
+                {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                state.command_args.push((prefix, name, spec));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 set_command_args_with_prefix", error))?;
+    Ok(linker)
+}
+
+fn optional_export<Params, Results>(
+    instance: &Instance,
+    store: &mut Store<WasmState>,
+    name: &str,
+) -> Result<Option<TypedFunc<Params, Results>>, PluginError>
+where
+    Params: WasmParams,
+    Results: WasmResults,
+{
+    if instance.get_export(&mut *store, name).is_none() {
+        return Ok(None);
+    }
+    instance
+        .get_typed_func::<Params, Results>(&mut *store, name)
+        .map(Some)
+        .map_err(|error| wasm_error(&format!("导出 `{name}` 签名不符"), error))
+}
+
+fn arm(store: &mut Store<WasmState>, config: &WasmRuntimeConfig) -> Result<(), PluginError> {
+    store
+        .set_fuel(config.fuel_per_call)
+        .map_err(|error| wasm_error("设置 fuel", error))?;
+    store.set_epoch_deadline(config.epoch_deadline_ticks);
+    Ok(())
+}
+
+fn event_payload_text(event: &Event) -> String {
+    match &event.payload {
+        EventPayload::None => "none".to_owned(),
+        EventPayload::Info(info) => format!("info:{}", info.message),
+        EventPayload::Player { name } => format!("player:{name}"),
+        EventPayload::Text(text) => format!("text:{text}"),
+        EventPayload::Plugin { id } => format!("plugin:{id}"),
+    }
+}
+
+/// wasmtime 执行器：实现 [`PluginRuntime`]，按原型 ABI v1 加载/执行 WASM 插件。
+pub struct WasmRuntime {
+    engine: Engine,
+    linker: Linker<WasmState>,
+    config: WasmRuntimeConfig,
+    instances: BTreeMap<String, WasmInstance>,
+    logs: Vec<PluginLog>,
+    pending_registrations: Vec<CommandRegistration>,
+    pending_subscriptions: Vec<SubscriptionUpdate>,
+    pending_command_args: Vec<CommandArgsUpdate>,
+    pending_violations: Vec<CapabilityViolation>,
+    config_dir: Option<PathBuf>,
+    permission_file: Option<PermissionFile>,
+    stats: WasmRuntimeStats,
+    _ticker: EpochTicker,
+}
+
+impl fmt::Debug for WasmRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WasmRuntime")
+            .field("config", &self.config)
+            .field("loaded", &self.instances.keys().collect::<Vec<_>>())
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl WasmRuntime {
+    pub fn new(config: WasmRuntimeConfig) -> Result<Self, PluginError> {
+        config.validate()?;
+        let engine = config_engine(&config)?;
+        let linker = build_linker(&engine)?;
+        let ticker = EpochTicker::start(engine.clone(), config.epoch_tick_ms);
+        Ok(Self {
+            engine,
+            linker,
+            config,
+            instances: BTreeMap::new(),
+            logs: Vec::new(),
+            pending_registrations: Vec::new(),
+            pending_subscriptions: Vec::new(),
+            pending_command_args: Vec::new(),
+            pending_violations: Vec::new(),
+            config_dir: None,
+            permission_file: None,
+            stats: WasmRuntimeStats::default(),
+            _ticker: ticker,
+        })
+    }
+
+    /// 本插件的配置文件路径（`<config_dir>/<plugin_id>/config.yml`）。
+    fn config_path_for(&self, plugin_id: &str) -> Option<PathBuf> {
+        self.config_dir
+            .as_ref()
+            .map(|dir| dir.join(plugin_id).join("config.yml"))
+    }
+
+    /// 收集本次回调产生的权限违规（未声明权限的 host API 调用）。
+    fn drain_violations(&mut self, plugin_id: &str, store: &mut Store<WasmState>) {
+        for (capability, api) in std::mem::take(&mut store.data_mut().violations) {
+            self.pending_violations.push(CapabilityViolation {
+                plugin_id: plugin_id.to_owned(),
+                capability,
+                api,
+            });
+        }
+    }
+
+    pub fn config(&self) -> &WasmRuntimeConfig {
+        &self.config
+    }
+
+    pub fn stats(&self) -> &WasmRuntimeStats {
+        &self.stats
+    }
+
+    pub fn logs(&self) -> &[PluginLog] {
+        &self.logs
+    }
+
+    pub fn take_logs(&mut self) -> Vec<PluginLog> {
+        std::mem::take(&mut self.logs)
+    }
+
+    pub fn loaded_ids(&self) -> Vec<&str> {
+        self.instances.keys().map(String::as_str).collect()
+    }
+
+    fn instantiate(
+        &self,
+        module: &Module,
+        plugin_id: &str,
+        permissions: &[String],
+    ) -> Result<WasmInstance, PluginError> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(self.config.memory_limit_bytes)
+            .table_elements(self.config.table_elements)
+            .build();
+        let state = WasmState {
+            handles: Vec::new(),
+            logs: Vec::new(),
+            registrations: Vec::new(),
+            replies: Vec::new(),
+            permissions: permissions.to_vec(),
+            config_path: self.config_path_for(plugin_id),
+            violations: Vec::new(),
+            permission_file: self.permission_file.clone(),
+            event_payload: None,
+            subscriptions: Vec::new(),
+            command_args: Vec::new(),
+            epoch_deadline_ticks: self.config.epoch_deadline_ticks,
+            limits,
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|state| &mut state.limits);
+        // 实例化阶段同样给配额预算：Rust cdylib 等模块可能在 start 函数/构造器里执行代码
+        // （如 `__wasm_call_ctors`）；若 fuel 为 0 会在实例化时 `OutOfFuel` 而无法加载。
+        store
+            .set_fuel(self.config.fuel_per_call)
+            .map_err(|error| wasm_error("设置 fuel", error))?;
+        store.set_epoch_deadline(self.config.epoch_deadline_ticks);
+        let instance = self
+            .linker
+            .instantiate(&mut store, module)
+            .map_err(|error| wasm_error("实例化", error))?;
+        let on_event = optional_export::<(i64, i64), i32>(&instance, &mut store, "atlas_on_event")?;
+        let on_load = optional_export::<(), i32>(&instance, &mut store, "atlas_on_load")?;
+        let on_unload = optional_export::<(), i32>(&instance, &mut store, "atlas_on_unload")?;
+        let on_command = optional_export::<(i64, i64, i32, i64), i32>(
+            &instance,
+            &mut store,
+            "atlas_on_command",
+        )?;
+        // 允许只处理命令或只处理事件的插件，但两者至少导出其一。
+        if on_event.is_none() && on_command.is_none() {
+            return Err(PluginError::Io(
+                "插件缺少导出：至少需要 `atlas_on_event(name: i64, payload: i64) -> i32` 或 `atlas_on_command(name: i64, args: i64, level: i32, source: i64) -> i32`"
+                    .to_owned(),
+            ));
+        }
+        let mut wasm_instance = WasmInstance {
+            module: module.clone(),
+            store,
+            on_event,
+            on_load,
+            on_unload,
+            on_command,
+            needs_rebuild: false,
+        };
+        if let Some(on_load) = wasm_instance.on_load.as_ref() {
+            arm(&mut wasm_instance.store, &self.config)?;
+            match on_load.call(&mut wasm_instance.store, ()) {
+                Ok(0) => {}
+                Ok(code) => {
+                    return Err(PluginError::Io(format!(
+                        "插件 `atlas_on_load` 返回错误码 {code}"
+                    )))
+                }
+                Err(error) => return Err(wasm_error("atlas_on_load", error)),
+            }
+        }
+        Ok(wasm_instance)
+    }
+
+    /// 应用 manifest `config` 默认值：合并进 `<config>/<plugin_id>/config.yml`（仅补缺失键）。
+    /// 未启用配置存储时跳过；文件读写/解析失败使加载失败。
+    fn apply_config_defaults(
+        &self,
+        plugin_id: &str,
+        defaults: &PluginConfig,
+    ) -> Result<(), PluginError> {
+        let Some(path) = self.config_path_for(plugin_id) else {
+            return Ok(());
+        };
+        let mut config = load_plugin_config(&path).map_err(|error| {
+            PluginError::Io(format!("读取插件 `{plugin_id}` 配置失败：{error}"))
+        })?;
+        if config.fill_defaults(defaults) {
+            save_plugin_config(&path, &config).map_err(|error| {
+                PluginError::Io(format!("写入插件 `{plugin_id}` 配置默认值失败：{error}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// 报告当前订阅快照（仅在非空时上报；空表示接收全部事件）。
+    fn report_subscriptions(&mut self, plugin_id: &str, store: &mut Store<WasmState>) {
+        let patterns = store.data().subscriptions.clone();
+        if !patterns.is_empty() {
+            self.pending_subscriptions.push(SubscriptionUpdate {
+                plugin_id: plugin_id.to_owned(),
+                patterns,
+            });
+        }
+    }
+
+    /// 确认插件实例存在；trap 后惰性重建实例（保留 Store 与宿主状态约定，重建后为新 Store/实例）。
+    fn ensure_instance(&mut self, plugin_id: &str) -> Result<(), PluginError> {
+        let Some(existing) = self.instances.get(plugin_id) else {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
+        };
+        if existing.needs_rebuild {
+            let module = existing.module.clone();
+            let permissions = existing.store.data().permissions.clone();
+            let mut fresh = self.instantiate(&module, plugin_id, &permissions)?;
+            self.drain_violations(plugin_id, &mut fresh.store);
+            self.report_subscriptions(plugin_id, &mut fresh.store);
+            self.instances.insert(plugin_id.to_owned(), fresh);
+            self.stats.rebuilds += 1;
+        }
+        Ok(())
+    }
+
+    fn drain_logs(&mut self, plugin_id: &str, store: &mut Store<WasmState>) {
+        for entry in std::mem::take(&mut store.data_mut().logs) {
+            self.logs.push(PluginLog {
+                plugin_id: plugin_id.to_owned(),
+                level: entry.level,
+                message: entry.message,
+            });
+        }
+    }
+}
+
+impl PluginRuntime for WasmRuntime {
+    fn load(&mut self, manifest: &PluginManifest, component: &[u8]) -> Result<(), PluginError> {
+        let plugin_id = manifest.id.clone();
+        if self.instances.contains_key(&plugin_id) {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 已加载")));
+        }
+        let module = Module::new(&self.engine, component).map_err(|error| {
+            wasm_error(
+                &format!("插件 `{plugin_id}` 编译 WASM 组件（期望 .wasm 二进制）"),
+                error,
+            )
+        })?;
+        let permissions = manifest.permissions.clone();
+        if let Some(defaults) = manifest.config_defaults() {
+            self.apply_config_defaults(&plugin_id, &defaults)?;
+        }
+        let mut instance = self.instantiate(&module, &plugin_id, &permissions)?;
+        // `atlas_on_load` 期间写入 Store 内的日志/违规并入运行时队列（供宿主取走）。
+        for entry in std::mem::take(&mut instance.store.data_mut().logs) {
+            self.logs.push(PluginLogLine {
+                plugin_id: plugin_id.clone(),
+                level: entry.level,
+                message: entry.message,
+            });
+        }
+        for (prefix, name, description, level) in
+            std::mem::take(&mut instance.store.data_mut().registrations)
+        {
+            self.pending_registrations.push(CommandRegistration {
+                plugin_id: plugin_id.clone(),
+                prefix,
+                name,
+                description,
+                level,
+            });
+        }
+        for (prefix, name, spec) in std::mem::take(&mut instance.store.data_mut().command_args) {
+            self.pending_command_args.push(CommandArgsUpdate {
+                plugin_id: plugin_id.clone(),
+                prefix,
+                name,
+                spec,
+            });
+        }
+        for (capability, api) in std::mem::take(&mut instance.store.data_mut().violations) {
+            self.pending_violations.push(CapabilityViolation {
+                plugin_id: plugin_id.clone(),
+                capability,
+                api,
+            });
+        }
+        self.report_subscriptions(&plugin_id, &mut instance.store);
+        self.instances.insert(plugin_id, instance);
+        self.stats.loads += 1;
+        Ok(())
+    }
+
+    fn unload(&mut self, plugin_id: &str) -> Result<(), PluginError> {
+        let Some(mut instance) = self.instances.remove(plugin_id) else {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
+        };
+        self.stats.unloads += 1;
+        let result = if let Some(on_unload) = instance.on_unload.as_ref() {
+            match arm(&mut instance.store, &self.config) {
+                Ok(()) => on_unload
+                    .call(&mut instance.store, ())
+                    .map_err(|error| wasm_error("atlas_on_unload", error)),
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(0)
+        };
+        self.drain_logs(plugin_id, &mut instance.store);
+        for (capability, api) in std::mem::take(&mut instance.store.data_mut().violations) {
+            self.pending_violations.push(CapabilityViolation {
+                plugin_id: plugin_id.to_owned(),
+                capability,
+                api,
+            });
+        }
+        instance.store.data_mut().registrations.clear();
+        instance.store.data_mut().replies.clear();
+        match result {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 的 `atlas_on_unload` 返回错误码 {code}"
+            ))),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn on_event(&mut self, plugin_id: &str, event: &Event) -> Result<(), PluginError> {
+        self.ensure_instance(plugin_id)?;
+        if self.config.max_handles < 2 {
+            self.stats.events_failed += 1;
+            return Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 句柄配额不足（事件回调需要 2 个句柄，上限 {}）",
+                self.config.max_handles
+            )));
+        }
+        let name = event.name.as_bytes().to_vec();
+        let payload = event_payload_text(event).into_bytes();
+        let Some(instance) = self.instances.get_mut(plugin_id) else {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
+        };
+        // 仅处理命令的插件没有 `atlas_on_event`：事件分发为无操作（仍计入已分发事件）。
+        let Some(on_event) = instance.on_event.as_ref() else {
+            return Ok(());
+        };
+        {
+            let state = instance.store.data_mut();
+            state.handles.clear();
+            state.handles.push(name);
+            state.handles.push(payload);
+            state.event_payload = Some(event.payload.clone());
+        }
+        let armed = arm(&mut instance.store, &self.config);
+        let outcome: Result<i32, (Option<String>, String)> = match armed {
+            Ok(()) => match on_event.call(&mut instance.store, (0, 1)) {
+                Ok(code) => Ok(code),
+                Err(error) => {
+                    let kind = trap_kind(&error);
+                    Err((kind, error.to_string()))
+                }
+            },
+            Err(error) => Err((None, error.to_string())),
+        };
+        // 收集本次回调产生的插件日志/命令注册（`atlas` 宿主函数写入 Store 内的状态）。
+        for entry in std::mem::take(&mut instance.store.data_mut().logs) {
+            self.logs.push(PluginLog {
+                plugin_id: plugin_id.to_owned(),
+                level: entry.level,
+                message: entry.message,
+            });
+        }
+        for (prefix, name, description, level) in
+            std::mem::take(&mut instance.store.data_mut().registrations)
+        {
+            self.pending_registrations.push(CommandRegistration {
+                plugin_id: plugin_id.to_owned(),
+                prefix,
+                name,
+                description,
+                level,
+            });
+        }
+        for (prefix, name, spec) in std::mem::take(&mut instance.store.data_mut().command_args) {
+            self.pending_command_args.push(CommandArgsUpdate {
+                plugin_id: plugin_id.to_owned(),
+                prefix,
+                name,
+                spec,
+            });
+        }
+        for (capability, api) in std::mem::take(&mut instance.store.data_mut().violations) {
+            self.pending_violations.push(CapabilityViolation {
+                plugin_id: plugin_id.to_owned(),
+                capability,
+                api,
+            });
+        }
+        let subscriptions = instance.store.data().subscriptions.clone();
+        if !subscriptions.is_empty() {
+            self.pending_subscriptions.push(SubscriptionUpdate {
+                plugin_id: plugin_id.to_owned(),
+                patterns: subscriptions,
+            });
+        }
+        instance.store.data_mut().replies.clear();
+        instance.store.data_mut().event_payload = None;
+        match outcome {
+            Ok(0) => {
+                self.stats.events_ok += 1;
+                Ok(())
+            }
+            Ok(code) => {
+                self.stats.events_failed += 1;
+                Err(PluginError::Io(format!(
+                    "插件 `{plugin_id}` 事件 `{}` 返回错误码 {code}",
+                    event.name
+                )))
+            }
+            Err((kind, message)) => {
+                if kind.is_some() {
+                    self.stats.traps += 1;
+                    if let Some(instance) = self.instances.get_mut(plugin_id) {
+                        instance.needs_rebuild = true;
+                    }
+                }
+                self.stats.events_failed += 1;
+                match kind {
+                    Some(kind) => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 事件 `{}` trap：{kind}（{message}）",
+                        event.name
+                    ))),
+                    None => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 事件 `{}` 执行失败：{message}",
+                        event.name
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn take_logs(&mut self) -> Vec<PluginLogLine> {
+        std::mem::take(&mut self.logs)
+    }
+
+    fn take_command_registrations(&mut self) -> Vec<CommandRegistration> {
+        std::mem::take(&mut self.pending_registrations)
+    }
+
+    fn take_subscriptions(&mut self) -> Vec<SubscriptionUpdate> {
+        std::mem::take(&mut self.pending_subscriptions)
+    }
+
+    fn take_command_args(&mut self) -> Vec<CommandArgsUpdate> {
+        std::mem::take(&mut self.pending_command_args)
+    }
+
+    fn set_config_dir(&mut self, dir: PathBuf) {
+        self.config_dir = Some(dir.clone());
+        for (plugin_id, instance) in self.instances.iter_mut() {
+            instance.store.data_mut().config_path = Some(dir.join(plugin_id).join("config.yml"));
+        }
+    }
+
+    fn set_permissions(&mut self, permissions: &PermissionFile) {
+        if self.permission_file.as_ref() == Some(permissions) {
+            return;
+        }
+        self.permission_file = Some(permissions.clone());
+        for instance in self.instances.values_mut() {
+            instance.store.data_mut().permission_file = Some(permissions.clone());
+        }
+    }
+
+    fn take_violations(&mut self) -> Vec<CapabilityViolation> {
+        std::mem::take(&mut self.pending_violations)
+    }
+
+    fn on_command(
+        &mut self,
+        plugin_id: &str,
+        name: &str,
+        args: &str,
+        source_level: u8,
+        source: &str,
+    ) -> Result<Vec<String>, PluginError> {
+        self.ensure_instance(plugin_id)?;
+        if self.config.max_handles < 3 {
+            self.stats.commands_failed += 1;
+            return Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 句柄配额不足（命令回调需要 3 个句柄，上限 {}）",
+                self.config.max_handles
+            )));
+        }
+        let Some(instance) = self.instances.get_mut(plugin_id) else {
+            return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
+        };
+        let Some(on_command) = instance.on_command.as_ref() else {
+            self.stats.commands_failed += 1;
+            return Err(PluginError::Io(format!(
+                "插件 `{plugin_id}` 未导出 `atlas_on_command(name: i64, args: i64, level: i32, source: i64) -> i32`"
+            )));
+        };
+        {
+            let state = instance.store.data_mut();
+            state.handles.clear();
+            state.handles.push(name.as_bytes().to_vec());
+            state.handles.push(args.as_bytes().to_vec());
+            state.handles.push(source.as_bytes().to_vec());
+            state.replies.clear();
+        }
+        let armed = arm(&mut instance.store, &self.config);
+        let outcome: Result<i32, (Option<String>, String)> = match armed {
+            Ok(()) => {
+                match on_command.call(&mut instance.store, (0, 1, i32::from(source_level), 2)) {
+                    Ok(code) => Ok(code),
+                    Err(error) => {
+                        let kind = trap_kind(&error);
+                        Err((kind, error.to_string()))
+                    }
+                }
+            }
+            Err(error) => Err((None, error.to_string())),
+        };
+        let replies = std::mem::take(&mut instance.store.data_mut().replies);
+        for (prefix, name, description, level) in
+            std::mem::take(&mut instance.store.data_mut().registrations)
+        {
+            self.pending_registrations.push(CommandRegistration {
+                plugin_id: plugin_id.to_owned(),
+                prefix,
+                name,
+                description,
+                level,
+            });
+        }
+        for (prefix, name, spec) in std::mem::take(&mut instance.store.data_mut().command_args) {
+            self.pending_command_args.push(CommandArgsUpdate {
+                plugin_id: plugin_id.to_owned(),
+                prefix,
+                name,
+                spec,
+            });
+        }
+        for entry in std::mem::take(&mut instance.store.data_mut().logs) {
+            self.logs.push(PluginLog {
+                plugin_id: plugin_id.to_owned(),
+                level: entry.level,
+                message: entry.message,
+            });
+        }
+        for (capability, api) in std::mem::take(&mut instance.store.data_mut().violations) {
+            self.pending_violations.push(CapabilityViolation {
+                plugin_id: plugin_id.to_owned(),
+                capability,
+                api,
+            });
+        }
+        let subscriptions = instance.store.data().subscriptions.clone();
+        if !subscriptions.is_empty() {
+            self.pending_subscriptions.push(SubscriptionUpdate {
+                plugin_id: plugin_id.to_owned(),
+                patterns: subscriptions,
+            });
+        }
+        match outcome {
+            Ok(0) => {
+                self.stats.commands_ok += 1;
+                Ok(replies)
+            }
+            Ok(code) => {
+                self.stats.commands_failed += 1;
+                Err(PluginError::Io(format!(
+                    "插件 `{plugin_id}` 命令 `{name}` 返回错误码 {code}"
+                )))
+            }
+            Err((kind, message)) => {
+                if kind.is_some() {
+                    self.stats.traps += 1;
+                    if let Some(instance) = self.instances.get_mut(plugin_id) {
+                        instance.needs_rebuild = true;
+                    }
+                }
+                self.stats.commands_failed += 1;
+                match kind {
+                    Some(kind) => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 命令 `{name}` trap：{kind}（{message}）"
+                    ))),
+                    None => Err(PluginError::Io(format!(
+                        "插件 `{plugin_id}` 命令 `{name}` 执行失败：{message}"
+                    ))),
+                }
+            }
+        }
+    }
+}

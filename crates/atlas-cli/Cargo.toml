@@ -1,0 +1,21 @@
+[package]
+name = "atlas-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+atlas-core = { path = "../atlas-core" }
+atlas-link = { path = "../atlas-link" }
+atlas-plugin = { path = "../atlas-plugin" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+wat = "1"

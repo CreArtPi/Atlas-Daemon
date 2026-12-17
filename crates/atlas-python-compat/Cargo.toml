@@ -1,0 +1,6 @@
+[package]
+name = "atlas-python-compat"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

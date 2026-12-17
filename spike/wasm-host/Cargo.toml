@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "atlas-s0-wasm-host"
+version = "0.1.0"
+edition = "2021"
+description = "S0 line 3 probe: wasmtime sandbox feasibility, quotas, trap recovery and payload boundary cost"
+
+[dependencies]
+wasmtime = { version = "51.0.1", default-features = false, features = [
+    "cranelift",
+    "runtime",
+    "std",
+    "wat",
+] }

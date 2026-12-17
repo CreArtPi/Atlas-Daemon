@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/atlas-core",
+    "crates/atlas-link",
+    "crates/atlas-plugin",
+    "crates/atlas-plugin-sdk",
+    "crates/atlas-python-compat",
+    "crates/atlas-cli",
+]
+exclude = ["spike"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

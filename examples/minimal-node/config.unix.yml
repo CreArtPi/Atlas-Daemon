@@ -1,0 +1,9 @@
+# Atlas 最小示例节点配置（Linux/macOS）——复制为工作目录中的 config.yml。
+# 服务端工作目录：`.` 表示节点工作目录本身（fake-server.sh 与 config.yml 同目录）。
+handler: vanilla
+server_start_command: sh fake-server.sh
+server_stop_command: stop
+working_directory: .
+plugin_directories:
+  - plugins
+watchdog_threshold: 10

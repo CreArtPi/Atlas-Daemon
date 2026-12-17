@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "atlas-s0-proc-parse"
+version = "0.1.0"
+edition = "2021"
+description = "S0 line 1 probe: child process takeover and log parsing"
+
+[dependencies]
+encoding_rs = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
