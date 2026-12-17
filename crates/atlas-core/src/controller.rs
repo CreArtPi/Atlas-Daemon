@@ -409,7 +409,10 @@ impl NodeController {
                     truncated = true;
                     break;
                 }
-                let bus_event = Event::new(event.name.clone(), EventPayload::Text(event.payload));
+                let bus_event = match event.cbor {
+                    Some(bytes) => Event::new(event.name.clone(), EventPayload::Cbor(bytes)),
+                    None => Event::new(event.name.clone(), EventPayload::Text(event.payload)),
+                };
                 let report = self.runtime.bus.dispatch(&bus_event);
                 if report.failed > 0 {
                     messages.push(format!(

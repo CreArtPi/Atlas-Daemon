@@ -157,6 +157,10 @@ pub trait PluginRuntime: Send {
     fn take_emitted_events(&mut self) -> Vec<EmittedEvent> {
         Vec::new()
     }
+    /// 取走执行器排队的 CBOR 自定义事件 `(plugin_id, name, bytes)`（`atlas.emit_event_cbor`）；默认空实现。
+    fn take_emitted_cbor_events(&mut self) -> Vec<(String, String, Vec<u8>)> {
+        Vec::new()
+    }
     /// 取走执行器排队的 RPC 方法导出 `(plugin_id, method)`（`atlas.rpc_export`）；默认空实现。
     fn take_rpc_exports(&mut self) -> Vec<(String, String)> {
         Vec::new()
@@ -1306,6 +1310,27 @@ impl PluginHost {
                 plugin_id: event.plugin_id,
                 name: event.name,
                 payload: event.payload,
+                cbor: None,
+            });
+        }
+        // CBOR 自定义事件（`emit_event_cbor`）：同样校验插件已加载与事件名已注册。
+        for (plugin_id, name, bytes) in self.runtime.take_emitted_cbor_events() {
+            if !self.loaded.iter().any(|plugin| plugin.id == plugin_id) {
+                continue;
+            }
+            if !self.custom_events.contains(&name) {
+                self.record_failure(
+                    &plugin_id,
+                    "event",
+                    format!("自定义事件 `{name}` 未注册（先调用 `atlas.register_event`）"),
+                );
+                continue;
+            }
+            out.push(PluginEmittedEvent {
+                plugin_id,
+                name,
+                payload: String::new(),
+                cbor: Some(bytes),
             });
         }
         out

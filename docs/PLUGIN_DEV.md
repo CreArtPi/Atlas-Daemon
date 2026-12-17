@@ -81,6 +81,7 @@
 | 插件间 RPC | ✅（P10） | `rpc_export`/`call_plugin` + `atlas_on_rpc` + `atlas.rpc_reply`（需 `rpc.export`/`rpc.call`） |
 | 后台异步 HTTP / HTTPS | ✅（P11/P12） | `http_request_async` → `atlas.http_response` 直接投递；`https://` 经系统 `curl` |
 | 沙箱外文件（允许根目录内） | ✅（P12） | `file_*_external`（需 `files.external`；`file_allowed_roots`） |
+| CBOR 结构化事件载荷 | ✅（P15） | `EventPayload::Cbor`；`cbor_from_json`/`cbor_to_json`/`emit_event_cbor`（`event.listen`） |
 | 库插件热加载（仅 RPC） | ✅（P13） | 仅需 `atlas_on_load` + `atlas_on_rpc`；`reload_changed`/`reload` 后重新导出 |
 | 查询权限等级 | ✅ | `permission_level`（需 `permission.read`） |
 | 结构化事件字段 | ✅ | `event_field`（事件回调内） |
@@ -458,6 +459,7 @@ loads: 1
 | `files.write` | `file_write` / `file_delete` | ✅ 生效（同上；写配额 `-5`） |
 | `files.external` | `file_*_external` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规；不在 `file_allowed_roots` 返回 `-5`） |
 | `player.manage` | `player_action` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
+| `event.listen` | `emit_event_cbor`（另：`register_event`/`emit_event`/`event_cancel`/`event_set_*`） | ✅ 生效（缺权限 `-3` + `permission` 违规） |
 | `http.request` | `http_request` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规；主机不在允许列表 `-5`） |
 | `rpc.call` | `call_plugin` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `rpc.export` | `rpc_export` | ✅ 生效（同上；导出方法供其他插件调用） |
@@ -577,6 +579,8 @@ config:
 | 玩家信息 | `player_info(name) -> Option<String>` | `player_info(name_ptr, name_len, out_ptr, out_len) -> i32` | — | JSON `{"name","uuid","online"}`；无权限；名称 1–32 无空白/控制字符（否则 `-2`）；UUID/在线大小写不敏感；`cmd` 为默认快照 |
 | RPC 导出方法 | `rpc_export(method) -> i32` | `rpc_export(method_ptr, method_len) -> i32` | `rpc.export` | 方法名 1–64 `[A-Za-z0-9_.:-]`；≤64 方法/回调；`0` 入队、`-2` 非法、`-3` 权限；配合 `atlas_on_rpc(method_handle, payload_handle) -> i32`（`atlas.reply` 返回结果） |
 | RPC 调用 | `call_plugin(target, method, payload) -> i32` | `call_plugin(target_ptr, target_len, method_ptr, method_len, payload_ptr, payload_len) -> i32` | `rpc.call` | 目标 ID `[a-z][a-z0-9_]*`；payload ≤8192；≤16 调用/回调；`0` 入队、`-2` 非法、`-3` 权限；结果经 `atlas.rpc_reply` 事件直接投递 |
+| CBOR 编解码 | `cbor_from_json(json) -> Option<Vec<u8>>` / `cbor_to_json(cbor) -> Option<String>` | `cbor_from_json(json, out, out_len)` / `cbor_to_json(cbor, out, out_len)` | — | JSON 子集 ↔ CBOR；≤8192；`-2` 非法、`-6` 缓冲不足 |
+| CBOR 事件 | `emit_event_cbor(name, cbor) -> i32` | `emit_event_cbor(name_ptr, name_len, cbor_ptr, cbor_len) -> i32` | `event.listen` | 须先 `register_event`；CBOR 合法且 ≤8192；`0`/`-2`/`-3`；事件 `kind=cbor`/`cbor.hex`/`cbor.byte_length` |
 | 异步 HTTP | `http_request_async(method, url, headers, body) -> i32` | `http_request_async(method_ptr, method_len, url_ptr, url_len, headers_ptr, headers_len, body_ptr, body_len) -> i32` | `http.request` | 入队即返回 `0`（≤4/回调）；后台线程执行；完成时 `atlas.http_response` 直接投递发起方；`-2`/`-3`/`-5` |
 | 沙箱外文件 | `file_read_external`/`file_write_external`/`file_delete_external`/`file_list_external` | 同左（`(path, out, out_len)` 等） | `files.external` | 绝对路径且在 `file_allowed_roots` 内、禁 `..`、规范路径校验防符号链接；≤1 MiB；`-1`/`-2`/`-3`/`-4`/`-5`/`-6` |
 | HTTP 请求 | `http_request(method, url, headers, body) -> Option<String>` / `http_get(url)` | `http_request(method_ptr, method_len, url_ptr, url_len, headers_ptr, headers_len, body_ptr, body_len, out_ptr, out_len) -> i32` | `http.request` | 仅明文 `http://`；主机须在 `http_allowed_hosts`；响应 JSON `{"status","headers","body"}`；`-2` 参数/URL、`-3` 权限、`-4` 网络/解析、`-5` 主机不允许、`-6` 缓冲不足；阻塞超时 5s；请求 ≤64 KiB、响应 ≤256 KiB |
@@ -681,6 +685,7 @@ extern "C" {
 | `mcdr.plugin_loaded` | ✅（P1 派发） | 事件名 | 载荷 | 插件加载成功后派发给全部已加载插件（含新插件），载荷 `plugin:<id>`（`EventPayload::Plugin`） |
 | `mcdr.plugin_unloaded` | ✅（P1 派发） | 事件名 | 载荷 | 插件卸载/禁用/重载/自动禁用后派发给剩余已加载插件，载荷 `plugin:<id>`；自动禁用先记 `disable` 失败 |
 | `mcdr.mcdr_start` | ✅（P1 派发） | 事件名 | 载荷 | `run` 启动、插件加载与事件转发就绪后、服务端启动前经事件总线派发（payload `none`） |
+| 自定义事件（CBOR，`emit_event_cbor`） | ✅（P15 派发） | 事件名 | CBOR 字节 | 事件名须先 `register_event`；`EventPayload::Cbor`；`kind=cbor`、`cbor.hex`、`cbor.byte_length`；payload 文本 `cbor:<hex>`；`cbor_from_json`/`cbor_to_json` 做 JSON 桥；文本/CBOR 自定义事件合计 ≤32/回调、≤64/轮；`cmd` 不派发 |
 | `atlas.http_response` | ✅（P11 直接投递） | 事件名 | JSON 文本 | 仅投递给发起方（不经事件总线、不打印 `[event]`）；`{"id","ok","response"|"error"}`；受订阅过滤；`cmd` 不处理 |
 | `atlas.rpc_reply` | ✅（P10 直接投递） | 事件名 | JSON 文本 | 仅投递给调用方插件（不经事件总线、不打印 `[event]`）；`{"id","from","ok","payload"|"error"}`；受订阅过滤；`cmd` 不处理 RPC 队列 |
 | 自定义事件（`register_event`） | ✅（P3 派发） | 事件名 | 载荷 | 名称 1–64 `[A-Za-z0-9_.:-]`，不得为内置/`mcdr.`/`atlas.`；`emit_event(name, payload)` → `EventPayload::Text`；总线兜底监听器转发（内置事件不走兜底；CLI 打印优先 1000、插件 2000）；`cmd` 不派发 |
@@ -841,6 +846,7 @@ let reply = format!("{}：你好，{target}", command.name);
 - **库插件（P13）**：插件至少导出 `atlas_on_event`/`atlas_on_command`/`atlas_on_rpc` 之一；库插件可只导出 `atlas_on_load` + `atlas_on_rpc`；参与 `dependencies` 加载；`reload_changed`/`reload`/`reloadall` 后 RPC 方法重新导出；无组件模型/共享内存。
 - **玩家处置（P14）**：`player_action`（`player.manage`；`kick`/`ban`/`unban`）校验玩家名/原因后转 `/kick`/`/ban`/`/pardon` 放入服务端写入队列（与 `server_write` 共用；服务端未运行回显失败）；`player_kick`/`player_ban`/`player_unban` 便捷封装；玩家权限用 `permission_level(player)`；不直接改权限/封禁数据。
 - **SDK 模板工程**：`examples/plugin-template/`（`Cargo.toml`、`manifest.yml`、`src/lib.rs`、`README.md`）；演示事件订阅、`!!hello` 命令、配置默认值与日志/回复；构建 `cargo build --release --target wasm32-unknown-unknown`；已用 `cargo check --manifest-path examples/plugin-template/Cargo.toml --target wasm32-unknown-unknown` 验证；修复 SDK `PermissionLevel::as_u8`。
+- **CBOR 结构化载荷（P15）**：`EventPayload::Cbor`；`cbor_from_json`/`cbor_to_json`（JSON 子集 ↔ CBOR；≤8192；`-2`/`-6`；字节串/非文本映射键不能转 JSON）；`emit_event_cbor`（`event.listen`；须先 `register_event`；CBOR 合法；≤8192；与文本自定义事件合计 ≤32/回调、≤64/轮）；字段 `kind=cbor`/`cbor.hex`/`cbor.byte_length`、payload 文本 `cbor:<hex>`；CLI 打印 `[event] name | cbor:<hex>`；SDK 同步 `EventPayload::Cbor` 与包装；CBOR 模块位于 `atlas-core::cbor`（`atlas-link::cbor` re-export 兼容）。
 - 夹具与测试（P11–P13）：`crates/atlas-plugin/tests/p11_features.rs`（2：异步回复事件、缺权限）；`p12_features.rs`（2：外部文件读写列删、越界与缺权限）；`p13_features.rs`（2：库插件依赖加载、热重载更新 RPC）；夹具 `p13_lib.wat`/`p13_lib_v2.wat`/`p13_client.wat`；CLI e2e `run_async_http_delivers_response_event`、`run_library_plugin_rpc_and_hot_reload`。
 
 ## 9. 沙箱、配额与失败策略
@@ -1110,7 +1116,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/fixtures/{p8_modify,p8_payload,p8_cancel}.wat` | P8 夹具：Info 消息修改、载荷替换、全局取消（订阅 general_info） |
 | `crates/atlas-plugin/tests/p8_features.rs` | P8 集成测试（3 个）：Info 消息修改、载荷替换、全局取消 |
 | `crates/atlas-plugin/tests/p9_features.rs` | P9 HTTP 客户端测试（2 个）：本地 HTTP 响应/请求头、缺权限与允许列表拒绝 |
-| `crates/atlas-plugin/tests/{p10_features,p11_features,p12_features,p13_features,p14_features}.rs` | P10–P14 集成测试：RPC、异步 HTTP、沙箱外文件、库插件热重载、玩家处置 |
+| `crates/atlas-plugin/tests/{p10_features,p11_features,p12_features,p13_features,p14_features,p15_features}.rs` | P10–P15 集成测试：RPC、异步 HTTP、沙箱外文件、库插件热重载、玩家处置、CBOR 载荷 |
+| `crates/atlas-plugin/tests/fixtures/{p15_cbor,p15_reader}.wat` | P15 夹具：CBOR 编解码+派发、CBOR 字段读取 |
 | `examples/plugin-template/` | Rust SDK 最小插件模板（wasm32 构建；事件/命令/配置示例） |
 | `crates/atlas-plugin/tests/fixtures/{p13_lib,p13_lib_v2,p13_client}.wat` | P13 库插件夹具（仅 RPC 的库、v2、调用方） |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |

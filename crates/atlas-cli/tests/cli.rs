@@ -5177,3 +5177,78 @@ fn p14_player_wat() -> &'static str {
     drop
     i32.const 0))"#
 }
+
+fn p15_cbor_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/p15_cbor.wat"
+    ))
+    .expect("valid p15_cbor WAT")
+}
+
+#[test]
+fn run_cbor_custom_event_payload() {
+    let dir = temp_dir("p15-cbor-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "cbor_emit",
+        "1.0.0",
+        &[],
+        &["command.register", "event.listen"],
+        &p15_cbor_plugin_wasm(),
+    );
+    write_dev_plugin_with_permissions(
+        &dir,
+        "obs",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &event_logger_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!cbor\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(900));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("[MCDR] cbor-ok"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[event] demo:cbor | cbor:a1616101"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("[plugin:obs] demo:cbor"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[plugin:obs] cbor:a1616101"),
+        "stdout={stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

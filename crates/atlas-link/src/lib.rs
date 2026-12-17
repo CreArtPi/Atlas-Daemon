@@ -29,7 +29,7 @@
 //! 停止路径接入；私钥静态加密/备份/轮换流程（FR-XS-24 其余部分）。
 
 pub mod batch;
-pub mod cbor;
+pub use atlas_core::cbor;
 pub mod client;
 pub mod envelope;
 pub mod error;

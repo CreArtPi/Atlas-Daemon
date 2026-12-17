@@ -52,6 +52,10 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P15 新增（详见 USAGE §5.3.2/§11.19）：CBOR 结构化载荷——`cbor_from_json(json, out, out_len)` /
+//!   `cbor_to_json(cbor, out, out_len)`（JSON 子集 ↔ CBOR 结构；≤8192 字节；无权限；`-2` 非法、`-6` 缓冲不足）；
+//!   `emit_event_cbor(name, cbor)`（需 `event.listen`；校验 CBOR 合法；事件以 `EventPayload::Cbor` 派发；
+//!   订阅/事件字段：`kind=cbor`、`cbor.hex`、`cbor.byte_length`、payload 文本 `cbor:<hex>`；需先注册事件名）；
 //! - P14 新增（详见 USAGE §5.3.2/§11.17）：玩家处置 `player_action(action, player, reason) -> i32`
 //!   （`kick`/`ban`/`unban`；需 `player.manage`；玩家名 `[A-Za-z0-9_]{1,32}`、原因 ≤128 无控制字符；
 //!   校验后转成 `/kick`/`/ban`/`/pardon` 服务端命令入队，由控制循环写入服务端 stdin；服务端未运行回显失败）；
@@ -118,6 +122,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use atlas_core::cbor::Cbor;
 use atlas_core::command::{CommandSource, PermissionResolver};
 use atlas_core::config::{Config as PluginConfig, ConfigValue};
 use atlas_core::event::{Event, EventPayload, InfoSource};
@@ -271,6 +276,8 @@ struct WasmState {
     custom_event_registrations: Vec<String>,
     /// `atlas.emit_event` 暂存的自定义事件 `(name, payload)`。
     emitted_events: Vec<(String, String)>,
+    /// `atlas.emit_event_cbor` 暂存的 CBOR 自定义事件 `(name, bytes)`。
+    emitted_cbor_events: Vec<(String, Vec<u8>)>,
     /// `atlas.rpc_export` 暂存的方法名。
     rpc_exports: Vec<String>,
     /// `atlas.call_plugin` 暂存的调用 `(target, method, payload)`。
@@ -487,6 +494,7 @@ fn event_field_value(payload: &EventPayload, field: &str) -> Option<String> {
                 EventPayload::Player { .. } => "player",
                 EventPayload::Plugin { .. } => "plugin",
                 EventPayload::Text(_) => "text",
+                EventPayload::Cbor(_) => "cbor",
             }
             .to_owned(),
         ),
@@ -522,6 +530,14 @@ fn event_field_value(payload: &EventPayload, field: &str) -> Option<String> {
         },
         "text.value" => match payload {
             EventPayload::Text(text) => Some(text.clone()),
+            _ => None,
+        },
+        "cbor.hex" => match payload {
+            EventPayload::Cbor(bytes) => Some(hex_encode(bytes)),
+            _ => None,
+        },
+        "cbor.byte_length" => match payload {
+            EventPayload::Cbor(bytes) => Some(bytes.len().to_string()),
             _ => None,
         },
         _ => None,
@@ -689,6 +705,7 @@ struct SideEffects {
     cancelled_tasks: Vec<i32>,
     custom_event_registrations: Vec<String>,
     emitted_events: Vec<(String, String)>,
+    emitted_cbor_events: Vec<(String, Vec<u8>)>,
     rpc_exports: Vec<String>,
     rpc_calls: Vec<(String, String, String)>,
     async_http_requests: Vec<(String, String, String, Vec<u8>)>,
@@ -708,6 +725,7 @@ fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
         cancelled_tasks: std::mem::take(&mut state.cancelled_tasks),
         custom_event_registrations: std::mem::take(&mut state.custom_event_registrations),
         emitted_events: std::mem::take(&mut state.emitted_events),
+        emitted_cbor_events: std::mem::take(&mut state.emitted_cbor_events),
         rpc_exports: std::mem::take(&mut state.rpc_exports),
         rpc_calls: std::mem::take(&mut state.rpc_calls),
         async_http_requests: std::mem::take(&mut state.async_http_requests),
@@ -2502,6 +2520,112 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
     linker
         .func_wrap(
             "atlas",
+            "cbor_from_json",
+            |mut caller: Caller<'_, WasmState>,
+             json_ptr: i32,
+             json_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let Some(json) = read_guest_string(&mut caller, json_ptr, json_len) else {
+                    return -2;
+                };
+                let Ok(value) = crate::json::parse_json(&json) else {
+                    return -2;
+                };
+                let Ok(cbor) = config_to_cbor(&value) else {
+                    return -2;
+                };
+                let bytes = cbor.encode();
+                if bytes.len() > 8192 {
+                    return -2;
+                }
+                let len = bytes.len();
+                if out_ptr != 0 && (out_len as usize) < len {
+                    return -6;
+                }
+                if out_ptr != 0 && !write_guest_bytes(&mut caller, out_ptr, &bytes) {
+                    return -2;
+                }
+                len.min(i32::MAX as usize) as i32
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 cbor_from_json", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "cbor_to_json",
+            |mut caller: Caller<'_, WasmState>,
+             cbor_ptr: i32,
+             cbor_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 || cbor_len < 0 || cbor_len > 8192 {
+                    return -2;
+                }
+                let Some(bytes) = read_guest_bytes(&mut caller, cbor_ptr, cbor_len) else {
+                    return -2;
+                };
+                let Ok(cbor) = Cbor::decode(&bytes) else {
+                    return -2;
+                };
+                let Ok(value) = cbor_to_config(&cbor) else {
+                    return -2;
+                };
+                let text = crate::json::to_json(&value);
+                let len = text.len();
+                if out_ptr != 0 && (out_len as usize) < len {
+                    return -6;
+                }
+                if out_ptr != 0 && !write_guest_bytes(&mut caller, out_ptr, text.as_bytes()) {
+                    return -2;
+                }
+                len.min(i32::MAX as usize) as i32
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 cbor_to_json", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "emit_event_cbor",
+            |mut caller: Caller<'_, WasmState>,
+             name_ptr: i32,
+             name_len: i32,
+             cbor_ptr: i32,
+             cbor_len: i32|
+             -> i32 {
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                if !validate_plugin_event_name(&name) || cbor_len < 0 || cbor_len > 8192 {
+                    return -2;
+                }
+                let Some(bytes) = read_guest_bytes(&mut caller, cbor_ptr, cbor_len) else {
+                    return -2;
+                };
+                if Cbor::decode(&bytes).is_err() {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "event.listen") {
+                    state.violations.push(("event.listen", "emit_event_cbor"));
+                    return -3;
+                }
+                if state.emitted_events.len() + state.emitted_cbor_events.len() >= 32 {
+                    return -2;
+                }
+                state.emitted_cbor_events.push((name, bytes));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 emit_event_cbor", error))?;
+    linker
+        .func_wrap(
+            "atlas",
             "file_write",
             |mut caller: Caller<'_, WasmState>,
              path_ptr: i32,
@@ -3165,7 +3289,81 @@ fn event_payload_text(event: &Event) -> String {
         EventPayload::Player { name } => format!("player:{name}"),
         EventPayload::Text(text) => format!("text:{text}"),
         EventPayload::Plugin { id } => format!("plugin:{id}"),
+        EventPayload::Cbor(bytes) => format!("cbor:{}", hex_encode(&bytes)),
     }
+}
+
+/// 字节转小写十六进制。
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// `ConfigValue` → `Cbor`（JSON 子集 ↔ CBOR 结构；Bytes 仅在裸 CBOR 中使用）。
+fn config_to_cbor(value: &ConfigValue) -> Result<Cbor, ()> {
+    Ok(match value {
+        ConfigValue::Null => Cbor::Null,
+        ConfigValue::Bool(value) => Cbor::Bool(*value),
+        ConfigValue::Int(value) => {
+            if *value >= 0 {
+                Cbor::UInt(*value as u64)
+            } else {
+                Cbor::NInt(*value)
+            }
+        }
+        ConfigValue::Float(value) => Cbor::Float(*value),
+        ConfigValue::Str(value) => Cbor::Text(value.clone()),
+        ConfigValue::List(items) => Cbor::Array(
+            items
+                .iter()
+                .map(config_to_cbor)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        ConfigValue::Map(entries) => Cbor::Map(
+            entries
+                .iter()
+                .map(|(key, value)| Ok((Cbor::Text(key.clone()), config_to_cbor(value)?)))
+                .collect::<Result<Vec<_>, ()>>()?,
+        ),
+    })
+}
+
+/// `Cbor` → `ConfigValue`（JSON 桥；字节串/非文本映射键/非有限浮点不支持 → `Err`）。
+fn cbor_to_config(value: &Cbor) -> Result<ConfigValue, ()> {
+    Ok(match value {
+        Cbor::Null => ConfigValue::Null,
+        Cbor::Bool(value) => ConfigValue::Bool(*value),
+        Cbor::UInt(value) => ConfigValue::Int(i64::try_from(*value).map_err(|_| ())?),
+        Cbor::NInt(value) => ConfigValue::Int(*value),
+        Cbor::Float(value) => {
+            if value.is_finite() {
+                ConfigValue::Float(*value)
+            } else {
+                ConfigValue::Null
+            }
+        }
+        Cbor::Text(value) => ConfigValue::Str(value.clone()),
+        Cbor::Bytes(_) => return Err(()),
+        Cbor::Array(items) => ConfigValue::List(
+            items
+                .iter()
+                .map(cbor_to_config)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Cbor::Map(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                let Cbor::Text(key) = key else {
+                    return Err(());
+                };
+                out.push((key.clone(), cbor_to_config(value)?));
+            }
+            ConfigValue::Map(out)
+        }
+    })
 }
 
 /// 后台 HTTP 结果（工作线程 → 主循环；由 `service_async` 轮询）。
@@ -3193,6 +3391,7 @@ pub struct WasmRuntime {
     pending_cancelled_events: Vec<(String, String)>,
     pending_custom_event_registrations: Vec<CustomEventRegistration>,
     pending_emitted_events: Vec<EmittedEvent>,
+    pending_emitted_cbor_events: Vec<(String, String, Vec<u8>)>,
     pending_rpc_exports: Vec<(String, String)>,
     pending_rpc_calls: Vec<(String, String, String, String)>,
     pending_async_http_requests: Vec<(String, String, String, String, Vec<u8>)>,
@@ -3243,6 +3442,7 @@ impl WasmRuntime {
             pending_cancelled_events: Vec::new(),
             pending_custom_event_registrations: Vec::new(),
             pending_emitted_events: Vec::new(),
+            pending_emitted_cbor_events: Vec::new(),
             pending_rpc_exports: Vec::new(),
             pending_rpc_calls: Vec::new(),
             pending_async_http_requests: Vec::new(),
@@ -3363,6 +3563,10 @@ impl WasmRuntime {
                 payload,
             });
         }
+        for (name, bytes) in effects.emitted_cbor_events {
+            self.pending_emitted_cbor_events
+                .push((plugin_id.to_owned(), name, bytes));
+        }
         for method in effects.rpc_exports {
             self.pending_rpc_exports
                 .push((plugin_id.to_owned(), method));
@@ -3446,6 +3650,7 @@ impl WasmRuntime {
             event_pending_message: None,
             custom_event_registrations: Vec::new(),
             emitted_events: Vec::new(),
+            emitted_cbor_events: Vec::new(),
             rpc_exports: Vec::new(),
             rpc_calls: Vec::new(),
             async_http_requests: Vec::new(),
@@ -3809,6 +4014,10 @@ impl PluginRuntime for WasmRuntime {
 
     fn take_emitted_events(&mut self) -> Vec<EmittedEvent> {
         std::mem::take(&mut self.pending_emitted_events)
+    }
+
+    fn take_emitted_cbor_events(&mut self) -> Vec<(String, String, Vec<u8>)> {
+        std::mem::take(&mut self.pending_emitted_cbor_events)
     }
 
     fn take_rpc_exports(&mut self) -> Vec<(String, String)> {

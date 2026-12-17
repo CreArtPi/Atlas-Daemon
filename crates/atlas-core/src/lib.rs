@@ -16,6 +16,7 @@
 //! 尚未实现：任务调度、插件生命周期、游戏内聊天命令解析、`atlas-cli run` 尚未切换到控制循环。
 
 pub mod builtin;
+pub mod cbor;
 pub mod command;
 pub mod config;
 pub mod controller;

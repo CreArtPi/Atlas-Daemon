@@ -322,6 +322,9 @@ config:                      # 可选：插件配置默认值（加载时合并�
 | `config_remove(key_ptr, key_len) -> i32` | 删除配置键（需 `config.write`）；`0` 成功、`-1` 不存在、`-2` 键非法、`-3` 权限、`-4` 存储 |
 | `event_cancel() -> i32` | **全局取消**当前事件：停止后续插件与后续事件总线监听器（含 CLI 打印/日志采集等；需 `event.listen`；仅事件回调内有效）；`0` 成功、`-1` 不在事件回调、`-3` 权限不足 |
 | `event_set_payload(ptr, len) -> i32` | 事件回调内把**生效载荷**替换为 `Text`（`len=0` → `None`；≤8192 字节；需 `event.listen`）；后续插件/总线监听器通过 `effective_payload` 看到新载荷；`0` 成功、`-1` 不在事件回调、`-2` 超长、`-3` 权限不足 |
+| `cbor_from_json(json_ptr, json_len, out_ptr, out_len) -> i32` | JSON 子集 → CBOR 字节（无权限；≤8192 字节；`out_ptr=0` 只查长度）；返回长度；`-2` JSON 非法/超限、`-6` 输出缓冲不足 |
+| `cbor_to_json(cbor_ptr, cbor_len, out_ptr, out_len) -> i32` | CBOR → JSON 文本（无权限；≤8192 字节；含字节串/非文本映射键 → `-2`）；返回长度；`-2` 非法、`-6` 缓冲不足 |
+| `emit_event_cbor(name_ptr, name_len, cbor_ptr, cbor_len) -> i32` | 派发 CBOR 自定义事件（需 `event.listen`；事件名须先 `register_event`；CBOR 须合法且 ≤8192 字节；单回调与文本自定义事件合计 ≤32 条）；`0` 入队、`-2` 非法、`-3` 权限；未注册时宿主记 `event` 失败 |
 | `file_read_external(path_ptr, path_len, out_ptr, out_len) -> i32` | 读沙箱外文件（需 `files.external`；绝对路径且在 `file_allowed_roots` 内；`..`/符号链接逃逸拒绝）；返回长度；缺失 `-1`、路径非法/是目录 `-2`、权限 `-3`、IO `-4`、不在允许目录 `-5` |
 | `file_write_external(path_ptr, path_len, data_ptr, data_len) -> i32` | 写沙箱外文件（需 `files.external`；父目录须存在且在允许根目录内；≤1 MiB；原子写）；`0` 成功、`-1` 父目录缺失、`-2` 路径非法、`-3`、`-4`、`-5` |
 | `file_delete_external(path_ptr, path_len) -> i32` | 删沙箱外文件（需 `files.external`；仅文件）；`0` 成功、`-1` 缺失、`-2` 路径非法/目录、`-3`、`-4`、`-5` |
@@ -470,6 +473,7 @@ atlas::atlas_on_command!(|command| {
 - **插件间 RPC（P10）**：目标插件在 `atlas_on_load` 调 `rpc_export(method)`（需 `rpc.export`；≤64 方法/回调）并导出 `atlas_on_rpc(method_handle, payload_handle) -> i32`（`0` 成功；用 `atlas.reply` 返回结果，多行以 `\n` 连接；非 0/失败返回错误）；调用方调 `call_plugin(target, method, payload)`（需 `rpc.call`；payload ≤8192；≤16 调用/回调；`0` 入队）。控制循环处理队列（单轮 ≤32 条）调用目标 `atlas_on_rpc`，再把 `atlas.rpc_reply` 事件（`EventPayload::Text` JSON `{"id":N,"from":"target","ok":true,"payload":"..."}` 或 `{"id":N,"from":"target","ok":false,"error":"..."}`）**直接投递**给调用方插件（不经事件总线；不打印 `[event]`；受订阅过滤：无订阅或匹配 `atlas.rpc_reply`/`atlas.*`/`*`；`atlas_on_event` 接收；`event_field(text.value)` 得 JSON）。目标未加载/方法未导出/回调失败 → 错误回复 + `[MCDR] 插件 RPC 调用失败（...）`；`rpc_methods` 在加载/重载时重置（`on_load` 重新导出）；`cmd` 不处理 RPC 队列。RPC 为**同步分步**处理，非并发；嵌套调用在后续循环/下一轮处理；无超时（目标回调受 fuel/epoch 配额约束）。
 - **玩家处置（P14）**：`player_action(action, player, reason)`（需 `player.manage`；`kick`/`ban`/`unban`；玩家名 `[A-Za-z0-9_]{1,32}`、原因 ≤128 无控制字符）；校验后转成 `/kick <player> [reason]`、`/ban <player> [reason]`、`/pardon <player>` 放入服务端写入队列（与 `server_write` 同一队列/上限；控制循环写入服务端 stdin；服务端未运行回显 `请求写服务端失败`）；不直接改 `permission.yml`/封禁文件（由服务端命令生效）；玩家权限查询用 `permission_level(player)`（`permission.read`，返回 0–4）；`player_info` 提供在线/UUID。
 - **SDK 模板工程**：`examples/plugin-template/`（Rust + `atlas-plugin-sdk`；`manifest.yml` + `src/lib.rs` + README）；构建：`rustup target add wasm32-unknown-unknown`、`cargo build --release --target wasm32-unknown-unknown`，产物复制为 `plugins/template_demo/plugin.wasm`；已用 `cargo check --manifest-path examples/plugin-template/Cargo.toml --target wasm32-unknown-unknown` 验证；同时修复 SDK `PermissionLevel::as_u8`（wasm32 构建失败）。
+- **CBOR 结构化载荷（P15）**：`cbor_from_json`/`cbor_to_json`（无权限；JSON 子集 ↔ CBOR；≤8192 字节；字节串/非文本映射键在 `cbor_to_json` 返回 `-2`）；`emit_event_cbor(name, cbor)`（需 `event.listen`；事件名须先 `register_event`；校验 CBOR 合法；经自定义事件总线派发，`EventPayload::Cbor`）；订阅/事件字段：`kind=cbor`、`cbor.hex`（小写十六进制）、`cbor.byte_length`、payload 文本 `cbor:<hex>`（CLI 打印 `[event] name | cbor:<hex>`；`event_field` 在事件回调内可读）；文本与 CBOR 自定义事件共用单回调 ≤32 条与单轮 ≤64 条上限；`cmd` 不派发。CBOR 子集编解码在 `atlas-core::cbor`（`atlas-link::cbor` 保持 re-export）。SDK `EventPayload::Cbor` 与 `cbor_from_json`/`cbor_to_json`/`emit_event_cbor`。
 - **失败记录持久化**：`PluginHost::with_failure_store(path)`（CLI 固定为 `.atlas/state/plugin-failures.log`）。每行 `stage\tplugin_id\tmessage`（`\`/`\n`/`\r`/`\t` 转义），原子写回，最多保留最近 200 条；启动时加载历史记录并计入 `historical_failure_count()`，`run` 不重复打印/上报历史失败，但 `plugin info`/`!!help` 可见；`cmd` 每次运行同样加载并追加。
 
 ### 5.4 安装/使用一个插件（开发形态 → `.atlas`）
@@ -654,7 +658,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：CBOR 结构化载荷、WASM 组件模型/共享内存库、内建 TLS（HTTPS 依赖系统 curl）、玩家权限/玩家处置、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
-- **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）；插件可修改生效载荷（`event_set_payload`/`event_set_info_message`）并全局取消（`event_cancel`）；插件转发优先级 500（先于默认 1000 内置监听器）；已执行监听器/模块上报不回滚；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
+- **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）或 `EventPayload::Cbor`（`cbor:<hex>`，P15）；插件可修改生效载荷（`event_set_payload`/`event_set_info_message`）并全局取消（`event_cancel`）；插件转发优先级 500（先于默认 1000 内置监听器）；已执行监听器/模块上报不回滚；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
 - **签名**：本地静态信任根与吊销列表；无在线吊销拉取/缓存、证书链/时间戳、独立密钥库与轮换；默认策略 `warn` 待定稿。
 - **日志/失败**：插件日志已输出控制台并写入本地运行日志（`logs/MCDR.log`，`[plugin:<id>] ...`）与上报 `log.entry@v1`；插件失败可查（`plugin info`/`[plugin]`/`!!help` 摘要）并持久化到 `.atlas/state/plugin-failures.log`（最多 200 条；无时间戳/时间窗）；节点 `[link]`/`[gate]` 日志未入本地日志与上报；CAP-02 仅运行日志（跨服追踪/审计日志未落盘、无后台清理、未 fsync）。
@@ -666,7 +670,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 314 个）
+# 工作区测试（当前 317 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -875,3 +879,12 @@ cargo test -p atlas-cli --test cli
 - 新增 `examples/plugin-template/`：最小 Rust 插件工程（事件订阅、`!!hello` 命令、配置默认值、日志/回复）+ manifest + README（wasm32 构建与安装步骤）。
 - 修复 `atlas-plugin-sdk` 的 `PermissionLevel::as_u8` 缺失（此前在 wasm32 目标编译 `permission_set` 辅助函数时报错）；已用 wasm32 目标 `cargo check` 验证模板。
 - 仍未做：WASM 组件模型/共享内存库、内建 TLS（HTTPS 依赖系统 curl）、CBOR 结构化事件载荷、CLI 交互式 Tab 补全（已有 `suggest`/`atlas_on_complete` 补全 API 与 `!!` 补全输出，无终端行编辑器）。
+
+### 11.19 P15 批次新增：CBOR 结构化载荷（向后兼容）
+
+2026-12 P15 批次新增 CBOR 结构化事件载荷；无新增权限（`emit_event_cbor` 复用 `event.listen`，转换函数无权限）：
+
+- `atlas_core::event::EventPayload` 新增 `Cbor(Vec<u8>)`；`kind=cbor`、`cbor.hex`（小写 hex）、`cbor.byte_length`、payload 文本 `cbor:<hex>`；CLI 打印 `[event] <name> | cbor:<hex>`；SDK 同步 `EventPayload::Cbor`。
+- 新增导入：`cbor_from_json`/`cbor_to_json`（JSON 子集 ↔ CBOR；≤8192 字节；无权限；`-2`/`-6`）、`emit_event_cbor(name, cbor)`（需 `event.listen`；须先 `register_event`；校验 CBOR 合法；≤8192 字节；文本/CBOR 自定义事件合计单回调 ≤32 条）；`cmd` 不派发。
+- CBOR 子集编解码从 `atlas-link` 迁至 `atlas-core::cbor`（`atlas-link` 增加 `atlas-core` 依赖并 re-export `cbor`，旧路径 `atlas_link::cbor` 兼容）。
+- JSON 桥限制：`cbor_to_json` 拒绝字节串与非文本映射键（`-2`）；非有限浮点转 `null`；裸 CBOR 事件可含字节串（仅 `cbor.hex` 可读）。

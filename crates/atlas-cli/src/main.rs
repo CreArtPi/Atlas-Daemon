@@ -237,6 +237,10 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         EventPayload::Player { name } => println!("[event] {} | {}", event.name, name),
         EventPayload::Text(text) => println!("[event] {} | {}", event.name, text),
         EventPayload::Plugin { id } => println!("[event] {} | {}", event.name, id),
+        EventPayload::Cbor(bytes) => {
+            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            println!("[event] {} | cbor:{}", event.name, hex);
+        }
         EventPayload::None => println!("[event] {}", event.name),
     });
     for name in events::ALL.into_iter().chain(events::ATLAS_EVENTS) {

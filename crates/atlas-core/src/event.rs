@@ -161,9 +161,16 @@ impl Info {
 pub enum EventPayload {
     None,
     Info(Info),
-    Player { name: String },
-    Plugin { id: String },
+    Player {
+        name: String,
+    },
+    Plugin {
+        id: String,
+    },
     Text(String),
+    /// 结构化 CBOR 载荷（自定义事件 emit_event_cbor；event_field(kind) == "cbor"；
+    /// event_field("cbor.hex") 得十六进制、event_field("cbor.byte_length") 得字节数）。
+    Cbor(Vec<u8>),
 }
 
 /// 一条事件。

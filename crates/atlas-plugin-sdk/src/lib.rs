@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`、`http_request_async`（HTTP/HTTPS（curl）；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`file_*_external`（沙箱外；`files.external`）、`player_info`（玩家名/UUID/在线；无权限）、`player_action`/`player_kick`/`player_ban`/`player_unban`（需 `player.manage`）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event`/`emit_event_cbor` + `cbor_from_json`/`cbor_to_json` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`、`http_request_async`（HTTP/HTTPS（curl）；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`file_*_external`（沙箱外；`files.external`）、`player_info`（玩家名/UUID/在线；无权限）、`player_action`/`player_kick`/`player_ban`/`player_unban`（需 `player.manage`）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -85,9 +85,15 @@ impl Info {
 pub enum EventPayload {
     None,
     Info(Info),
-    Player { name: String },
-    Plugin { id: String },
+    Player {
+        name: String,
+    },
+    Plugin {
+        id: String,
+    },
     Text(String),
+    /// 结构化 CBOR 载荷（`kind=cbor`；十六进制见 `cbor.hex`）。
+    Cbor(Vec<u8>),
 }
 
 impl EventPayload {
@@ -99,6 +105,7 @@ impl EventPayload {
             EventPayload::Player { .. } => "player",
             EventPayload::Plugin { .. } => "plugin",
             EventPayload::Text(_) => "text",
+            EventPayload::Cbor(_) => "cbor",
         }
     }
 
@@ -110,6 +117,10 @@ impl EventPayload {
             EventPayload::Player { name } => format!("player:{name}"),
             EventPayload::Plugin { id } => format!("plugin:{id}"),
             EventPayload::Text(text) => format!("text:{text}"),
+            EventPayload::Cbor(bytes) => {
+                let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                format!("cbor:{hex}")
+            }
         }
     }
 
@@ -138,6 +149,11 @@ impl EventPayload {
         }
         if let Some(rest) = text.strip_prefix("text:") {
             return EventPayload::Text(rest.to_owned());
+        }
+        if let Some(rest) = text.strip_prefix("cbor:") {
+            if let Some(bytes) = hex_decode(rest) {
+                return EventPayload::Cbor(bytes);
+            }
         }
         EventPayload::Text(text.to_owned())
     }
@@ -373,6 +389,12 @@ mod abi {
             body_ptr: i32,
             body_len: i32,
         ) -> i32;
+        /// JSON 子集 → CBOR（≤8192 字节；无权限；返回长度；`-2` 非法、`-6` 缓冲不足）。
+        pub fn cbor_from_json(json_ptr: i32, json_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        /// CBOR → JSON 文本（≤8192 字节；无权限；返回长度；`-2` 非法/含 bytes、`-6` 缓冲不足）。
+        pub fn cbor_to_json(cbor_ptr: i32, cbor_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        /// 派发 CBOR 自定义事件（需 `event.listen`；事件须已注册；`0` 入队、`-2` 非法、`-3` 权限）。
+        pub fn emit_event_cbor(name_ptr: i32, name_len: i32, cbor_ptr: i32, cbor_len: i32) -> i32;
         /// 玩家处置（需 `player.manage`；`action` 为 `kick`/`ban`/`unban`；`0` 入队、`-2` 参数非法、`-3` 权限）。
         pub fn player_action(
             action_ptr: i32,
@@ -898,6 +920,62 @@ mod wasm_api {
         }
     }
 
+    /// JSON 文本 → CBOR 字节（≤8192 字节；无权限；失败返回 `None`）。
+    pub fn cbor_from_json(json: &str) -> Option<Vec<u8>> {
+        let needed = unsafe { abi::cbor_from_json(json.as_ptr() as i32, json.len() as i32, 0, 0) };
+        if needed < 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let written = unsafe {
+            abi::cbor_from_json(
+                json.as_ptr() as i32,
+                json.len() as i32,
+                buffer.as_mut_ptr() as i32,
+                buffer.len() as i32,
+            )
+        };
+        if written < 0 {
+            return None;
+        }
+        buffer.truncate(written as usize);
+        Some(buffer)
+    }
+
+    /// CBOR 字节 → JSON 文本（≤8192 字节；无权限；失败返回 `None`）。
+    pub fn cbor_to_json(cbor: &[u8]) -> Option<String> {
+        let needed = unsafe { abi::cbor_to_json(cbor.as_ptr() as i32, cbor.len() as i32, 0, 0) };
+        if needed < 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let written = unsafe {
+            abi::cbor_to_json(
+                cbor.as_ptr() as i32,
+                cbor.len() as i32,
+                buffer.as_mut_ptr() as i32,
+                buffer.len() as i32,
+            )
+        };
+        if written < 0 {
+            return None;
+        }
+        buffer.truncate(written as usize);
+        Some(String::from_utf8_lossy(&buffer).into_owned())
+    }
+
+    /// 派发 CBOR 自定义事件（需 `event.listen`；事件名须先 `register_event`；CBOR 须合法且 ≤8192 字节）。
+    pub fn emit_event_cbor(name: &str, cbor: &[u8]) -> i32 {
+        unsafe {
+            abi::emit_event_cbor(
+                name.as_ptr() as i32,
+                name.len() as i32,
+                cbor.as_ptr() as i32,
+                cbor.len() as i32,
+            )
+        }
+    }
+
     /// 玩家处置：`action` 为 `kick`/`ban`/`unban`（需 `player.manage`；原因可空、≤128 字节无控制字符）。
     /// 校验后转成 `/kick`/`/ban`/`/pardon` 服务端命令入队；服务端未运行时由控制循环回显失败。
     pub fn player_action(action: &str, player: &str, reason: &str) -> i32 {
@@ -1031,6 +1109,11 @@ mod wasm_api {
                 id: event_field("plugin.id").unwrap_or_default(),
             },
             Some("text") => EventPayload::Text(event_field("text.value").unwrap_or_default()),
+            Some("cbor") => EventPayload::Cbor(
+                event_field("cbor.hex")
+                    .and_then(|hex| hex_decode(&hex))
+                    .unwrap_or_default(),
+            ),
             Some("none") => EventPayload::None,
             _ => {
                 EventPayload::parse_legacy(&read_handle_string(payload_handle).unwrap_or_default())
@@ -1292,4 +1375,19 @@ mod tests {
         assert!(console.is_console());
         assert_eq!(console.permission(), PermissionLevel::Owner);
     }
+}
+
+/// 十六进制解码（CBOR 载荷文本辅助；非法字符返回 `None`）。
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out.push(((high << 4) | low) as u8);
+    }
+    Some(out)
 }

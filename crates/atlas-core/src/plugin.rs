@@ -70,6 +70,8 @@ pub struct PluginEmittedEvent {
     pub plugin_id: String,
     pub name: String,
     pub payload: String,
+    /// 结构化 CBOR 载荷（`emit_event_cbor`）；`Some` 时控制循环以 `EventPayload::Cbor` 派发。
+    pub cbor: Option<Vec<u8>>,
 }
 
 /// 插件控制入口（`atlas-plugin::PluginHost` 实现；测试可用替身）。
