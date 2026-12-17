@@ -52,6 +52,10 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P9 新增（详见 USAGE §5.3.2/§11.12）：`http_request(method, url, headers, body, out, out_len) -> i32`
+//!   （需 `http.request`；仅明文 `http://`；主机须在允许列表 `http_allowed_hosts`；同步阻塞、超时 5s、
+//!   请求体 ≤64 KiB、响应体 ≤256 KiB；返回 JSON `{"status","headers","body"}`；`-2` 参数/URL、`-3` 权限、
+//!   `-4` 网络/解析、`-5` 不在允许列表、`-6` 输出缓冲不足）；
 //! - P8 新增（详见 USAGE §5.3.2/§11.11）：事件修改与全局取消——`event_set_payload(ptr, len) -> i32`
 //!   （事件回调内把生效载荷改为 `Text`；len=0 → `None`；≤8192 字节）、`event_set_info_message(ptr, len) -> i32`
 //!   （当前生效载荷为 `Info` 时替换 `message`，保留 raw/source/player）；均需 `event.listen`；`-1` 不在事件回调/
@@ -90,6 +94,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::{Read, Write};
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -249,6 +255,8 @@ struct WasmState {
     custom_event_registrations: Vec<String>,
     /// `atlas.emit_event` 暂存的自定义事件 `(name, payload)`。
     emitted_events: Vec<(String, String)>,
+    /// HTTP 允许主机列表（小写；`*` 任意；空 = 全部拒绝）。
+    http_allowed_hosts: Vec<String>,
     /// 当前事件回调的宿主接收时间（Unix 毫秒；`atlas.event_time_ms` 用；不在事件回调中为 0）。
     event_time_ms: i64,
     /// 节点运行时快照（`atlas.server_status` / `atlas.online_players`；由控制循环同步）。
@@ -794,6 +802,244 @@ fn sandbox_usage(dir: &Path) -> (usize, usize) {
 /// 校验文件名（沙箱路径末段）用于列表/删除。
 fn validate_sandbox_entry_path(path: &str) -> bool {
     !path.is_empty() && validate_sandbox_path(path, false)
+}
+
+/// HTTP 客户端限制（`atlas.http_request`；仅支持明文 `http://`，无 TLS/重定向/代理）。
+const MAX_HTTP_REQUEST_BODY: usize = 64 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_HTTP_HEADERS: usize = 32;
+const HTTP_TIMEOUT_SECONDS: u64 = 5;
+
+/// 解析并校验 HTTP 方法（GET/POST/PUT/DELETE/PATCH/HEAD）。
+fn validate_http_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD"
+    )
+}
+
+/// 解析 `http://host[:port]/path`：返回 `(authority_lowercase, host_lowercase, port, path)`。
+/// 非 `http://`、含 userinfo、缺主机或非法端口返回 `Err(())`。
+fn parse_http_url(url: &str) -> Result<(String, String, u16, String), ()> {
+    let rest = url.strip_prefix("http://").ok_or(())?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
+        return Err(());
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 字面量（暂不支持 [::1]:port 之外的复杂形式；这里拒绝，仅允许普通主机/IPv4）。
+        let _ = rest;
+        return Err(());
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        let port: u16 = port.parse().map_err(|_| ())?;
+        if host.is_empty() {
+            return Err(());
+        }
+        (host.to_ascii_lowercase(), port)
+    } else {
+        (authority.to_ascii_lowercase(), 80)
+    };
+    if host.is_empty()
+        || host
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    {
+        return Err(());
+    }
+    Ok((authority.to_ascii_lowercase(), host, port, path.to_owned()))
+}
+
+/// 主机是否在允许列表（允许项可为 `*`、`host` 或 `host:port`，均小写匹配）。
+fn http_host_allowed(allowed: &[String], authority: &str, host: &str) -> bool {
+    allowed
+        .iter()
+        .any(|entry| entry == "*" || entry == authority || entry == host)
+}
+
+/// 从 HTTP 响应头中查找指定头（小写键）。
+fn http_header_value(headers: &str, name: &str) -> Option<String> {
+    for line in headers.lines() {
+        if let Some((key, value)) = line.split_once(':') {
+            if key.trim().eq_ignore_ascii_case(name) {
+                return Some(value.trim().to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 解码 `Transfer-Encoding: chunked` 响应体（尽力而为；非法分块返回 `Err`）。
+fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(line_end) = rest.windows(2).position(|window| window == b"\r\n") else {
+            return Err(());
+        };
+        let line = std::str::from_utf8(&rest[..line_end]).map_err(|_| ())?;
+        let size_text = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| ())?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if rest.len() < size + 2 {
+            return Err(());
+        }
+        out.extend_from_slice(&rest[..size]);
+        if &rest[size..size + 2] != b"\r\n" {
+            return Err(());
+        }
+        rest = &rest[size + 2..];
+    }
+    Ok(out)
+}
+
+/// 执行一次 HTTP/1.1 请求，返回响应 JSON 文本（`status`/`headers`/`body`）或错误码：
+/// `-2` 参数/URL/大小非法（含非 `http://`）、`-4` 网络/解析失败、`-5` 主机不在允许列表。
+fn http_request_impl(
+    method: &str,
+    url: &str,
+    headers_text: &str,
+    body: &[u8],
+    allowed: &[String],
+) -> Result<String, i32> {
+    let method = method.to_ascii_uppercase();
+    if !validate_http_method(&method) {
+        return Err(-2);
+    }
+    if body.len() > MAX_HTTP_REQUEST_BODY {
+        return Err(-2);
+    }
+    let (authority, host, port, path) = parse_http_url(url).map_err(|_| -2)?;
+    if !http_host_allowed(allowed, &authority, &host) {
+        return Err(-5);
+    }
+    // 自定义头：`Name: Value` 行；拒绝 CR/LF 注入与保留头。
+    let mut custom_headers = String::new();
+    let mut header_count = 0usize;
+    for line in headers_text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(-2);
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.contains('\r')
+            || value.contains('\n')
+        {
+            return Err(-2);
+        }
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS || custom_headers.len() + line.len() > 8192 {
+            return Err(-2);
+        }
+        custom_headers.push_str(name);
+        custom_headers.push_str(": ");
+        custom_headers.push_str(value);
+        custom_headers.push_str("\r\n");
+    }
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+    request.push_str(&custom_headers);
+    if !matches!(method.as_str(), "GET" | "HEAD") || !body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    let mut request_bytes = request.into_bytes();
+    request_bytes.extend_from_slice(body);
+
+    let addresses: Vec<std::net::SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| -4)?
+        .collect();
+    if addresses.is_empty() {
+        return Err(-4);
+    }
+    let timeout = std::time::Duration::from_secs(HTTP_TIMEOUT_SECONDS);
+    let mut stream = None;
+    for address in addresses {
+        if let Ok(candidate) = std::net::TcpStream::connect_timeout(&address, timeout) {
+            stream = Some(candidate);
+            break;
+        }
+    }
+    let mut stream = stream.ok_or(-4)?;
+    stream.set_read_timeout(Some(timeout)).map_err(|_| -4)?;
+    stream.set_write_timeout(Some(timeout)).map_err(|_| -4)?;
+    stream.write_all(&request_bytes).map_err(|_| -4)?;
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = stream.read(&mut buffer).map_err(|_| -4)?;
+        if read == 0 {
+            break;
+        }
+        if response.len() + read > MAX_HTTP_RESPONSE_BYTES {
+            return Err(-4);
+        }
+        response.extend_from_slice(&buffer[..read]);
+    }
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or(-4)?;
+    let head = std::str::from_utf8(&response[..split]).map_err(|_| -4)?;
+    let raw_body = &response[split + 4..];
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or(-4)?;
+    let mut status_parts = status_line.split_whitespace();
+    let protocol = status_parts.next().ok_or(-4)?;
+    if !protocol.starts_with("HTTP/1.") {
+        return Err(-4);
+    }
+    let status: i64 = status_parts
+        .next()
+        .and_then(|code| code.parse().ok())
+        .ok_or(-4)?;
+    let headers = lines.collect::<Vec<_>>().join("\r\n");
+    let body_bytes = if http_header_value(&headers, "transfer-encoding")
+        .map(|value| value.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false)
+    {
+        decode_chunked(raw_body).map_err(|_| -4)?
+    } else {
+        raw_body.to_vec()
+    };
+    if body_bytes.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(-4);
+    }
+    let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
+    let header_entries: Vec<(String, ConfigValue)> = headers
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((
+                name.trim().to_ascii_lowercase(),
+                ConfigValue::Str(value.trim().to_owned()),
+            ))
+        })
+        .collect();
+    let value = ConfigValue::Map(vec![
+        ("status".to_owned(), ConfigValue::Int(status)),
+        ("headers".to_owned(), ConfigValue::Map(header_entries)),
+        ("body".to_owned(), ConfigValue::Str(body_text)),
+    ]);
+    Ok(crate::json::to_json(&value))
 }
 
 /// 把配置值/JSON 写入 guest 输出缓冲（`server_status`/`online_players` 用；≤64 KiB）。
@@ -2218,6 +2464,62 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 player_info", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "http_request",
+            |mut caller: Caller<'_, WasmState>,
+             method_ptr: i32,
+             method_len: i32,
+             url_ptr: i32,
+             url_len: i32,
+             headers_ptr: i32,
+             headers_len: i32,
+             body_ptr: i32,
+             body_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let Some(method) = read_guest_string(&mut caller, method_ptr, method_len) else {
+                    return -2;
+                };
+                let Some(url) = read_guest_string(&mut caller, url_ptr, url_len) else {
+                    return -2;
+                };
+                let Some(headers) = read_guest_string(&mut caller, headers_ptr, headers_len) else {
+                    return -2;
+                };
+                let Some(body) = read_guest_bytes(&mut caller, body_ptr, body_len) else {
+                    return -2;
+                };
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "http.request") {
+                    state.violations.push(("http.request", "http_request"));
+                    return -3;
+                }
+                let allowed = state.http_allowed_hosts.clone();
+                let result = http_request_impl(&method, &url, &headers, &body, &allowed);
+                // 网络调用不占用 wasm fuel/epoch；返回前不修改 deadline。
+                match result {
+                    Ok(text) => {
+                        let bytes = text.as_bytes();
+                        let len = bytes.len();
+                        if out_ptr != 0 && (out_len as usize) < len {
+                            return -6;
+                        }
+                        if out_ptr != 0 && !write_guest_bytes(&mut caller, out_ptr, bytes) {
+                            return -2;
+                        }
+                        len.min(i32::MAX as usize) as i32
+                    }
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 http_request", error))?;
     Ok(linker)
 }
 
@@ -2277,6 +2579,7 @@ pub struct WasmRuntime {
     pending_emitted_events: Vec<EmittedEvent>,
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    http_allowed_hosts: Vec<String>,
     permission_file: Option<PermissionFile>,
     runtime_snapshot: RuntimeSnapshot,
     stats: WasmRuntimeStats,
@@ -2318,6 +2621,7 @@ impl WasmRuntime {
             pending_emitted_events: Vec::new(),
             config_dir: None,
             data_dir: None,
+            http_allowed_hosts: Vec::new(),
             permission_file: None,
             runtime_snapshot: RuntimeSnapshot::default(),
             stats: WasmRuntimeStats::default(),
@@ -2476,6 +2780,7 @@ impl WasmRuntime {
             config_path: self.config_path_for(plugin_id),
             data_path: self.data_path_for(plugin_id),
             files_root: self.files_root_for(plugin_id),
+            http_allowed_hosts: self.http_allowed_hosts.clone(),
             violations: Vec::new(),
             permission_file: self.permission_file.clone(),
             event_payload: None,
@@ -2793,6 +3098,13 @@ impl PluginRuntime for WasmRuntime {
         for (plugin_id, instance) in self.instances.iter_mut() {
             instance.store.data_mut().data_path = Some(dir.join(plugin_id).join("store.json"));
             instance.store.data_mut().files_root = Some(dir.join(plugin_id).join("files"));
+        }
+    }
+
+    fn set_http_allowed_hosts(&mut self, hosts: Vec<String>) {
+        self.http_allowed_hosts = hosts.clone();
+        for instance in self.instances.values_mut() {
+            instance.store.data_mut().http_allowed_hosts = hosts.clone();
         }
     }
 

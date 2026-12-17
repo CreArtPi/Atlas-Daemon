@@ -145,6 +145,7 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `node_logs.enabled` | `true` | 是否写本地运行日志（关闭不影响链路上报） |
 | `node_logs.retention_days` | `7` | 轮转文件保留天数（1–3650；超期删除） |
 | `node_logs.max_storage_mb` | `64` | `logs/` 目录总占用上限（硬约束；从最旧轮转文件开始删，其他日志类文件占用也计入） |
+| `http_allowed_hosts` | 空（全部拒绝） | 插件 `atlas.http_request` 允许的目标主机（逗号分隔；匹配 `host`/`host:port`/`*`；仅明文 `http://`） |
 | `node_logs.max_file_mb` | `16` | 单活动文件上限；超过即同日轮转（`MCDR-<日期>[-N].log`） |
 
 容量清理后仍放不下、或写入失败（磁盘满/权限）：本行丢弃并**降级**——打印一次 `[node-log]` 告警、累计 `dropped_lines`/`write_errors`（退出时输出 `[node-log]` 统计），不阻塞主循环、不影响链路上报。当前只落运行日志；跨服追踪日志与审计日志尚未由节点产生。
@@ -278,8 +279,8 @@ config:                      # 可选：插件配置默认值（加载时合并�
   enabled: true
 ```
 
-可声明权限（当前清单，原型草案，共 13 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`files.read`、`files.write`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
-- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`storage.read`/`storage.write`（插件私有 KV）、`files.read`/`files.write`（沙箱文件）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性/周期定时任务）、`gate.decide`（阻塞型事件裁决）。
+可声明权限（当前清单，原型草案，共 14 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`files.read`、`files.write`、`http.request`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
+- **已生效**：`event.listen`（事件回调/订阅/事件取消）、`command.register`（注册命令/参数规格/动态补全）、`config.read`/`config.write`（配置标量 + JSON 对象/数组 + 删除）、`storage.read`/`storage.write`（插件私有 KV）、`files.read`/`files.write`（沙箱文件）、`http.request`（允许列表内 HTTP）、`permission.read`（权限查询）、`permission.write`（权限写入）、`server.write`（写服务端控制台）、`task.spawn`（一次性/周期定时任务）、`gate.decide`（阻塞型事件裁决）。
 - 事件回调需要 `event.listen`；注册命令需要 `command.register`（未声明时的注册会被拒绝并记录 `stage="command"` 失败）；配置 API 未声明对应权限时调用返回 `-3` 并记录 `stage="permission"` 违规（不自动禁用）。
 - 依赖不变量：已加载插件的依赖必须已加载且版本满足；`unload`/`disable` 遇已加载依赖者拒绝；缺失/版本不符/循环依赖明确报错。
 - `config`：可选的插件配置默认值映射（标量/嵌套映射；不能为 null）；加载插件时合并进 `config/<plugin_id>/config.yml`（只补缺失键，已有值保留并写回），随后 `atlas_on_load` 即可读到；未启用配置存储时跳过。
@@ -320,6 +321,7 @@ config:                      # 可选：插件配置默认值（加载时合并�
 | `config_remove(key_ptr, key_len) -> i32` | 删除配置键（需 `config.write`）；`0` 成功、`-1` 不存在、`-2` 键非法、`-3` 权限、`-4` 存储 |
 | `event_cancel() -> i32` | **全局取消**当前事件：停止后续插件与后续事件总线监听器（含 CLI 打印/日志采集等；需 `event.listen`；仅事件回调内有效）；`0` 成功、`-1` 不在事件回调、`-3` 权限不足 |
 | `event_set_payload(ptr, len) -> i32` | 事件回调内把**生效载荷**替换为 `Text`（`len=0` → `None`；≤8192 字节；需 `event.listen`）；后续插件/总线监听器通过 `effective_payload` 看到新载荷；`0` 成功、`-1` 不在事件回调、`-2` 超长、`-3` 权限不足 |
+| `http_request(method_ptr, method_len, url_ptr, url_len, headers_ptr, headers_len, body_ptr, body_len, out_ptr, out_len) -> i32` | 同步 HTTP 请求（需 `http.request`）；仅 `http://`（无 TLS/重定向/代理）；`headers` 为 `Name: Value` 行文本；主机须在 `http_allowed_hosts`（`*` 任意；空=全拒）；请求体 ≤64 KiB、响应体 ≤256 KiB、超时 5s；返回 JSON `{"status","headers","body"}`（`body` 为 UTF-8 宽松解码；`out_ptr=0` 只查长度）；`-2` 参数/URL/非 http、`-3` 权限、`-4` 网络/解析、`-5` 主机不允许、`-6` 输出缓冲不足 |
 | `event_set_info_message(ptr, len) -> i32` | 事件回调内替换当前 `Info` 载荷的 `message`（保留 raw/source/player；≤8192 字节；需 `event.listen`）；当前生效载荷非 `Info` 返回 `-1`；`-2` 超长、`-3` 权限不足 |
 | `schedule_every(interval_ms: i64, payload_ptr: i32, payload_len: i32) -> i32` | 注册**周期**定时任务（需 `task.spawn`）；`interval_ms` `1..=86_400_000`、payload ≤4096 字节、单次回调 ≤32 个；返回任务 ID（>0）或 `-2`/`-3`；每 `interval_ms` 调用 `atlas_on_timer`，用 `cancel` 取消 |
 | `event_time_ms() -> i64` | 当前事件回调的宿主接收时间（Unix 毫秒）；不在事件回调中返回 `-1`；无权限要求 |
@@ -448,6 +450,7 @@ atlas::atlas_on_command!(|command| {
 - **沙箱文件（P4）**：`file_write`/`file_read`/`file_delete`/`file_list`（权限 `files.read`/`files.write`）；根目录 `<node>/data/<plugin_id>/files/`（与 KV 同 data 目录，`PluginHost::with_data_dir`，CLI `run`/`cmd` 注入 `<node>/data`）。路径为相对路径：以 `/` 分隔 1–8 段，每段 1–64 字节 `[A-Za-z0-9_.-]`，禁止 `.`/`..`/空段/绝对路径/反斜杠；`file_write` 原子写（`*.tmp` + rename）并自动建父目录；`file_delete` 仅删文件（目录返回 `-2`）；`file_list` 仅列一层、最多 256 项、按名排序，条目 `{"name","type":"file"|"dir","size"}`（目录 size=0）；单文件 ≤1 MiB、单插件 ≤512 文件、总量 ≤8 MiB（写配额 `-5`）；缺失/损坏/IO 分别 `-1`/`-4`；`cmd` 中同样可读写并持久化。**不提供**沙箱外文件系统访问、符号链接追踪或目录递归删除。
 - **玩家信息（P5）**：`player_info(name)` 返回 `{"name","uuid","online"}`；`RuntimeSnapshot.player_uuids` 由 CLI 主循环从服务端工作目录的 `usercache.json` 读取（最多每 1 秒刷新一次；名称按小写建索引），在线状态来自快照 `online_players`（大小写不敏感匹配；玩家加入/离开由 `handler: vanilla` 日志解析更新，最多滞后一轮主循环）；`cmd` 中为默认快照（`uuid:null`、`online:false`）。Player 名称 1–32 字节且无空白/控制字符。**不提供**玩家权限查询或玩家处置（kick/ban/tell 等用 `server_write` 发服务端命令）。
 - **权限变更事件（P6）**：`permission.yml` 生效内容变化时，宿主 `set_permissions` 比较旧/新快照并排队一条 `atlas.permission_changed`（`EventPayload::Text` JSON：`{"default_level":"user","default_changed":false,"players":[{"name":"Alice","level":"admin"}]}`；`players` 仅列生效等级变化者、按名排序；`default_changed` 表示默认等级变化）。`run` 主循环在权限同步后由控制循环经事件总线派发（CLI 打印 `[event] atlas.permission_changed | <json>`；插件按 `subscribe`/`on_event` 接收；`event_field("text.value")` 可得完整 JSON；`event_cancel`/`event_time_ms` 同样适用）。触发来源：插件 `permission_set`（应用后下一轮主循环）、`!!atlas permission ...`、`reload permission` 等导致权限快照变化的操作。初始快照（`with_permissions`/`prime_permissions`）不产生事件；相同权限重复同步不产生事件；`cmd` 不派发（无控制循环）；每次变化最多派发 32 条（正常一次变化一条）。事件进入 `events::ATLAS_EVENTS`，也可被自定义事件订阅匹配（`atlas.*`）。
+- **HTTP 客户端（P9）**：`http_request(method, url, headers, body, out, out_len)`（需 `http.request`）；仅明文 `http://host[:port]/path`（HTTPS/重定向/代理不支持；IPv6 字面量不支持）；主机允许列表来自 `config.yml` 的 `http_allowed_hosts`（逗号分隔，小写匹配 `host`/`host:port`/`*`；默认空 = 全部拒绝；`run`/`cmd` 均注入）；同步阻塞（连接/读/写超时 5s；在事件/命令/`on_load`/定时任务回调中调用会阻塞该回调）；请求体 ≤64 KiB、响应体 ≤256 KiB、临时输出缓冲建议 ≥512 KiB（不足 `-6`）；响应 JSON `{"status","headers","body"}`（`headers` 为小写键对象；chunked 自动解码）；不改写/不保存 cookie；`on_load` 中调用会延迟加载（阻塞）；无取消/流式/异步。
 - **失败记录持久化**：`PluginHost::with_failure_store(path)`（CLI 固定为 `.atlas/state/plugin-failures.log`）。每行 `stage\tplugin_id\tmessage`（`\`/`\n`/`\r`/`\t` 转义），原子写回，最多保留最近 200 条；启动时加载历史记录并计入 `historical_failure_count()`，`run` 不重复打印/上报历史失败，但 `plugin info`/`!!help` 可见；`cmd` 每次运行同样加载并追加。
 
 ### 5.4 安装/使用一个插件（开发形态 → `.atlas`）
@@ -629,7 +632,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、异步/后台任务与线程、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、玩家权限/玩家处置、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
+- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）、HTTP 客户端（`http_request`，允许列表内明文 HTTP）、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：CBOR 结构化载荷、异步/后台任务与线程、HTTPS/任意沙箱外文件访问、插件间调用/库插件/RPC 导出、玩家权限/玩家处置、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）；插件可修改生效载荷（`event_set_payload`/`event_set_info_message`）并全局取消（`event_cancel`）；插件转发优先级 500（先于默认 1000 内置监听器）；已执行监听器/模块上报不回滚；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
@@ -644,7 +647,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 296 个）
+# 工作区测试（当前 299 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -789,3 +792,12 @@ cargo test -p atlas-cli --test cli
 - 新导入：`event_set_payload(ptr, len)`（替换生效载荷为 `Text`；`len=0`→`None`；≤8192 字节；`0`/`-1` 不在事件回调/`-2` 超长/`-3` 权限）与 `event_set_info_message(ptr, len)`（替换 `Info.message`，保留 raw/source/player；当前生效载荷非 `Info` 返回 `-1`）。
 - `event_cancel()`：全局取消；`EventBus::dispatch` 在每个监听器后检查 `Event::is_cancelled()`，置位则停止后续监听器并令 `DispatchReport.cancelled = true`；插件内取消仍先停止后续插件。
 - 事件修改写回共享 `Event` 覆盖载荷，后续插件与后续内置监听器可见；`event_field` 读取当前生效载荷（插件自身修改后立即生效）。
+
+### 11.12 P9 批次新增：HTTP 客户端 ABI（向后兼容）
+
+2026-12 P9 批次新增受控 HTTP 客户端，旧插件/旧 ABI 不受影响：
+
+- 新增权限：`http.request`（`KNOWN_PERMISSIONS` 共 14 项；旧 manifest 无需改动）。
+- 新增导入：`http_request(method, url, headers, body, out, out_len)`；仅明文 `http://`；主机须在 `http_allowed_hosts`（`config.yml`，逗号分隔；`*` 任意；默认空=全拒）；同步阻塞、超时 5s、请求体 ≤64 KiB、响应体 ≤256 KiB；返回 JSON `{"status","headers","body"}`。
+- 错误码：`-2` 参数/URL/非 http/大小非法、`-3` 权限、`-4` 网络/解析失败、`-5` 主机不在允许列表、`-6` 输出缓冲不足。
+- 不提供 HTTPS/TLS、重定向跟随、代理、IPv6 字面量、异步/流式、cookie 持久化；回调内调用会阻塞当前回调。

@@ -65,6 +65,10 @@ pub trait PluginRuntime: Send {
     fn set_data_dir(&mut self, dir: PathBuf) {
         let _ = dir;
     }
+    /// 设置 HTTP 允许主机列表（`atlas.http_request`；小写，`*` 表示任意主机）；默认空（全部拒绝）。
+    fn set_http_allowed_hosts(&mut self, hosts: Vec<String>) {
+        let _ = hosts;
+    }
     /// 取走执行器收集的能力违规（插件调用了 manifest 未声明的能力；FR-PLG-11）；默认空实现。
     fn take_violations(&mut self) -> Vec<CapabilityViolation> {
         Vec::new()
@@ -732,6 +736,8 @@ pub struct PluginHost {
     custom_events: BTreeSet<String>,
     /// 当前已生效的权限文件快照（用于检测变更并生成 `atlas.permission_changed`）。
     permission_snapshot: Option<PermissionFile>,
+    /// HTTP 允许主机列表（小写；`atlas.http_request`）。
+    http_allowed_hosts: Vec<String>,
     /// 待控制循环派发的权限变更事件载荷（JSON 文本）。
     pending_permission_events: Vec<String>,
     /// 自动禁用插件的退避截止时间（插件 ID → 截止宿主毫秒；[`FailurePolicy::backoff_ms`]）。
@@ -760,6 +766,7 @@ impl PluginHost {
             timers: Vec::new(),
             custom_events: BTreeSet::new(),
             permission_snapshot: None,
+            http_allowed_hosts: Vec::new(),
             pending_permission_events: Vec::new(),
             auto_disabled_until: BTreeMap::new(),
             cancelled_events: Vec::new(),
@@ -798,6 +805,21 @@ impl PluginHost {
     /// 运行时更新插件私有 KV 存储根目录（已有实例同步更新路径）。
     pub fn set_data_dir(&mut self, dir: impl Into<PathBuf>) {
         self.runtime.set_data_dir(dir.into());
+    }
+
+    /// 设置 HTTP 允许主机列表（小写；`*` 表示任意主机；空 = 全部拒绝）。
+    pub fn with_http_allowed_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.http_allowed_hosts = hosts.iter().map(|host| host.to_ascii_lowercase()).collect();
+        self.runtime
+            .set_http_allowed_hosts(self.http_allowed_hosts.clone());
+        self
+    }
+
+    /// 运行时更新 HTTP 允许主机列表。
+    pub fn set_http_allowed_hosts(&mut self, hosts: Vec<String>) {
+        self.http_allowed_hosts = hosts.iter().map(|host| host.to_ascii_lowercase()).collect();
+        self.runtime
+            .set_http_allowed_hosts(self.http_allowed_hosts.clone());
     }
 
     /// 启用失败记录持久化（文件为每行 `stage\tplugin_id\tmessage` 的文本；启动时加载历史记录，

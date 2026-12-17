@@ -4637,3 +4637,96 @@ fn run_event_global_cancel_skips_printer_and_later_plugins() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn p9_http_on_load_wat(url: &str) -> String {
+    format!(
+        r#"(module
+  (import "atlas" "log" (func $log (param i32 i32 i32) (result i32)))
+  (import "atlas" "http_request"
+    (func $http (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 8)
+  (data (i32.const 0) "GET")
+  (data (i32.const 8) "{url}")
+  (func (export "atlas_on_load") (result i32)
+    (local $len i32)
+    i32.const 0
+    i32.const 3
+    i32.const 8
+    i32.const {url_len}
+    i32.const 0
+    i32.const 0
+    i32.const 0
+    i32.const 0
+    i32.const 1024
+    i32.const 262144
+    call $http
+    local.set $len
+    local.get $len
+    i32.const 0
+    i32.gt_s
+    if
+      i32.const 0
+      i32.const 1024
+      local.get $len
+      call $log
+      drop
+    end
+    i32.const 0)
+  (func (export "atlas_on_event") (param i64 i64) (result i32)
+    i32.const 0))"#,
+        url = url,
+        url_len = url.len(),
+    )
+}
+
+#[test]
+fn cmd_http_allowed_hosts_from_config() {
+    // 本地一次性 HTTP 服务：返回 cli-ok；插件 on_load 通过 http_request 获取并写日志。
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\ncli-ok",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+    });
+    let url = format!("http://127.0.0.1:{port}/hello");
+
+    let dir = init_dir("p9-http-cmd");
+    let config_path = dir.join("config.yml");
+    let mut config = fs::read_to_string(&config_path).unwrap_or_default();
+    config.push_str("\nhttp_allowed_hosts: 127.0.0.1\n");
+    fs::write(&config_path, config).unwrap();
+    write_dev_plugin_with_permissions(
+        &dir,
+        "p9http",
+        "1.0.0",
+        &[],
+        &["http.request"],
+        &wat::parse_str(p9_http_on_load_wat(&url)).unwrap(),
+    );
+    let out = run_cmd(&dir, &["!!atlas", "plugin", "reloadall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains(r#""status":200"#), "stdout={stdout}");
+    assert!(stdout.contains(r#""body":"cli-ok""#), "stdout={stdout}");
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

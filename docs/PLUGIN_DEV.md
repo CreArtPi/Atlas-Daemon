@@ -76,10 +76,11 @@
 | 读写本插件配置（字符串 / Int / Bool / JSON 对象与数组 / 删除，manifest 默认值） | ✅ | `config_*`、`config_get_json`/`config_set_json`/`config_remove`（需 `config.read` / `config.write`） |
 | 插件私有 KV 存储（JSON 值；独立于用户配置） | ✅（P2） | `store_get_json`/`store_set_json`/`store_delete`/`store_keys`（需 `storage.read` / `storage.write`） |
 | 插件沙箱文件（`data/<id>/files/` 内读写/列/删） | ✅（P4） | `file_write`/`file_read`/`file_delete`/`file_list`（需 `files.read` / `files.write`） |
+| HTTP 客户端（允许列表内明文 HTTP） | ✅（P9） | `http_request`（需 `http.request`；仅 `http://`；主机须在 `http_allowed_hosts`） |
 | 查询权限等级 | ✅ | `permission_level`（需 `permission.read`） |
 | 结构化事件字段 | ✅ | `event_field`（事件回调内） |
 | 插件签名 / 校验 / 打包 | ✅（原型） | `atlas-cli plugin pack/sign/validate` |
-| 文件/网络/进程访问、WASI | ❌ | 沙箱不提供；无相关 host API |
+| 任意文件/网络/进程访问、WASI | ❌ | 沙箱不提供；仅沙箱文件（`data/<id>/files/`）与允许列表内明文 HTTP（`http_request`），无 WASI/进程/环境变量 |
 | 跨服消息桥接事件 `atlas.bridge_message` | ✅ | 模块 `event.bridge@v1` → 本地事件；插件订阅 `atlas.bridge_message` / `atlas.*`；CLI 打印 `[event] atlas.bridge_message | <message>` |
 | 通用自定义事件注册/派发（FR-EVT-05） | ✅（P3） | `register_event` / `emit_event`（`event.listen`）；`EventBus::register_fallback` 兜底转发 |
 | `server.write` / `task.spawn` / `permission.write` / `gate.decide` 权限 | ✅ 生效（P0） | `server_write` / `schedule`+`cancel`+`atlas_on_timer` / `permission_set` / `atlas_on_gate` |
@@ -450,6 +451,7 @@ loads: 1
 | `storage.write` | `store_set_json` / `store_delete` | ✅ 生效（同上；超配额 `-5`） |
 | `files.read` | `file_read` / `file_list` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `files.write` | `file_write` / `file_delete` | ✅ 生效（同上；写配额 `-5`） |
+| `http.request` | `http_request` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规；主机不在允许列表 `-5`） |
 
 > 权限违规只记录（`plugin info`/`[plugin]`/`node.error@v1` 的 `NP.node.plugin_permission_denied` 可见），**不自动禁用**插件。manifest 权限是"本插件可以使用哪些 host API"的声明，不替代命令执行时的调用者等级校验。`command.register` 允许注册**自声明前缀**的插件命令；前缀/名称规则、保留命名空间与重名规则见 §8.2。
 
@@ -563,6 +565,7 @@ config:
 | 删沙箱文件 | `file_delete(path) -> i32` | `file_delete(path_ptr, path_len) -> i32` | `files.write` | 仅删文件；`0` 成功、`-1` 缺失、`-2` 路径/目录、`-3`、`-4` |
 | 列沙箱目录 | `file_list(dir) -> Option<String>` | `file_list(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 空路径=根；单层 ≤256 项；JSON `[{"name","type":"file"|"dir","size"}]` 按名排序；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4` |
 | 玩家信息 | `player_info(name) -> Option<String>` | `player_info(name_ptr, name_len, out_ptr, out_len) -> i32` | — | JSON `{"name","uuid","online"}`；无权限；名称 1–32 无空白/控制字符（否则 `-2`）；UUID/在线大小写不敏感；`cmd` 为默认快照 |
+| HTTP 请求 | `http_request(method, url, headers, body) -> Option<String>` / `http_get(url)` | `http_request(method_ptr, method_len, url_ptr, url_len, headers_ptr, headers_len, body_ptr, body_len, out_ptr, out_len) -> i32` | `http.request` | 仅明文 `http://`；主机须在 `http_allowed_hosts`；响应 JSON `{"status","headers","body"}`；`-2` 参数/URL、`-3` 权限、`-4` 网络/解析、`-5` 主机不允许、`-6` 缓冲不足；阻塞超时 5s；请求 ≤64 KiB、响应 ≤256 KiB |
 | 修改权限 | `permission_set(player, level) -> i32` | `permission_set(name_ptr, name_len, level: i32) -> i32` | `permission.write` | `0` 入队；`-2` 名称非法/level 非 0–4；`-3` 权限 |
 | 取消事件（全局） | `event_cancel() -> i32` | `event_cancel() -> i32` | `event.listen` | `0` 成功、`-1` 不在事件回调、`-3` 权限；停止后续插件与后续总线监听器（CLI 打印/日志采集被跳过） |
 | 修改事件载荷（Text） | `event_set_payload(payload) -> i32` | `event_set_payload(ptr, len) -> i32` | `event.listen` | 事件回调内生效载荷改为 `Text`（空串→`None`；≤8192）；`0`/`-1`/`-2`/`-3` |
@@ -813,6 +816,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - 测试（P7）：`crates/atlas-plugin/tests/host.rs` 新增 `failure_window_resets_count_outside_window`、`auto_disabled_plugin_respects_backoff_before_reload`（共 11 个 host 测试）。
 - **事件修改/全局取消（P8）**：`event_set_payload`（`Text`/`None`；≤8192）、`event_set_info_message`（仅 `Info`；保留 raw/source/player；≤8192）、`event_cancel`（全局取消，停止后续插件与后续总线监听器）；插件转发/兜底优先级 500（先于默认 1000 的 CLI 打印/日志采集）；`Event` 保留原始 `payload`，新增 `effective_payload()`/`set_payload()`/`cancel()`/`is_cancelled()`；`DispatchReport.cancelled`；CLI 打印/日志采集/`event_field`/插件事件载荷读取生效载荷；无新增权限/导入（均需 `event.listen`）。
 - 夹具与测试（P8）：`crates/atlas-plugin/tests/fixtures/{p8_modify,p8_payload,p8_cancel}.wat`；`crates/atlas-plugin/tests/p8_features.rs`（3 个：Info 消息修改、载荷替换、全局取消）；CLI e2e `run_event_modification_reaches_printer_and_observer`、`run_event_global_cancel_skips_printer_and_later_plugins`；core `cancelled_event_stops_later_listeners_and_modified_payload_is_visible`。
+- **HTTP 客户端（P9）**：`http_request(method, url, headers, body, out, out_len)`（需 `http.request`；`KNOWN_PERMISSIONS` 14 项）；仅明文 `http://host[:port]/path`（HTTPS/重定向/代理/IPv6 字面量不支持）；主机允许列表来自 `config.yml` 的 `http_allowed_hosts`（逗号分隔；匹配 `host`/`host:port`/`*`；默认空=全拒；`run`/`cmd` 注入）；同步阻塞（连接/读/写超时 5s）；请求体 ≤64 KiB、响应体 ≤256 KiB；响应 JSON `{"status","headers","body"}`（`headers` 小写键；chunked 自动解码；`body` UTF-8 宽松解码）；错误码 `-2`/`-3`/`-4`/`-5`/`-6`；`on_load` 中调用会阻塞加载；无取消/流式/异步/cookie。
+- 夹具与测试（P9）：`crates/atlas-plugin/tests/p9_features.rs`（2 个：本地一次性 HTTP 服务读取响应与请求头、缺权限与允许列表拒绝）；CLI e2e `cmd_http_allowed_hosts_from_config`。
 
 ## 9. 沙箱、配额与失败策略
 
@@ -840,7 +845,7 @@ let reply = format!("{}：你好，{target}", command.name);
 
 ### 9.3 安全边界
 
-- 插件只能通过 `"atlas"` host API 与宿主交互；**没有**任意文件系统、网络、进程、环境变量、WASI 接口。持久化状态可用配置、KV（`store_*`，`data/<id>/store.json`）或沙箱文件（`file_*`，`data/<id>/files/`）；无沙箱外访问与 HTTP。
+- 插件只能通过 `"atlas"` host API 与宿主交互；**没有**任意文件系统、任意网络、进程、环境变量、WASI 接口。持久化状态可用配置、KV（`store_*`，`data/<id>/store.json`）或沙箱文件（`file_*`，`data/<id>/files/`）；HTTP 仅允许列表内明文 `http://`（`http_allowed_hosts`，需 `http.request`），无 HTTPS。
 - `.atlas/`（尤其 `.atlas/keys/` 私钥）不在插件默认授权目录内；当前插件没有任何文件 API，无法读取节点目录。
 - 插件日志、`plugin info`、`node.error` 会展示插件 ID/阶段/原因；不要把敏感信息写进日志。
 - 签名校验在实例化/执行前进行（见 §10）；`enforce` 拒绝时记 `load` 失败。
@@ -979,7 +984,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 ## 13. 当前限制（与实现一致）
 
 - **ABI 为原型 v1**：函数签名/错误码/字段可能随原生插件 API 演进调整；以宿主代码与本文档同步更新为准。
-- **无 WASI / 文件 / 网络 / 进程 / 环境变量**：插件是纯计算 + `"atlas"` host API；持久化用配置（含 JSON 对象/数组）与 `.atlas/state/plugin-failures.log`（宿主侧）；时钟仅 `now_ms`（无单调/时区）。
+- **无 WASI / 任意文件 / 任意网络 / 进程 / 环境变量**：插件是纯计算 + `"atlas"` host API；持久化用配置、KV（`store_*`）、沙箱文件（`file_*`）与 `.atlas/state/plugin-failures.log`（宿主侧）；HTTP 仅允许列表内明文 `http://`（`http_request`，需 `http.request`；无 HTTPS/TLS/重定向/代理/异步）；时钟仅 `now_ms`（无单调/时区）。
 - **自定义事件（P3 已支持）**：`register_event`/`emit_event`（`event.listen`）→ `EventPayload::Text`；事件名 1–64 `[A-Za-z0-9_.:-]`，不得为内置/`mcdr.`/`atlas.`，进程内最多 256 个；单回调 ≤32、单轮 ≤64；`cmd` 不派发；仍**不支持**事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷；跨服桥接事件 `atlas.bridge_message` 仍单独存在。
 - **无异步/线程/后台任务**：回调是同步的，长任务会消耗 fuel/epoch 配额；定时任务支持一次性与周期（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`，由控制循环 `tick` 驱动；无异步/后台线程，`cmd` 不轮询）。
 - **玩家观察/文件通道**：插件可查询**快照**（`online_players` 名称数组、`server_status` 的 running/pid/人数、`player_info` 的名称/UUID/在线；**无**玩家权限查询/玩家处置）；`player.observe@1` 仍是模块协议而非插件 host API；有插件私有 KV（`store_*`，`data/<id>/store.json`）与**沙箱文件**（`file_*`，`data/<id>/files/`）；无沙箱外任意文件系统/HTTP API，无跨插件共享存储（跨服消息由节点经 `atlas.bridge_message` 转发给插件）。
@@ -1080,6 +1085,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/p6_features.rs` | P6 权限变更事件测试（1 个）：变化载荷/观察者接收/重复不触发/默认等级变化 |
 | `crates/atlas-plugin/tests/fixtures/{p8_modify,p8_payload,p8_cancel}.wat` | P8 夹具：Info 消息修改、载荷替换、全局取消（订阅 general_info） |
 | `crates/atlas-plugin/tests/p8_features.rs` | P8 集成测试（3 个）：Info 消息修改、载荷替换、全局取消 |
+| `crates/atlas-plugin/tests/p9_features.rs` | P9 HTTP 客户端测试（2 个）：本地 HTTP 响应/请求头、缺权限与允许列表拒绝 |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |
 | `spike/rust-plugin/` | Rust + SDK 示例插件与 harness（含 trap/重载/配置验证） |
 | `docs/USAGE.md` §5 / §11 | 插件使用速查（安装、签名策略、生命周期表）/ 命令系统迁移说明 |

@@ -163,6 +163,14 @@ fn plugin_dirs(runtime: &NodeRuntime) -> Vec<std::path::PathBuf> {
     dirs
 }
 
+/// 解析 `http_allowed_hosts` 配置（逗号分隔；小写；空项忽略）。
+fn parse_http_allowed_hosts(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .collect()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -257,6 +265,9 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             .with_signature_policy(signature_policy, trust_store)
             .with_config_dir(runtime.layout.config_dir())
             .with_data_dir(runtime.layout.workdir().join("data"))
+            .with_http_allowed_hosts(parse_http_allowed_hosts(
+                runtime.config.get_str("http_allowed_hosts").unwrap_or(""),
+            ))
             .with_failure_store(runtime.layout.state_dir().join("plugin-failures.log"))
             .with_permissions(runtime.permissions.clone()),
     );
@@ -1411,6 +1422,9 @@ fn cmd_builtin(args: &[String]) -> i32 {
         .with_signature_policy(signature_policy, trust_store)
         .with_config_dir(runtime.layout.config_dir())
         .with_data_dir(runtime.layout.workdir().join("data"))
+        .with_http_allowed_hosts(parse_http_allowed_hosts(
+            runtime.config.get_str("http_allowed_hosts").unwrap_or(""),
+        ))
         .with_failure_store(runtime.layout.state_dir().join("plugin-failures.log"))
         .with_permissions(runtime.permissions.clone());
     let outcome =
