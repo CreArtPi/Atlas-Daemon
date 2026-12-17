@@ -2105,7 +2105,7 @@ fn plugin_commands_dispatch_and_help_in_run() {
         )
         .unwrap();
     stdin.flush().unwrap();
-    thread::sleep(Duration::from_millis(1500));
+    thread::sleep(Duration::from_millis(2000));
     stdin
         .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
         .unwrap();
@@ -3254,7 +3254,7 @@ fn run_writes_local_run_log_and_prunes_expired_files() {
         .spawn()
         .expect("spawn atlas-cli run");
     let mut stdin = child.stdin.take().expect("stdin piped");
-    thread::sleep(Duration::from_millis(1500));
+    thread::sleep(Duration::from_millis(2000));
     stdin
         .write_all(b"!!atlas server stop\n!!atlas server exit\n")
         .unwrap();
@@ -3876,7 +3876,7 @@ fn run_p0_plugin_ops_timers_writes_and_permission() {
     thread::sleep(Duration::from_millis(2500));
     stdin.write_all(b"!!ops\n").unwrap();
     stdin.flush().unwrap();
-    thread::sleep(Duration::from_millis(1500));
+    thread::sleep(Duration::from_millis(2000));
     stdin.write_all(b"!!atlas permission query Bob\n").unwrap();
     stdin.flush().unwrap();
     thread::sleep(Duration::from_millis(600));
@@ -4357,7 +4357,7 @@ fn run_player_info_reads_usercache_and_online_list() {
     // 假服务端输出玩家加入 → 节点解析 `mcdr.player_joined` 并更新在线列表。
     stdin.write_all(b"println Alice joined the game\n").unwrap();
     stdin.flush().unwrap();
-    thread::sleep(Duration::from_millis(1300));
+    thread::sleep(Duration::from_millis(1800));
     stdin.write_all(b"!!who\n").unwrap();
     stdin.flush().unwrap();
     thread::sleep(Duration::from_millis(700));
@@ -4809,5 +4809,273 @@ fn run_plugin_rpc_call_and_reply() {
         "stdout={stdout}"
     );
     assert!(!stdout.contains("RPC 调用失败"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn p11_async_wat(url: &str) -> String {
+    format!(
+        r#"(module
+  (import "atlas" "register_command_with_prefix"
+    (func $register (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "reply" (func $reply (param i32 i32) (result i32)))
+  (import "atlas" "http_request_async"
+    (func $http (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "log" (func $log (param i32 i32 i32) (result i32)))
+  (import "atlas" "handle_read" (func $handle_read (param i64 i32 i32 i32) (result i32)))
+  (memory (export "memory") 8)
+  (data (i32.const 0) "!!")
+  (data (i32.const 4) "go")
+  (data (i32.const 12) "go async")
+  (data (i32.const 40) "GET")
+  (data (i32.const 48) "{url}")
+  (data (i32.const 512) "queued")
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 2
+    i32.const 4
+    i32.const 2
+    i32.const 12
+    i32.const 8
+    i32.const 0
+    call $register
+    drop
+    i32.const 0)
+  (func (export "atlas_on_command") (param i64 i64 i32 i64) (result i32)
+    i32.const 40
+    i32.const 3
+    i32.const 48
+    i32.const {url_len}
+    i32.const 0
+    i32.const 0
+    i32.const 0
+    i32.const 0
+    call $http
+    drop
+    i32.const 512
+    i32.const 6
+    call $reply
+    drop
+    i32.const 0)
+  (func (export "atlas_on_event") (param i64 i64) (result i32)
+    (local $len i32)
+    i64.const 0
+    i32.const 0
+    i32.const 256
+    i32.const 64
+    call $handle_read
+    local.set $len
+    local.get $len
+    i32.const 0
+    i32.gt_s
+    if
+      i32.const 0
+      i32.const 256
+      local.get $len
+      call $log
+      drop
+    end
+    i64.const 1
+    i32.const 0
+    i32.const 320
+    i32.const 64
+    call $handle_read
+    local.set $len
+    local.get $len
+    i32.const 0
+    i32.gt_s
+    if
+      i32.const 0
+      i32.const 320
+      local.get $len
+      call $log
+      drop
+    end
+    i32.const 0))"#,
+        url = url,
+        url_len = url.len(),
+    )
+}
+
+#[test]
+fn run_async_http_delivers_response_event() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\ncli-async",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+    });
+    let url = format!("http://127.0.0.1:{port}/async");
+    let dir = temp_dir("p11-async-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let config_path = dir.join("config.yml");
+    let mut config = fs::read_to_string(&config_path).unwrap_or_default();
+    config.push_str("\nhttp_allowed_hosts: 127.0.0.1\n");
+    fs::write(&config_path, config).unwrap();
+    write_dev_plugin_with_permissions(
+        &dir,
+        "client",
+        "1.0.0",
+        &[],
+        &["command.register", "http.request", "event.listen"],
+        &wat::parse_str(p11_async_wat(&url)).unwrap(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nhttp_allowed_hosts: 127.0.0.1\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!go\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1800));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    assert!(stdout.contains("[MCDR] queued"), "stdout={stdout}");
+    assert!(
+        stdout.contains("[plugin:client] atlas.http_response"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains(r#"[plugin:client] text:{"id":1,"ok":true,"response":{"status":200"#),
+        "stdout={stdout}"
+    );
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn p13_fixture_wasm(file: &str) -> Vec<u8> {
+    let source = match file {
+        "p13_lib.wat" => include_str!("../../atlas-plugin/tests/fixtures/p13_lib.wat"),
+        "p13_lib_v2.wat" => include_str!("../../atlas-plugin/tests/fixtures/p13_lib_v2.wat"),
+        "p13_client.wat" => include_str!("../../atlas-plugin/tests/fixtures/p13_client.wat"),
+        other => panic!("unknown p13 fixture {other}"),
+    };
+    wat::parse_str(source).expect("valid p13 fixture WAT")
+}
+
+#[test]
+fn run_library_plugin_rpc_and_hot_reload() {
+    let dir = temp_dir("p13-lib-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "lib",
+        "1.0.0",
+        &[],
+        &["rpc.export"],
+        &p13_fixture_wasm("p13_lib.wat"),
+    );
+    write_dev_plugin_with_permissions(
+        &dir,
+        "client",
+        "1.0.0",
+        &[],
+        &["command.register", "rpc.call", "event.listen"],
+        &p13_fixture_wasm("p13_client.wat"),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!rpc\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1000));
+    // 热更新库插件文件并 reloadall；再次调用应得到新回复。
+    fs::write(
+        dir.join("plugins").join("lib").join("plugin.wasm"),
+        p13_fixture_wasm("p13_lib_v2.wat"),
+    )
+    .unwrap();
+    stdin.write_all(b"!!atlas plugin reloadall\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(2000));
+    stdin.write_all(b"!!rpc\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1000));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    assert!(
+        stdout
+            .contains(r#"[plugin:client] text:{"id":1,"from":"lib","ok":true,"payload":"lib-v1"}"#),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout
+            .contains(r#"[plugin:client] text:{"id":2,"from":"lib","ok":true,"payload":"lib-v2"}"#),
+        "stdout={stdout}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

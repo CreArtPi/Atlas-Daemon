@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`（HTTP；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`player_info`（玩家名/UUID/在线；无权限）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`、`http_request_async`（HTTP/HTTPS（curl）；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`file_*_external`（沙箱外；`files.external`）、`player_info`（玩家名/UUID/在线；无权限）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -346,6 +346,27 @@ mod abi {
             body_len: i32,
             out_ptr: i32,
             out_len: i32,
+        ) -> i32;
+        /// 沙箱外文件读/写/删/列（需 `files.external`；路径须在 `file_allowed_roots` 内；错误码同沙箱文件，另 `-5` 不在允许目录）。
+        pub fn file_read_external(path_ptr: i32, path_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        pub fn file_write_external(
+            path_ptr: i32,
+            path_len: i32,
+            data_ptr: i32,
+            data_len: i32,
+        ) -> i32;
+        pub fn file_delete_external(path_ptr: i32, path_len: i32) -> i32;
+        pub fn file_list_external(path_ptr: i32, path_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        /// 后台异步 HTTP（需 `http.request`；仅 http(s):// 且在允许列表；`0` 入队、`-2` 参数/非 http(s)、`-3` 权限、`-5` 主机不允许）。
+        pub fn http_request_async(
+            method_ptr: i32,
+            method_len: i32,
+            url_ptr: i32,
+            url_len: i32,
+            headers_ptr: i32,
+            headers_len: i32,
+            body_ptr: i32,
+            body_len: i32,
         ) -> i32;
         /// 导出 RPC 方法（需 `rpc.export`；`0` 入队、`-2` 方法名非法、`-3` 权限不足）。
         pub fn rpc_export(method_ptr: i32, method_len: i32) -> i32;
@@ -792,6 +813,75 @@ mod wasm_api {
     /// 便捷 GET：无自定义头/请求体。
     pub fn http_get(url: &str) -> Option<String> {
         http_request("GET", url, "", "")
+    }
+
+    /// 沙箱外文件读（需 `files.external`；绝对路径且位于 `file_allowed_roots` 内）。
+    pub fn file_read_external(path: &str) -> Option<Vec<u8>> {
+        let path_ptr = path.as_ptr() as i32;
+        let path_len = path.len() as i32;
+        let needed = unsafe { abi::file_read_external(path_ptr, path_len, 0, 0) };
+        if needed < 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let copied = unsafe {
+            abi::file_read_external(
+                path_ptr,
+                path_len,
+                buffer.as_mut_ptr() as i32,
+                buffer.len() as i32,
+            )
+        };
+        if copied < 0 {
+            return None;
+        }
+        buffer.truncate(copied as usize);
+        Some(buffer)
+    }
+
+    /// 沙箱外文件写（需 `files.external`；父目录须存在且在 `file_allowed_roots` 内；≤1 MiB）。
+    pub fn file_write_external(path: &str, data: &[u8]) -> i32 {
+        unsafe {
+            abi::file_write_external(
+                path.as_ptr() as i32,
+                path.len() as i32,
+                data.as_ptr() as i32,
+                data.len().min(i32::MAX as usize) as i32,
+            )
+        }
+    }
+
+    /// 沙箱外文件删（需 `files.external`；仅文件）。
+    pub fn file_delete_external(path: &str) -> i32 {
+        unsafe { abi::file_delete_external(path.as_ptr() as i32, path.len() as i32) }
+    }
+
+    /// 沙箱外目录列（需 `files.external`；单层 ≤256 项；JSON `[{name,type,size}]` 按名排序）。
+    pub fn file_list_external(dir: &str) -> Option<String> {
+        read_field(
+            dir.as_ptr() as i32,
+            dir.len() as i32,
+            |path_ptr, path_len, out_ptr, out_len| unsafe {
+                abi::file_list_external(path_ptr, path_len, out_ptr, out_len)
+            },
+        )
+    }
+
+    /// 后台异步 HTTP（需 `http.request`；仅 http(s):// 且在允许列表；`0` 已入队，≤4 请求/回调）。
+    /// 完成后 `atlas.http_response` 事件（`EventPayload::Text` JSON `{"id","ok","response"|"error"}`）直接投递调用方。
+    pub fn http_request_async(method: &str, url: &str, headers: &str, body: &str) -> i32 {
+        unsafe {
+            abi::http_request_async(
+                method.as_ptr() as i32,
+                method.len() as i32,
+                url.as_ptr() as i32,
+                url.len() as i32,
+                headers.as_ptr() as i32,
+                headers.len() as i32,
+                body.as_ptr() as i32,
+                body.len().min(i32::MAX as usize) as i32,
+            )
+        }
     }
 
     /// 导出 RPC 方法（需 `rpc.export`；方法名 1–64 字节 `[A-Za-z0-9_.:-]`）；`0` 入队。

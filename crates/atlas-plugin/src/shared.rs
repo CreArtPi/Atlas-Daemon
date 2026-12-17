@@ -210,4 +210,8 @@ impl PluginControl for SharedPluginHost {
     fn plugin_service_rpc(&mut self) -> Vec<String> {
         self.lock().service_rpc()
     }
+
+    fn plugin_service_background(&mut self) -> Vec<String> {
+        self.lock().service_background()
+    }
 }

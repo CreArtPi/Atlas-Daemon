@@ -377,6 +377,20 @@ impl NodeController {
                 .map(|plugins| plugins.plugin_service_rpc())
                 .unwrap_or_default(),
         );
+        // 后台异步任务（`atlas.http_request_async`）：轮询完成结果并直接投递 `atlas.http_response`。
+        messages.extend(
+            self.plugins
+                .as_deref_mut()
+                .map(|plugins| plugins.plugin_service_background())
+                .unwrap_or_default(),
+        );
+        // 后台异步任务（`atlas.http_request_async`）：轮询完成结果并直接投递 `atlas.http_response`。
+        messages.extend(
+            self.plugins
+                .as_deref_mut()
+                .map(|plugins| plugins.plugin_service_background())
+                .unwrap_or_default(),
+        );
         // 自定义事件（`atlas.emit_event`）：经事件总线派发（插件兜底转发 + CLI 打印 + 订阅过滤）；
         // 单轮最多派发 64 条，避免插件事件互相触发形成无限循环。
         let mut dispatched = 0usize;

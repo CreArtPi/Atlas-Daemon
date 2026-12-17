@@ -171,6 +171,15 @@ fn parse_http_allowed_hosts(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// 解析逗号分隔的路径配置（保留原字符串，交给运行时规范化）。
+fn parse_path_list(raw: &str) -> Vec<std::path::PathBuf> {
+    raw.split(',')
+        .map(|path| path.trim())
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
@@ -267,6 +276,9 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             .with_data_dir(runtime.layout.workdir().join("data"))
             .with_http_allowed_hosts(parse_http_allowed_hosts(
                 runtime.config.get_str("http_allowed_hosts").unwrap_or(""),
+            ))
+            .with_file_allowed_roots(parse_path_list(
+                runtime.config.get_str("file_allowed_roots").unwrap_or(""),
             ))
             .with_failure_store(runtime.layout.state_dir().join("plugin-failures.log"))
             .with_permissions(runtime.permissions.clone()),
@@ -1424,6 +1436,9 @@ fn cmd_builtin(args: &[String]) -> i32 {
         .with_data_dir(runtime.layout.workdir().join("data"))
         .with_http_allowed_hosts(parse_http_allowed_hosts(
             runtime.config.get_str("http_allowed_hosts").unwrap_or(""),
+        ))
+        .with_file_allowed_roots(parse_path_list(
+            runtime.config.get_str("file_allowed_roots").unwrap_or(""),
         ))
         .with_failure_store(runtime.layout.state_dir().join("plugin-failures.log"))
         .with_permissions(runtime.permissions.clone());

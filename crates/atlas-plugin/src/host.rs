@@ -69,6 +69,10 @@ pub trait PluginRuntime: Send {
     fn set_http_allowed_hosts(&mut self, hosts: Vec<String>) {
         let _ = hosts;
     }
+    /// 设置沙箱外文件允许访问的根目录（`atlas.file_*_external`）；默认空（全部拒绝）。
+    fn set_file_allowed_roots(&mut self, roots: Vec<PathBuf>) {
+        let _ = roots;
+    }
     /// 取走执行器收集的能力违规（插件调用了 manifest 未声明的能力；FR-PLG-11）；默认空实现。
     fn take_violations(&mut self) -> Vec<CapabilityViolation> {
         Vec::new()
@@ -170,6 +174,14 @@ pub trait PluginRuntime: Send {
     ) -> Result<String, PluginError> {
         let _ = (plugin_id, method, payload);
         Err(PluginError::Io("当前执行器不支持插件 RPC".to_owned()))
+    }
+    /// 取走排队的后台 HTTP 请求 `(plugin_id, method, url, headers, body)`；默认空实现。
+    fn take_async_http_requests(&mut self) -> Vec<(String, String, String, String, Vec<u8>)> {
+        Vec::new()
+    }
+    /// 启动/轮询后台任务，返回已完成的 `(caller_id, payload_json)`（`atlas.http_response`）；默认空实现。
+    fn service_async(&mut self) -> Vec<(String, String)> {
+        Vec::new()
     }
 }
 
@@ -782,6 +794,8 @@ pub struct PluginHost {
     permission_snapshot: Option<PermissionFile>,
     /// HTTP 允许主机列表（小写；`atlas.http_request`）。
     http_allowed_hosts: Vec<String>,
+    /// 沙箱外文件允许访问的根目录（`atlas.file_*_external`；默认空=全部拒绝）。
+    file_allowed_roots: Vec<PathBuf>,
     /// 已导出的 RPC 方法（插件 ID → 方法名集合；`atlas.rpc_export`）。
     rpc_methods: BTreeMap<String, BTreeSet<String>>,
     /// 下一个 RPC 请求 ID（`atlas.rpc_reply` 的 `id`）。
@@ -815,6 +829,7 @@ impl PluginHost {
             custom_events: BTreeSet::new(),
             permission_snapshot: None,
             http_allowed_hosts: Vec::new(),
+            file_allowed_roots: Vec::new(),
             rpc_methods: BTreeMap::new(),
             next_rpc_id: 0,
             pending_permission_events: Vec::new(),
@@ -870,6 +885,21 @@ impl PluginHost {
         self.http_allowed_hosts = hosts.iter().map(|host| host.to_ascii_lowercase()).collect();
         self.runtime
             .set_http_allowed_hosts(self.http_allowed_hosts.clone());
+    }
+
+    /// 设置沙箱外文件允许访问的根目录（`atlas.file_*_external`；空 = 全部拒绝；路径按规范路径匹配）。
+    pub fn with_file_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.file_allowed_roots = roots;
+        self.runtime
+            .set_file_allowed_roots(self.file_allowed_roots.clone());
+        self
+    }
+
+    /// 运行时更新沙箱外文件允许访问的根目录。
+    pub fn set_file_allowed_roots(&mut self, roots: Vec<PathBuf>) {
+        self.file_allowed_roots = roots;
+        self.runtime
+            .set_file_allowed_roots(self.file_allowed_roots.clone());
     }
 
     /// 启用失败记录持久化（文件为每行 `stage\tplugin_id\tmessage` 的文本；启动时加载历史记录，
@@ -1033,6 +1063,68 @@ impl PluginHost {
         self.sync_tasks();
         self.sync_custom_events();
         self.sync_rpc_exports();
+    }
+
+    /// 处理后台异步任务（`atlas.http_request_async`）：启动/轮询后台 HTTP，并把 `atlas.http_response`
+    /// 事件直接投递给发起方（不经事件总线；受订阅过滤）。返回错误提示消息。
+    pub fn service_background(&mut self) -> Vec<String> {
+        let completed = self.runtime.service_async();
+        let mut messages = Vec::new();
+        for (caller_id, payload_json) in completed {
+            if !self.loaded.iter().any(|plugin| plugin.id == caller_id) {
+                continue;
+            }
+            let subscribed = self
+                .loaded
+                .iter()
+                .find(|plugin| plugin.id == caller_id)
+                .and_then(|plugin| plugin.subscriptions.clone());
+            let deliver = match subscribed {
+                None => true,
+                Some(patterns) => subscription_matches(&patterns, events::HTTP_RESPONSE),
+            };
+            if !deliver {
+                continue;
+            }
+            let event = Event::new(
+                events::HTTP_RESPONSE,
+                EventPayload::Text(payload_json.clone()),
+            );
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                self.runtime.on_event(&caller_id, &event)
+            }));
+            self.drain_runtime_logs();
+            self.drain_registrations();
+            self.drain_subscriptions();
+            self.drain_command_args();
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.record_failure(
+                        &caller_id,
+                        "event",
+                        format!(
+                            "后台 HTTP 回复事件 `{}` 回调失败：{error}",
+                            events::HTTP_RESPONSE
+                        ),
+                    );
+                    messages.push(format!(
+                        "[MCDR] 后台 HTTP 回复事件投递失败（`{caller_id}`）：{error}"
+                    ));
+                }
+                Err(_) => {
+                    self.record_failure(
+                        &caller_id,
+                        "event",
+                        format!(
+                            "后台 HTTP 回复事件 `{}` 回调 panic（已隔离）",
+                            events::HTTP_RESPONSE
+                        ),
+                    );
+                }
+            }
+        }
+        messages
     }
 
     /// 处理执行器上报的 RPC 方法导出（`atlas.rpc_export`）；每插件上限 64。
@@ -2821,5 +2913,9 @@ impl PluginControl for PluginHost {
 
     fn plugin_service_rpc(&mut self) -> Vec<String> {
         self.service_rpc()
+    }
+
+    fn plugin_service_background(&mut self) -> Vec<String> {
+        self.service_background()
     }
 }

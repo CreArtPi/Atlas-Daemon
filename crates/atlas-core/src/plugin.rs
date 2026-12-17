@@ -187,4 +187,10 @@ pub trait PluginControl {
     fn plugin_service_rpc(&mut self) -> Vec<String> {
         Vec::new()
     }
+
+    /// 处理后台异步任务（`atlas.http_request_async`）：启动/轮询后台 HTTP，并把
+    /// `atlas.http_response` 事件直接投递给发起方；返回提示消息。默认空实现。
+    fn plugin_service_background(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }

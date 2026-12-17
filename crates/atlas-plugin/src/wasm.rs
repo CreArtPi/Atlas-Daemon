@@ -52,6 +52,14 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P12 新增（详见 USAGE §5.3.2/§11.15）：沙箱外文件 `file_read_external` / `file_write_external` /
+//!   `file_delete_external` / `file_list_external`（需 `files.external`；仅允许根目录 `file_allowed_roots` 内；
+//!   绝对路径、禁 `..`、规范路径校验防符号链接逃逸；单文件 ≤1 MiB、列表 ≤256 项；`-1` 缺失、`-2` 路径非法/是目录、
+//!   `-4` IO、`-5` 不在允许目录、`-6` 输出缓冲不足）；
+//! - P11 新增（详见 USAGE §5.3.2/§11.14）：后台异步 HTTP `http_request_async(method, url, headers, body) -> i32`
+//!   （需 `http.request`；入队即返回 `0`，≤4 请求/回调；后台线程执行；完成时向调用方直接投递 `atlas.http_response`
+//!   事件（`EventPayload::Text` JSON `{"id","ok","response"|"error"}`））；HTTPS 经系统 `curl`（`https://` 且主机在
+//!   允许列表；无 TLS 库依赖；无 curl/校验失败返回 `-4`）；
 //! - P10 新增（详见 USAGE §5.3.2/§11.13）：插件间 RPC——`rpc_export(method) -> i32`（需 `rpc.export`；≤64 方法/回调）、
 //!   `call_plugin(target, method, payload) -> i32`（需 `rpc.call`；目标插件 ID `[a-z][a-z0-9_]*`；≤16 调用/回调；
 //!   payload ≤8192；`0` 入队）；目标插件导出 `atlas_on_rpc(method_handle, payload_handle) -> i32`，用 `atlas.reply`
@@ -263,8 +271,12 @@ struct WasmState {
     rpc_exports: Vec<String>,
     /// `atlas.call_plugin` 暂存的调用 `(target, method, payload)`。
     rpc_calls: Vec<(String, String, String)>,
+    /// `atlas.http_request_async` 暂存的后台请求 `(method, url, headers, body)`。
+    async_http_requests: Vec<(String, String, String, Vec<u8>)>,
     /// HTTP 允许主机列表（小写；`*` 任意；空 = 全部拒绝）。
     http_allowed_hosts: Vec<String>,
+    /// 沙箱外文件允许访问的根目录（空 = 全部拒绝）。
+    file_allowed_roots: Vec<PathBuf>,
     /// 当前事件回调的宿主接收时间（Unix 毫秒；`atlas.event_time_ms` 用；不在事件回调中为 0）。
     event_time_ms: i64,
     /// 节点运行时快照（`atlas.server_status` / `atlas.online_players`；由控制循环同步）。
@@ -675,6 +687,7 @@ struct SideEffects {
     emitted_events: Vec<(String, String)>,
     rpc_exports: Vec<String>,
     rpc_calls: Vec<(String, String, String)>,
+    async_http_requests: Vec<(String, String, String, Vec<u8>)>,
 }
 
 fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
@@ -693,6 +706,7 @@ fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
         emitted_events: std::mem::take(&mut state.emitted_events),
         rpc_exports: std::mem::take(&mut state.rpc_exports),
         rpc_calls: std::mem::take(&mut state.rpc_calls),
+        async_http_requests: std::mem::take(&mut state.async_http_requests),
     }
 }
 
@@ -831,10 +845,16 @@ fn validate_http_method(method: &str) -> bool {
     )
 }
 
-/// 解析 `http://host[:port]/path`：返回 `(authority_lowercase, host_lowercase, port, path)`。
-/// 非 `http://`、含 userinfo、缺主机或非法端口返回 `Err(())`。
-fn parse_http_url(url: &str) -> Result<(String, String, u16, String), ()> {
-    let rest = url.strip_prefix("http://").ok_or(())?;
+/// 解析 `http(s)://host[:port]/path`：返回 `(scheme, authority_lowercase, host_lowercase, port, path)`。
+/// 非 `http://`/`https://`、含 userinfo、缺主机或非法端口返回 `Err(())`。
+fn parse_http_url(url: &str) -> Result<(String, String, String, u16, String), ()> {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        ("http", rest)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        ("https", rest)
+    } else {
+        return Err(());
+    };
     let (authority, path) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, "/"),
@@ -842,9 +862,9 @@ fn parse_http_url(url: &str) -> Result<(String, String, u16, String), ()> {
     if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
         return Err(());
     }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        // IPv6 字面量（暂不支持 [::1]:port 之外的复杂形式；这里拒绝，仅允许普通主机/IPv4）。
-        let _ = rest;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if authority.starts_with('[') {
+        // IPv6 字面量暂不支持（[::1]:port 也拒绝，避免解析歧义）。
         return Err(());
     } else if let Some((host, port)) = authority.rsplit_once(':') {
         let port: u16 = port.parse().map_err(|_| ())?;
@@ -853,7 +873,7 @@ fn parse_http_url(url: &str) -> Result<(String, String, u16, String), ()> {
         }
         (host.to_ascii_lowercase(), port)
     } else {
-        (authority.to_ascii_lowercase(), 80)
+        (authority.to_ascii_lowercase(), default_port)
     };
     if host.is_empty()
         || host
@@ -862,7 +882,13 @@ fn parse_http_url(url: &str) -> Result<(String, String, u16, String), ()> {
     {
         return Err(());
     }
-    Ok((authority.to_ascii_lowercase(), host, port, path.to_owned()))
+    Ok((
+        scheme.to_owned(),
+        authority.to_ascii_lowercase(),
+        host,
+        port,
+        path.to_owned(),
+    ))
 }
 
 /// 主机是否在允许列表（允许项可为 `*`、`host` 或 `host:port`，均小写匹配）。
@@ -927,7 +953,7 @@ fn http_request_impl(
     if body.len() > MAX_HTTP_REQUEST_BODY {
         return Err(-2);
     }
-    let (authority, host, port, path) = parse_http_url(url).map_err(|_| -2)?;
+    let (scheme, authority, host, port, path) = parse_http_url(url).map_err(|_| -2)?;
     if !http_host_allowed(allowed, &authority, &host) {
         return Err(-5);
     }
@@ -965,6 +991,10 @@ fn http_request_impl(
         custom_headers.push_str(": ");
         custom_headers.push_str(value);
         custom_headers.push_str("\r\n");
+    }
+    // HTTPS：委托系统 curl（TLS 校验/代理由 curl 负责；主机允许列表已在上方校验）。
+    if scheme == "https" {
+        return http_request_via_curl(method.trim(), url, &custom_headers, body);
     }
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
@@ -1007,6 +1037,11 @@ fn http_request_impl(
         }
         response.extend_from_slice(&buffer[..read]);
     }
+    parse_http_response(&response)
+}
+
+/// 解析原始 HTTP 响应（含头与体）为响应 JSON；支持 `Transfer-Encoding: chunked`。
+fn parse_http_response(response: &[u8]) -> Result<String, i32> {
     let split = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -1029,7 +1064,8 @@ fn http_request_impl(
         .map(|value| value.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false)
     {
-        decode_chunked(raw_body).map_err(|_| -4)?
+        // curl 通常已解块；若仍为分块格式则尝试解码，失败则按原文。
+        decode_chunked(raw_body).unwrap_or_else(|_| raw_body.to_vec())
     } else {
         raw_body.to_vec()
     };
@@ -1052,6 +1088,183 @@ fn http_request_impl(
         ("headers".to_owned(), ConfigValue::Map(header_entries)),
         ("body".to_owned(), ConfigValue::Str(body_text)),
     ]);
+    Ok(crate::json::to_json(&value))
+}
+
+/// HTTPS：调用系统 `curl`（需 PATH 中有 curl；无 TLS 库依赖；超时 5s、响应上限 256 KiB）。
+fn http_request_via_curl(
+    method: &str,
+    url: &str,
+    custom_headers: &str,
+    body: &[u8],
+) -> Result<String, i32> {
+    let mut command = std::process::Command::new("curl");
+    command.args([
+        "-sS",
+        "-i",
+        "--max-time",
+        &HTTP_TIMEOUT_SECONDS.to_string(),
+        "--max-filesize",
+        &MAX_HTTP_RESPONSE_BYTES.to_string(),
+        "-X",
+        method,
+    ]);
+    for line in custom_headers.lines() {
+        if !line.is_empty() {
+            command.args(["-H", line]);
+        }
+    }
+    command.arg(url);
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().map_err(|_| -4)?;
+    if !body.is_empty() {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(body).map_err(|_| -4)?;
+        }
+    }
+    let output = child.wait_with_output().map_err(|_| -4)?;
+    if !output.status.success() {
+        return Err(-4);
+    }
+    if output.stdout.len() > MAX_HTTP_RESPONSE_BYTES + 32 * 1024 {
+        return Err(-4);
+    }
+    parse_http_response(&output.stdout)
+}
+
+/// 解析沙箱外文件路径：必须为绝对路径、无 `..` 片段，且规范路径位于允许根目录之一内。
+/// 返回 `(规范目标路径, 规范父目录)`；错误码：`-2` 路径非法、`-4` IO、`-5` 不在允许根目录、`-1` 缺失。
+fn resolve_external_path(
+    allowed_roots: &[PathBuf],
+    raw: &str,
+    must_exist: bool,
+) -> Result<(PathBuf, PathBuf, bool), i32> {
+    use std::path::Component;
+    let path = Path::new(raw);
+    if raw.is_empty()
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(-2);
+    }
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    if canonical_roots.is_empty() {
+        return Err(-5);
+    }
+    let within = |candidate: &Path| -> bool {
+        canonical_roots
+            .iter()
+            .any(|root| candidate == root || candidate.starts_with(root))
+    };
+    if must_exist {
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(-1),
+            Err(_) => return Err(-4),
+        };
+        if !within(&canonical) {
+            return Err(-5);
+        }
+        let parent = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        return Ok((canonical, parent, false));
+    }
+    // 写：父目录必须存在且在允许根目录内；目标若已存在须位于根目录内（防符号链接逃逸）。
+    let parent = path.parent().ok_or(-2)?;
+    let file_name = path.file_name().ok_or(-2)?;
+    let canonical_parent = match std::fs::canonicalize(parent) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("DBG parent not found {parent:?}");
+            return Err(-1);
+        }
+        Err(error) => {
+            eprintln!("DBG parent err {parent:?}: {error}");
+            return Err(-4);
+        }
+    };
+    if !within(&canonical_parent) {
+        return Err(-5);
+    }
+    let target = canonical_parent.join(file_name);
+    if target.exists() {
+        let canonical_target = std::fs::canonicalize(&target).map_err(|_| -4)?;
+        if !within(&canonical_target) {
+            return Err(-5);
+        }
+        if canonical_target.is_dir() {
+            return Err(-2);
+        }
+        return Ok((canonical_target, canonical_parent, true));
+    }
+    Ok((target, canonical_parent, true))
+}
+
+fn external_file_read(
+    allowed_roots: &[PathBuf],
+    path: &str,
+    out_ptr: i32,
+    out_len: i32,
+) -> Result<Vec<u8>, i32> {
+    if out_ptr < 0 || out_len < 0 {
+        return Err(-2);
+    }
+    let (target, _, _) = resolve_external_path(allowed_roots, path, true)?;
+    if target.is_dir() {
+        return Err(-2);
+    }
+    let bytes = std::fs::read(&target).map_err(|_| -4)?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(-4);
+    }
+    Ok(bytes)
+}
+
+fn external_file_list(allowed_roots: &[PathBuf], dir: &str) -> Result<String, i32> {
+    let (target, _, _) = resolve_external_path(allowed_roots, dir, true)?;
+    if !target.is_dir() {
+        return Err(-2);
+    }
+    let entries = std::fs::read_dir(&target).map_err(|_| -4)?;
+    let mut items: Vec<(String, bool, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let meta = entry.metadata();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        items.push((name, is_dir, size));
+    }
+    items.sort_by(|left, right| left.0.cmp(&right.0));
+    items.truncate(256);
+    let value = ConfigValue::List(
+        items
+            .into_iter()
+            .map(|(name, is_dir, size)| {
+                ConfigValue::Map(vec![
+                    ("name".to_owned(), ConfigValue::Str(name)),
+                    (
+                        "type".to_owned(),
+                        ConfigValue::Str(if is_dir { "dir" } else { "file" }.to_owned()),
+                    ),
+                    ("size".to_owned(), ConfigValue::Int(size as i64)),
+                ])
+            })
+            .collect(),
+    );
     Ok(crate::json::to_json(&value))
 }
 
@@ -2452,6 +2665,182 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
     linker
         .func_wrap(
             "atlas",
+            "file_read_external",
+            |mut caller: Caller<'_, WasmState>,
+             path_ptr: i32,
+             path_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let Some(path) = read_guest_string(&mut caller, path_ptr, path_len) else {
+                    return -2;
+                };
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) =
+                        check_store_permission(state, "files.external", "file_read_external")
+                    {
+                        return code;
+                    }
+                }
+                let roots = caller.data().file_allowed_roots.clone();
+                let result = external_file_read(&roots, &path, out_ptr, out_len);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                match result {
+                    Ok(bytes) => {
+                        let len = bytes.len();
+                        if out_ptr != 0
+                            && (out_len as usize) >= len
+                            && !write_guest_bytes(&mut caller, out_ptr, &bytes)
+                        {
+                            return -2;
+                        }
+                        len.min(i32::MAX as usize) as i32
+                    }
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 file_read_external", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "file_write_external",
+            |mut caller: Caller<'_, WasmState>,
+             path_ptr: i32,
+             path_len: i32,
+             data_ptr: i32,
+             data_len: i32|
+             -> i32 {
+                let Some(path) = read_guest_string(&mut caller, path_ptr, path_len) else {
+                    return -2;
+                };
+                let Some(data) = read_guest_bytes(&mut caller, data_ptr, data_len) else {
+                    return -2;
+                };
+                if data.len() > MAX_FILE_BYTES {
+                    return -2;
+                }
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) =
+                        check_store_permission(state, "files.external", "file_write_external")
+                    {
+                        return code;
+                    }
+                }
+                let roots = caller.data().file_allowed_roots.clone();
+                let result = resolve_external_path(&roots, &path, false);
+                match result {
+                    Err(code) => {
+                        caller.as_context_mut().set_epoch_deadline(deadline);
+                        code
+                    }
+                    Ok((target, _, _)) => {
+                        let tmp = target.with_extension("tmp");
+                        let saved = std::fs::write(&tmp, &data)
+                            .and_then(|_| std::fs::rename(&tmp, &target));
+                        caller.as_context_mut().set_epoch_deadline(deadline);
+                        if saved.is_err() {
+                            -4
+                        } else {
+                            0
+                        }
+                    }
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 file_write_external", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "file_delete_external",
+            |mut caller: Caller<'_, WasmState>, path_ptr: i32, path_len: i32| -> i32 {
+                let Some(path) = read_guest_string(&mut caller, path_ptr, path_len) else {
+                    return -2;
+                };
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) =
+                        check_store_permission(state, "files.external", "file_delete_external")
+                    {
+                        return code;
+                    }
+                }
+                let roots = caller.data().file_allowed_roots.clone();
+                let result = match resolve_external_path(&roots, &path, true) {
+                    Ok((target, _, _)) if target.is_dir() => Err(-2),
+                    Ok((target, _, _)) => std::fs::remove_file(&target).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::NotFound {
+                            -1
+                        } else {
+                            -4
+                        }
+                    }),
+                    Err(code) => Err(code),
+                };
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                match result {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 file_delete_external", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "file_list_external",
+            |mut caller: Caller<'_, WasmState>,
+             path_ptr: i32,
+             path_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let Some(path) = read_guest_string(&mut caller, path_ptr, path_len) else {
+                    return -2;
+                };
+                let deadline = caller.data().epoch_deadline_ticks;
+                {
+                    let state = caller.data_mut();
+                    if let Err(code) =
+                        check_store_permission(state, "files.external", "file_list_external")
+                    {
+                        return code;
+                    }
+                }
+                let roots = caller.data().file_allowed_roots.clone();
+                let result = external_file_list(&roots, &path);
+                caller.as_context_mut().set_epoch_deadline(deadline);
+                match result {
+                    Ok(text) => {
+                        let bytes = text.as_bytes();
+                        let len = bytes.len();
+                        if out_ptr != 0 && (out_len as usize) < len {
+                            return -6;
+                        }
+                        if out_ptr != 0 && !write_guest_bytes(&mut caller, out_ptr, bytes) {
+                            return -2;
+                        }
+                        len.min(i32::MAX as usize) as i32
+                    }
+                    Err(code) => code,
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 file_list_external", error))?;
+    linker
+        .func_wrap(
+            "atlas",
             "player_info",
             |mut caller: Caller<'_, WasmState>,
              name_ptr: i32,
@@ -2543,6 +2932,64 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 http_request", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "http_request_async",
+            |mut caller: Caller<'_, WasmState>,
+             method_ptr: i32,
+             method_len: i32,
+             url_ptr: i32,
+             url_len: i32,
+             headers_ptr: i32,
+             headers_len: i32,
+             body_ptr: i32,
+             body_len: i32|
+             -> i32 {
+                let Some(method) = read_guest_string(&mut caller, method_ptr, method_len) else {
+                    return -2;
+                };
+                let Some(url) = read_guest_string(&mut caller, url_ptr, url_len) else {
+                    return -2;
+                };
+                let Some(headers) = read_guest_string(&mut caller, headers_ptr, headers_len) else {
+                    return -2;
+                };
+                let Some(body) = read_guest_bytes(&mut caller, body_ptr, body_len) else {
+                    return -2;
+                };
+                if body.len() > MAX_HTTP_REQUEST_BODY || headers.len() > 8192 {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "http.request") {
+                    state
+                        .violations
+                        .push(("http.request", "http_request_async"));
+                    return -3;
+                }
+                let allowed = state.http_allowed_hosts.clone();
+                let (scheme, authority, host, _port, _path) = match parse_http_url(&url) {
+                    Ok(parts) => parts,
+                    Err(()) => return -2,
+                };
+                if !validate_http_method(&method) {
+                    return -2;
+                }
+                if !http_host_allowed(&allowed, &authority, &host) {
+                    return -5;
+                }
+                let _ = scheme;
+                if state.async_http_requests.len() >= 4 {
+                    return -2;
+                }
+                state
+                    .async_http_requests
+                    .push((method.to_ascii_uppercase(), url, headers, body));
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 http_request_async", error))?;
     linker
         .func_wrap(
             "atlas",
@@ -2648,6 +3095,13 @@ fn event_payload_text(event: &Event) -> String {
     }
 }
 
+/// 后台 HTTP 结果（工作线程 → 主循环；由 `service_async` 轮询）。
+struct AsyncHttpResult {
+    caller_id: String,
+    request_id: u64,
+    result: Result<String, i32>,
+}
+
 /// wasmtime 执行器：实现 [`PluginRuntime`]，按原型 ABI v1 加载/执行 WASM 插件。
 pub struct WasmRuntime {
     engine: Engine,
@@ -2668,9 +3122,14 @@ pub struct WasmRuntime {
     pending_emitted_events: Vec<EmittedEvent>,
     pending_rpc_exports: Vec<(String, String)>,
     pending_rpc_calls: Vec<(String, String, String, String)>,
+    pending_async_http_requests: Vec<(String, String, String, String, Vec<u8>)>,
+    async_sender: std::sync::mpsc::Sender<AsyncHttpResult>,
+    async_receiver: std::sync::mpsc::Receiver<AsyncHttpResult>,
+    next_async_id: u64,
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     http_allowed_hosts: Vec<String>,
+    file_allowed_roots: Vec<PathBuf>,
     permission_file: Option<PermissionFile>,
     runtime_snapshot: RuntimeSnapshot,
     stats: WasmRuntimeStats,
@@ -2693,6 +3152,7 @@ impl WasmRuntime {
         let engine = config_engine(&config)?;
         let linker = build_linker(&engine)?;
         let ticker = EpochTicker::start(engine.clone(), config.epoch_tick_ms);
+        let (async_sender, async_receiver) = std::sync::mpsc::channel();
         Ok(Self {
             engine,
             linker,
@@ -2712,9 +3172,14 @@ impl WasmRuntime {
             pending_emitted_events: Vec::new(),
             pending_rpc_exports: Vec::new(),
             pending_rpc_calls: Vec::new(),
+            pending_async_http_requests: Vec::new(),
+            async_sender: async_sender.clone(),
+            async_receiver: async_receiver,
+            next_async_id: 0,
             config_dir: None,
             data_dir: None,
             http_allowed_hosts: Vec::new(),
+            file_allowed_roots: Vec::new(),
             permission_file: None,
             runtime_snapshot: RuntimeSnapshot::default(),
             stats: WasmRuntimeStats::default(),
@@ -2833,6 +3298,15 @@ impl WasmRuntime {
             self.pending_rpc_calls
                 .push((plugin_id.to_owned(), target, method, payload));
         }
+        for (method, url, headers, body) in effects.async_http_requests {
+            self.pending_async_http_requests.push((
+                plugin_id.to_owned(),
+                method,
+                url,
+                headers,
+                body,
+            ));
+        }
     }
 
     /// 收集本次回调的全部副作用（日志/命令注册/参数规格/权限违规/订阅/服务端写入/权限修改/定时任务/
@@ -2882,6 +3356,7 @@ impl WasmRuntime {
             data_path: self.data_path_for(plugin_id),
             files_root: self.files_root_for(plugin_id),
             http_allowed_hosts: self.http_allowed_hosts.clone(),
+            file_allowed_roots: self.file_allowed_roots.clone(),
             violations: Vec::new(),
             permission_file: self.permission_file.clone(),
             event_payload: None,
@@ -2900,6 +3375,7 @@ impl WasmRuntime {
             emitted_events: Vec::new(),
             rpc_exports: Vec::new(),
             rpc_calls: Vec::new(),
+            async_http_requests: Vec::new(),
             event_time_ms: 0,
             runtime_snapshot: self.runtime_snapshot.clone(),
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
@@ -2930,10 +3406,10 @@ impl WasmRuntime {
         let on_timer = optional_export::<(i32, i64), i32>(&instance, &mut store, "atlas_on_timer")?;
         let on_gate = optional_export::<(i64, i64), i32>(&instance, &mut store, "atlas_on_gate")?;
         let on_rpc = optional_export::<(i64, i64), i32>(&instance, &mut store, "atlas_on_rpc")?;
-        // 允许只处理命令或只处理事件的插件，但两者至少导出其一。
-        if on_event.is_none() && on_command.is_none() {
+        // 允许只处理命令/事件/RPC 的插件（含无事件/命令的库插件：仅导出 `atlas_on_rpc`）。
+        if on_event.is_none() && on_command.is_none() && on_rpc.is_none() {
             return Err(PluginError::Io(
-                "插件缺少导出：至少需要 `atlas_on_event(name: i64, payload: i64) -> i32` 或 `atlas_on_command(name: i64, args: i64, level: i32, source: i64) -> i32`"
+                "插件缺少导出：至少需要 `atlas_on_event`、`atlas_on_command` 或 `atlas_on_rpc(method: i64, payload: i64) -> i32` 之一"
                     .to_owned(),
             ));
         }
@@ -3213,6 +3689,13 @@ impl PluginRuntime for WasmRuntime {
         }
     }
 
+    fn set_file_allowed_roots(&mut self, roots: Vec<PathBuf>) {
+        self.file_allowed_roots = roots.clone();
+        for instance in self.instances.values_mut() {
+            instance.store.data_mut().file_allowed_roots = roots.clone();
+        }
+    }
+
     fn set_permissions(&mut self, permissions: &PermissionFile) {
         if self.permission_file.as_ref() == Some(permissions) {
             return;
@@ -3261,6 +3744,46 @@ impl PluginRuntime for WasmRuntime {
 
     fn take_rpc_calls(&mut self) -> Vec<(String, String, String, String)> {
         std::mem::take(&mut self.pending_rpc_calls)
+    }
+
+    fn take_async_http_requests(&mut self) -> Vec<(String, String, String, String, Vec<u8>)> {
+        std::mem::take(&mut self.pending_async_http_requests)
+    }
+
+    fn service_async(&mut self) -> Vec<(String, String)> {
+        // 启动新排队的后台 HTTP 请求（每线程一次请求；主机允许列表已在入队时校验）。
+        let pending = std::mem::take(&mut self.pending_async_http_requests);
+        let allowed = self.http_allowed_hosts.clone();
+        for (caller_id, method, url, headers, body) in pending {
+            self.next_async_id += 1;
+            let request_id = self.next_async_id;
+            let sender = self.async_sender.clone();
+            let allowed = allowed.clone();
+            std::thread::spawn(move || {
+                let result = http_request_impl(&method, &url, &headers, &body, &allowed);
+                let _ = sender.send(AsyncHttpResult {
+                    caller_id,
+                    request_id,
+                    result,
+                });
+            });
+        }
+        // 轮询已完成的后台请求，构造 `atlas.http_response` 载荷。
+        let mut completed = Vec::new();
+        while let Ok(done) = self.async_receiver.try_recv() {
+            let payload = match done.result {
+                Ok(response) => format!(
+                    "{{\"id\":{},\"ok\":true,\"response\":{}}}",
+                    done.request_id, response
+                ),
+                Err(code) => format!(
+                    "{{\"id\":{},\"ok\":false,\"error\":\"HTTP 请求失败\",\"code\":{}}}",
+                    done.request_id, code
+                ),
+            };
+            completed.push((done.caller_id, payload));
+        }
+        completed
     }
 
     fn on_complete(
