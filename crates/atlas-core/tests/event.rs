@@ -31,7 +31,8 @@ fn listeners_run_in_priority_ascending_order() {
         report,
         DispatchReport {
             delivered: 4,
-            failed: 0
+            failed: 0,
+            cancelled: false
         }
     );
     assert_eq!(*log.lock().unwrap(), vec![500, 1000, 1001, 2000]);
@@ -101,7 +102,8 @@ fn panicking_listener_is_isolated_and_recorded() {
         report,
         DispatchReport {
             delivered: 2,
-            failed: 1
+            failed: 1,
+            cancelled: false
         }
     );
     assert_eq!(*log.lock().unwrap(), vec![7]);
@@ -252,4 +254,99 @@ fn fallback_listeners_receive_only_custom_events() {
     bus.dispatch(&custom);
     bus.dispatch(&other);
     assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cancelled_event_stops_later_listeners_and_modified_payload_is_visible() {
+    let mut bus = EventBus::new();
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    // 监听器 1：修改载荷并取消事件；监听器 2 不应执行；兜底监听器也不应执行。
+    let first = Arc::clone(&log);
+    bus.register(
+        events::GENERAL_INFO,
+        Some(100),
+        Some("first"),
+        Arc::new(move |event: &Event| {
+            event.set_payload(EventPayload::Text("rewritten".to_owned()));
+            event.cancel();
+            first.lock().unwrap().push("first".to_owned());
+        }),
+    )
+    .unwrap();
+    let second = Arc::clone(&log);
+    bus.register(
+        events::GENERAL_INFO,
+        Some(200),
+        Some("second"),
+        Arc::new(move |event: &Event| {
+            second
+                .lock()
+                .unwrap()
+                .push(format!("second:{}", event.is_cancelled()));
+        }),
+    )
+    .unwrap();
+    let fallback = Arc::clone(&log);
+    bus.register_fallback(
+        Some(300),
+        Some("fallback"),
+        Arc::new(move |_event: &Event| {
+            fallback.lock().unwrap().push("fallback".to_owned());
+        }),
+    );
+
+    let event = Event::new(
+        events::GENERAL_INFO,
+        EventPayload::Info(Info::server("original")),
+    );
+    let report = bus.dispatch(&event);
+    assert_eq!(report.delivered, 1, "取消后不应再执行后续监听器");
+    assert!(report.cancelled);
+    assert_eq!(*log.lock().unwrap(), vec!["first"]);
+    assert!(event.is_cancelled());
+    assert_eq!(
+        event.effective_payload(),
+        EventPayload::Text("rewritten".to_owned())
+    );
+    // 原始载荷保持构造值（覆盖载荷通过 effective_payload 读取）。
+    assert_eq!(event.payload, EventPayload::Info(Info::server("original")));
+
+    // 未取消事件：内置事件不触发兜底；定向监听器看到修改后的生效载荷。
+    let mut bus = EventBus::new();
+    let modified = Event::new(events::GENERAL_INFO, EventPayload::None);
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_first = Arc::clone(&seen);
+    bus.register(
+        events::GENERAL_INFO,
+        Some(50),
+        Some("modifier"),
+        Arc::new(move |event: &Event| {
+            event.set_payload(EventPayload::Text("patched".to_owned()));
+            seen_first.lock().unwrap().push("modifier".to_owned());
+        }),
+    )
+    .unwrap();
+    let seen_second = Arc::clone(&seen);
+    bus.register(
+        events::GENERAL_INFO,
+        Some(150),
+        Some("reader"),
+        Arc::new(move |event: &Event| {
+            seen_second.lock().unwrap().push(format!(
+                "reader:{}",
+                match event.effective_payload() {
+                    EventPayload::Text(text) => text,
+                    _ => "other".to_owned(),
+                }
+            ));
+        }),
+    )
+    .unwrap();
+    let report = bus.dispatch(&modified);
+    assert!(!report.cancelled);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["modifier".to_owned(), "reader:patched".to_owned()]
+    );
 }

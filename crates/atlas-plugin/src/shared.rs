@@ -3,7 +3,8 @@
 //! 运行循环需要同时：
 //! - 把插件宿主交给 `NodeController`（`!!atlas plugin ...`、`reload plugin`、`status`、`!!help`）；
 //! - 在事件总线上注册转发监听器（每个内置事件一个；owner = [`PLUGIN_LISTENER_OWNER`]，
-//!   优先级 [`PLUGIN_LISTENER_PRIORITY`] = 2000，在内置默认 1000 之后），事件到达时按加载顺序
+//!   优先级 [`PLUGIN_LISTENER_PRIORITY`] = 500，在内置默认 1000 之前，便于插件修改/全局取消事件），
+//!   事件到达时按加载顺序
 //!   分发给所有已加载插件（单插件失败/panic 记入宿主 failures，不影响主循环与其他监听器）。
 //!
 //! 当前自定义事件没有统一下发入口，暂只覆盖 [`events::ALL`] 的 12 个内置事件；
@@ -21,8 +22,9 @@ use crate::host::{PluginFailure, PluginHost, RuntimeSnapshot};
 
 /// 事件总线转发监听器的 owner（可用 `EventBus::unregister_owner` 整体注销）。
 pub const PLUGIN_LISTENER_OWNER: &str = "atlas.plugins";
-/// 事件总线转发监听器优先级：默认 1000 之后（插件回调不抢占内置监听器）。
-pub const PLUGIN_LISTENER_PRIORITY: i32 = 2000;
+/// 事件总线转发监听器优先级：默认 1000 之前（插件先收到事件，可修改载荷/全局取消，
+/// 之后的内置监听器——CLI 打印、日志采集等——看到生效载荷或被跳过）。
+pub const PLUGIN_LISTENER_PRIORITY: i32 = 500;
 
 /// 可在事件总线、控制循环与内置命令之间共享的插件宿主。
 #[derive(Clone)]

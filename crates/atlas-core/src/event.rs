@@ -5,7 +5,10 @@
 //! - 阻塞型事件（服务端启动前、服务端终止、MCDR 终止）等待全部回调执行完成；
 //! - 单个监听器 panic 不得影响其他监听器与主循环（`catch_unwind` 隔离并记录）；
 //! - 自定义事件不得使用内置事件 ID（[`events::validate_custom_name`]）；
-//! - 支持按 owner 批量注销，为 FR-HOST-03 的注册表清空时序预留。
+//! - 支持按 owner 批量注销，为 FR-HOST-03 的注册表清空时序预留；
+//! - 事件可被监听器修改载荷（`Event::set_payload`/`effective_payload`）或全局取消（`Event::cancel`，
+//!   触发该监听器后停止后续监听器）；插件转发监听器优先级 500，先于默认 1000 监听器执行，
+//!   因此插件可修改/取消 CLI 打印与日志采集等内置监听器所见的事件。
 //!
 //! 当前 `dispatch` 为同步执行，因此阻塞型事件天然等待全部回调；异步监听器（FR-EVT-06，P1）
 //! 尚未实现，后续增量再补。
@@ -13,7 +16,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// 内置事件 ID 与判定函数。
 pub mod events {
@@ -155,17 +159,34 @@ pub enum EventPayload {
 }
 
 /// 一条事件。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `payload` 为构造时的原始载荷；插件可通过 `atlas.event_set_payload` /
+/// `atlas.event_set_info_message` 写入**覆盖载荷**（[`Event::effective_payload`]），
+/// 后续监听器与插件读取生效载荷即可看到修改。`event_cancel` 置位取消标记
+/// （[`Event::is_cancelled`]），事件总线的后续监听器将不再执行（全局取消）。
+#[derive(Debug, Clone)]
 pub struct Event {
     pub name: String,
     pub payload: EventPayload,
+    override_payload: Arc<Mutex<Option<EventPayload>>>,
+    cancelled: Arc<AtomicBool>,
 }
+
+impl PartialEq for Event {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.payload == other.payload
+    }
+}
+
+impl Eq for Event {}
 
 impl Event {
     pub fn new(name: impl Into<String>, payload: EventPayload) -> Self {
         Self {
             name: name.into(),
             payload,
+            override_payload: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -173,7 +194,33 @@ impl Event {
     pub fn custom(name: impl Into<String>, payload: EventPayload) -> Result<Self, EventError> {
         let name = name.into();
         events::validate_custom_name(&name)?;
-        Ok(Self { name, payload })
+        Ok(Self::new(name, payload))
+    }
+
+    /// 当前生效载荷：有覆盖载荷时返回覆盖值，否则返回原始 `payload`。
+    pub fn effective_payload(&self) -> EventPayload {
+        self.override_payload
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|| self.payload.clone())
+    }
+
+    /// 写入覆盖载荷（插件事件修改；后续监听器/插件读取生效载荷时可见）。
+    pub fn set_payload(&self, payload: EventPayload) {
+        if let Ok(mut guard) = self.override_payload.lock() {
+            *guard = Some(payload);
+        }
+    }
+
+    /// 全局取消当前事件：事件总线在触发该监听器后停止调用后续监听器。
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// 当前事件是否已被取消。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
     }
 
     pub fn is_blocking(&self) -> bool {
@@ -198,6 +245,8 @@ pub struct DispatchReport {
     pub delivered: usize,
     /// 执行 panic 的监听器数。
     pub failed: usize,
+    /// 事件被监听器全局取消（`Event::cancel`），后续监听器未执行。
+    pub cancelled: bool,
 }
 
 /// 被隔离的监听器异常。
@@ -367,6 +416,11 @@ impl EventBus {
                         owner: entry.owner.clone(),
                         message: "listener panicked".to_owned(),
                     });
+                }
+                // 全局取消：监听器可置位 `event.cancel()`，后续监听器（含内置/兜底）不再执行。
+                if event.is_cancelled() {
+                    report.cancelled = true;
+                    break;
                 }
             }
         }

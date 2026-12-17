@@ -52,6 +52,11 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P8 新增（详见 USAGE §5.3.2/§11.11）：事件修改与全局取消——`event_set_payload(ptr, len) -> i32`
+//!   （事件回调内把生效载荷改为 `Text`；len=0 → `None`；≤8192 字节）、`event_set_info_message(ptr, len) -> i32`
+//!   （当前生效载荷为 `Info` 时替换 `message`，保留 raw/source/player）；均需 `event.listen`；`-1` 不在事件回调/
+//!   载荷非 `Info`、`-2` 超长、`-3` 权限。`event_cancel()` 现为**全局取消**：阻止后续插件与后续事件总线监听器
+//!   （插件转发优先级 500，先于默认 1000 的 CLI 打印/日志采集等）；
 //! - P5 新增（详见 USAGE §5.3.2/§11.8）：`player_info(name, out, out_len) -> i32`（玩家信息 JSON
 //!   `{"name","uuid","online"}`；UUID 来自 usercache 快照；无权限要求；名称 1–32 字节无空白/控制字符）；
 //! - P4 新增（详见 USAGE §5.3.2/§11.7）：沙箱文件 API `file_write(path, data)` / `file_read(path, out, out_len)` /
@@ -234,6 +239,12 @@ struct WasmState {
     cancelled_tasks: Vec<i32>,
     /// 当前事件回调中是否调用了 `atlas.event_cancel`。
     event_cancelled: bool,
+    /// 当前事件回调中是否修改了事件载荷（`event_set_payload` / `event_set_info_message`）。
+    event_payload_modified: bool,
+    /// `event_set_payload` 暂存的新载荷（`None` 表示 `Some(None)` 以外的未设置；置 None 用 modified 标记）。
+    event_pending_payload: Option<EventPayload>,
+    /// `event_set_info_message` 暂存的新消息。
+    event_pending_message: Option<String>,
     /// `atlas.register_event` 暂存的自定义事件名。
     custom_event_registrations: Vec<String>,
     /// `atlas.emit_event` 暂存的自定义事件 `(name, payload)`。
@@ -1521,6 +1532,70 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
     linker
         .func_wrap(
             "atlas",
+            "event_set_payload",
+            |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i32 {
+                if len < 0 || len > 8192 {
+                    return -2;
+                }
+                let Some(text) = read_guest_string(&mut caller, ptr, len) else {
+                    return -2;
+                };
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "event.listen") {
+                    state.violations.push(("event.listen", "event_set_payload"));
+                    return -3;
+                }
+                if state.event_payload.is_none() {
+                    return -1;
+                }
+                let payload = if text.is_empty() {
+                    EventPayload::None
+                } else {
+                    EventPayload::Text(text)
+                };
+                state.event_payload = Some(payload.clone());
+                state.event_pending_payload = Some(payload);
+                state.event_pending_message = None;
+                state.event_payload_modified = true;
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 event_set_payload", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "event_set_info_message",
+            |mut caller: Caller<'_, WasmState>, ptr: i32, len: i32| -> i32 {
+                if len < 0 || len > 8192 {
+                    return -2;
+                }
+                let Some(text) = read_guest_string(&mut caller, ptr, len) else {
+                    return -2;
+                };
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "event.listen") {
+                    state
+                        .violations
+                        .push(("event.listen", "event_set_info_message"));
+                    return -3;
+                }
+                let Some(EventPayload::Info(info)) = state.event_payload.as_ref() else {
+                    return -1;
+                };
+                let mut updated = info.clone();
+                updated.message = text.clone();
+                let payload = EventPayload::Info(updated);
+                state.event_payload = Some(payload);
+                state.event_pending_message = Some(text);
+                state.event_pending_payload = None;
+                state.event_payload_modified = true;
+                0
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 event_set_info_message", error))?;
+    linker
+        .func_wrap(
+            "atlas",
             "schedule_every",
             |mut caller: Caller<'_, WasmState>,
              interval_ms: i64,
@@ -2173,7 +2248,7 @@ fn arm(store: &mut Store<WasmState>, config: &WasmRuntimeConfig) -> Result<(), P
 }
 
 fn event_payload_text(event: &Event) -> String {
-    match &event.payload {
+    match event.effective_payload() {
         EventPayload::None => "none".to_owned(),
         EventPayload::Info(info) => format!("info:{}", info.message),
         EventPayload::Player { name } => format!("player:{name}"),
@@ -2412,6 +2487,9 @@ impl WasmRuntime {
             scheduled_tasks: Vec::new(),
             cancelled_tasks: Vec::new(),
             event_cancelled: false,
+            event_payload_modified: false,
+            event_pending_payload: None,
+            event_pending_message: None,
             custom_event_registrations: Vec::new(),
             emitted_events: Vec::new(),
             event_time_ms: 0,
@@ -2576,6 +2654,7 @@ impl PluginRuntime for WasmRuntime {
             )));
         }
         let name = event.name.as_bytes().to_vec();
+        let effective = event.effective_payload();
         let payload = event_payload_text(event).into_bytes();
         let Some(instance) = self.instances.get_mut(plugin_id) else {
             return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
@@ -2589,8 +2668,11 @@ impl PluginRuntime for WasmRuntime {
             state.handles.clear();
             state.handles.push(name);
             state.handles.push(payload);
-            state.event_payload = Some(event.payload.clone());
+            state.event_payload = Some(effective);
             state.event_cancelled = false;
+            state.event_payload_modified = false;
+            state.event_pending_payload = None;
+            state.event_pending_message = None;
             state.event_time_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_millis() as i64)
@@ -2607,15 +2689,32 @@ impl PluginRuntime for WasmRuntime {
             },
             Err(error) => Err((None, error.to_string())),
         };
-        // 收集本次回调产生的全部副作用（日志/注册/违规/服务端写入/定时任务/取消等）。
+        // 收集本次回调产生的全部副作用（日志/注册/违规/服务端写入/定时任务/取消/事件修改等）。
         let cancelled = instance.store.data().event_cancelled;
+        let modified = instance.store.data().event_payload_modified;
+        let pending_payload = instance.store.data().event_pending_payload.clone();
+        let pending_message = instance.store.data().event_pending_message.clone();
         let effects = collect_side_effects(&mut instance.store);
         {
             let state = instance.store.data_mut();
             state.replies.clear();
             state.event_payload = None;
             state.event_cancelled = false;
+            state.event_payload_modified = false;
+            state.event_pending_payload = None;
+            state.event_pending_message = None;
             state.event_time_ms = 0;
+        }
+        // 事件修改：写回共享 Event 的覆盖载荷，后续插件/总线监听器读取生效载荷。
+        if modified {
+            if let Some(payload) = pending_payload {
+                event.set_payload(payload);
+            } else if let Some(message) = pending_message {
+                if let EventPayload::Info(mut info) = event.effective_payload() {
+                    info.message = message;
+                    event.set_payload(EventPayload::Info(info));
+                }
+            }
         }
         self.apply_side_effects(plugin_id, effects);
         if cancelled {

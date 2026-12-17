@@ -4477,3 +4477,163 @@ fn run_emits_permission_changed_event() {
     assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn p8_fixture_wasm(file: &str) -> Vec<u8> {
+    let path = format!("../../atlas-plugin/tests/fixtures/{file}");
+    let source = match file {
+        "p8_modify.wat" => include_str!("../../atlas-plugin/tests/fixtures/p8_modify.wat"),
+        "p8_cancel.wat" => include_str!("../../atlas-plugin/tests/fixtures/p8_cancel.wat"),
+        other => panic!("unknown fixture {other} ({path})"),
+    };
+    wat::parse_str(source).expect("valid p8 fixture WAT")
+}
+
+#[test]
+fn run_event_modification_reaches_printer_and_observer() {
+    let dir = temp_dir("p8-modify-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // 插件按名字顺序加载：a_patch 先于 obs（obs 看到修改后的 Info.message；CLI 打印同样看到）。
+    write_dev_plugin_with_permissions(
+        &dir,
+        "a_patch",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &p8_fixture_wasm("p8_modify.wat"),
+    );
+    write_dev_plugin_with_permissions(
+        &dir,
+        "obs",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &event_logger_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 插件先于内置监听器（优先级 500 < 1000）：修改后的消息到达 CLI 打印与观察者。
+    assert!(
+        stdout.contains("[event] mcdr.general_info | patched-from-plugin"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[plugin:obs] info:patched-from-plugin"),
+        "stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("[event] mcdr.general_info | Fake server started"),
+        "stdout={stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_event_global_cancel_skips_printer_and_later_plugins() {
+    let dir = temp_dir("p8-cancel-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "a_cancel",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &p8_fixture_wasm("p8_cancel.wat"),
+    );
+    write_dev_plugin_with_permissions(
+        &dir,
+        "obs",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &event_logger_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 全局取消：general_info 在插件转发后停止——CLI 打印/日志采集/观察者都收不到。
+    assert!(
+        !stdout.contains("[event] mcdr.general_info"),
+        "stdout={stdout}"
+    );
+    assert!(
+        !stdout.contains("[plugin:obs] mcdr.general_info"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 插件 `a_cancel` 取消了事件 `mcdr.general_info` 的后续插件分发"),
+        "stdout={stdout}"
+    );
+    // 其他事件不受影响：server_start 仍打印并送达观察者。
+    assert!(
+        stdout.contains("[event] mcdr.server_start"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[plugin:obs] mcdr.server_start"),
+        "stdout={stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -260,6 +260,7 @@ pub struct NodeRuntime {
 fn merge_report(total: &mut DispatchReport, part: DispatchReport) {
     total.delivered += part.delivered;
     total.failed += part.failed;
+    total.cancelled |= part.cancelled;
 }
 
 fn player_suffix(message: &str, suffix: &str) -> Option<String> {

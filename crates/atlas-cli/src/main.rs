@@ -215,7 +215,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         (now_ms() / 1000) as i64,
     );
 
-    let printer: Handler = Arc::new(|event: &Event| match &event.payload {
+    let printer: Handler = Arc::new(|event: &Event| match event.effective_payload() {
         EventPayload::Info(info) => println!("[event] {} | {}", event.name, info.message),
         EventPayload::Player { name } => println!("[event] {} | {}", event.name, name),
         EventPayload::Text(text) => println!("[event] {} | {}", event.name, text),
@@ -293,7 +293,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         let collector = Arc::clone(&log_collector);
         let handler = handler_name.clone();
         let listener: Handler = Arc::new(move |event: &Event| {
-            if let EventPayload::Info(info) = &event.payload {
+            if let EventPayload::Info(info) = &event.effective_payload() {
                 let ts_event = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|duration| duration.as_secs() as i64)

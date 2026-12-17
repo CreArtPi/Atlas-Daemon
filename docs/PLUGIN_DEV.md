@@ -65,7 +65,7 @@
 | 能力 | 状态 | 入口 |
 |-|-|-|
 | 监听内置事件 + 订阅过滤 | ✅ | `atlas_on_event` + `atlas.subscribe`（需 `event.listen`） |
-| 事件取消（仅后续插件）/ 阻塞型事件裁决 | ✅（P0） | `atlas.event_cancel`；`atlas_on_gate` + `gate.decide` |
+| 事件修改/全局取消 / 阻塞型事件裁决 | ✅（P0/P8） | `atlas.event_set_payload`/`event_set_info_message`/`event_cancel`（全局取消）；`atlas_on_gate` + `gate.decide` |
 | 时钟 | ✅（P0） | `atlas.now_ms`（无权限） |
 | 写服务端控制台 / 修改权限 | ✅（P0） | `atlas.server_write`（`server.write`）/ `atlas.permission_set`（`permission.write`） |
 | 一次性/周期定时任务 | ✅（P0/P1） | `atlas.schedule`/`atlas.schedule_every`/`atlas.cancel` + `atlas_on_timer`（`task.spawn`） |
@@ -437,7 +437,7 @@ loads: 1
 
 | 权限 | 作用 | 状态 |
 |-|-|-|
-| `event.listen` | 接收事件回调 + `atlas.subscribe` + `atlas.event_cancel` | ✅ 生效（未声明时事件不分发；`subscribe`/`event_cancel` 返回 `-3` 并记 `permission` 违规） |
+| `event.listen` | 接收事件回调 + `atlas.subscribe` + `atlas.event_cancel` + `event_set_payload`/`event_set_info_message` | ✅ 生效（未声明时事件不分发；相关 API 返回 `-3` 并记 `permission` 违规） |
 | `command.register` | `register_command` / `set_command_args` / `reply` / `atlas_on_complete` | ✅ 生效（未声明时注册被拒并记 `command` 失败） |
 | `config.read` | `config_get` / `config_get_int` / `config_get_bool` / `config_get_json` | ✅ 生效（未声明返回 `-3` 并记 `permission` 违规） |
 | `config.write` | `config_set` / `config_set_int` / `config_set_bool` / `config_set_json` / `config_remove` | ✅ 生效（同上） |
@@ -564,7 +564,9 @@ config:
 | 列沙箱目录 | `file_list(dir) -> Option<String>` | `file_list(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 空路径=根；单层 ≤256 项；JSON `[{"name","type":"file"|"dir","size"}]` 按名排序；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4` |
 | 玩家信息 | `player_info(name) -> Option<String>` | `player_info(name_ptr, name_len, out_ptr, out_len) -> i32` | — | JSON `{"name","uuid","online"}`；无权限；名称 1–32 无空白/控制字符（否则 `-2`）；UUID/在线大小写不敏感；`cmd` 为默认快照 |
 | 修改权限 | `permission_set(player, level) -> i32` | `permission_set(name_ptr, name_len, level: i32) -> i32` | `permission.write` | `0` 入队；`-2` 名称非法/level 非 0–4；`-3` 权限 |
-| 取消事件 | `event_cancel() -> i32` | `event_cancel() -> i32` | `event.listen` | `0` 成功、`-1` 不在事件回调、`-3` 权限；仅阻止后续插件分发 |
+| 取消事件（全局） | `event_cancel() -> i32` | `event_cancel() -> i32` | `event.listen` | `0` 成功、`-1` 不在事件回调、`-3` 权限；停止后续插件与后续总线监听器（CLI 打印/日志采集被跳过） |
+| 修改事件载荷（Text） | `event_set_payload(payload) -> i32` | `event_set_payload(ptr, len) -> i32` | `event.listen` | 事件回调内生效载荷改为 `Text`（空串→`None`；≤8192）；`0`/`-1`/`-2`/`-3` |
+| 修改事件消息（Info） | `event_set_info_message(message) -> i32` | `event_set_info_message(ptr, len) -> i32` | `event.listen` | 事件回调内替换 `Info.message`（保留 raw/source/player；≤8192）；当前载荷非 `Info` → `-1` |
 | 周期定时任务 | `schedule_every(interval_ms, payload) -> i32` | `schedule_every(interval_ms, payload_ptr, payload_len) -> i32` | `task.spawn` | `interval_ms` 1–86,400,000；任务 ID>0 或 `-2`/`-3`；每 interval 调 `atlas_on_timer`，`cancel_task` 取消 |
 | 事件时间 | `event_time_ms() -> Option<i64>` | `event_time_ms() -> i64` | — | 事件回调内为宿主接收时间（Unix 毫秒）；不在事件回调 `-1` |
 | 运行时状态 | `server_status() -> Option<String>` / `online_players() -> Option<String>` | `server_status(out_ptr, out_len) -> i32` / `online_players(out_ptr, out_len) -> i32` | — | JSON 文本（≤64 KiB）：`server_status` 含 `running`/`pid`/`players_online`/`online_players`；`online_players` 为名称数组（均按名排序）；`cmd` 中为默认快照 |
@@ -787,7 +789,7 @@ let reply = format!("{}：你好，{target}", command.name);
 - **写权限** `atlas.permission_set(player, level)`（`permission.write`）：`0` 入队；控制循环写回 `permission.yml` 并回显 `[MCDR] 插件 `<id>` 设置 <player> 的权限等级为 <level> (<n>)，并写入 permission.yml`；`cmd` 直接落盘。下一轮主循环把新权限快照同步给插件 `permission_level`。
 - **一次性定时任务**：`atlas.schedule(delay_ms, payload)`（`task.spawn`，`delay_ms` 0–86,400,000、payload ≤4096 字节、单次回调 ≤32、单插件待触发 ≤64）→ 任务 ID>0；`atlas.cancel(task_id)` 尽力取消；控制循环 `tick` 到期调用 `atlas_on_timer(task_id, payload)`。**仅一次性**；回调失败/panic/非法记 `stage="task"`（进入 `event_failure_lines`、`!!help` 的 `插件任务/裁决失败` 摘要、`[plugin]` 与 `node.error@v1`）；插件卸载/禁用/重载清理任务；`cmd` 不轮询定时任务。
 - **动态补全**：导出 `atlas_on_complete(name_handle, args_handle) -> i32`，回调中用 `atlas.reply` 返回候选（`name`=完整触发词、`args`=参数前缀）；导出后优先于静态 spec（返回空 = 明确无候选）；回调失败记 `command` 并回退 spec。CLI 仍无交互式 Tab 补全（API 供前端/测试）。
-- **事件取消**：`atlas.event_cancel()`（`event.listen`，仅事件回调内；`-1` 不在事件回调）；只阻止**后续插件**收到当前事件（内置监听器/日志采集/模块上报不回滚）；控制循环回显 `[MCDR] 插件 `<id>` 取消了事件 `<event>` 的后续插件分发`；不计失败。
+- **事件修改与全局取消（P8）**：插件转发监听器优先级 **500**（先于默认 1000 的 CLI 打印、日志采集等内置监听器）；`atlas.event_cancel()`（`event.listen`，仅事件回调内；`-1` 不在事件回调）停止**后续插件**与**后续总线监听器**（控制循环回显 `[MCDR] 插件 `<id>` 取消了事件 `<event>` 的后续插件分发`；不计失败；`DispatchReport.cancelled=true`）；`atlas.event_set_payload(payload)` 把生效载荷改为 `Text`（空串→`None`；≤8192），`atlas.event_set_info_message(message)` 替换 `Info.message`（保留 raw/source/player；当前生效载荷非 `Info` → `-1`）；修改写回共享 `Event` 覆盖载荷，后续插件/内置监听器（CLI 打印/日志采集）看到修改后的生效载荷；`event_field` 读取生效载荷；模块上报/已执行监听器不回滚。
 - **阻塞型事件裁决**：`atlas_on_gate(name_handle, context_handle) -> i32`（需 `gate.decide`）：`0` 放行、`1` 拒绝、`2` 弃权，其它值按失败。`run` 组合 gate 先问模块/默认 gate（拒绝即拒绝），放行后再按加载顺序问插件，任一拒绝即拒绝；插件不能绕过模块拒绝。非法码/失败/panic 记 `stage="gate"` 并沿用原 gate；未声明 `gate.decide` 的插件不调用。`context` 是 gate 原上下文（如 `server_start_command=...`）。
 - **配置 JSON/删除**：`config_get_json`（任意值 JSON，≤64 KiB；缺失 `-1`/参数 `-2`/权限 `-3`/存储 `-4`）、`config_set_json`（JSON 子集：对象/数组/字符串/数字/布尔/null；≤64 KiB、≤32 层；非法 `-2`）、`config_remove`（`0` 删除、`-1` 不存在）。标量接口保持原语义（对象/数组返回 `-1`）；非有限浮点序列化为 `null`。
 - **失败记录持久化**：`PluginHost::with_failure_store(path)`；CLI 固定 `.atlas/state/plugin-failures.log`。每行 `stage\tplugin_id\tmessage`（`\`/`\n`/`\r`/`\t` 转义），原子写回，最多保留最近 200 条；启动加载并计入 `historical_failure_count()`；`run` 不重复打印/上报历史（`[plugin]`/`node.error@v1` 仅新增），`plugin info`/`!!help` 可见历史；删除文件清空历史。`task`/`gate` 阶段纳入 `event_failure_lines`；`!!help` 增加 `插件任务/裁决失败：N 条` 摘要。
@@ -809,6 +811,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - 夹具与测试（P6）：`crates/atlas-plugin/tests/fixtures/p6_permission.wat`；`crates/atlas-plugin/tests/p6_features.rs`（1 个：权限变化载荷/观察者接收/重复同步不重复/默认等级变化）；CLI e2e `run_emits_permission_changed_event`。
 - **失败策略增强（P7）**：`FailurePolicy { max_consecutive_failures, window_ms, backoff_ms }`（默认 `3/0/0`）；时间窗按宿主 `now_ms`（`poll_timers` 更新）判断；退避期记录在 `auto_disabled_until`，`try_load` 拒绝期内重新加载（`plugin info` 显示 `退避剩余：N ms`；自动禁用失败消息附退避提示），到期自动移除；`clean` 逻辑在成功加载时清除退避标记。无新增 ABI/权限。
 - 测试（P7）：`crates/atlas-plugin/tests/host.rs` 新增 `failure_window_resets_count_outside_window`、`auto_disabled_plugin_respects_backoff_before_reload`（共 11 个 host 测试）。
+- **事件修改/全局取消（P8）**：`event_set_payload`（`Text`/`None`；≤8192）、`event_set_info_message`（仅 `Info`；保留 raw/source/player；≤8192）、`event_cancel`（全局取消，停止后续插件与后续总线监听器）；插件转发/兜底优先级 500（先于默认 1000 的 CLI 打印/日志采集）；`Event` 保留原始 `payload`，新增 `effective_payload()`/`set_payload()`/`cancel()`/`is_cancelled()`；`DispatchReport.cancelled`；CLI 打印/日志采集/`event_field`/插件事件载荷读取生效载荷；无新增权限/导入（均需 `event.listen`）。
+- 夹具与测试（P8）：`crates/atlas-plugin/tests/fixtures/{p8_modify,p8_payload,p8_cancel}.wat`；`crates/atlas-plugin/tests/p8_features.rs`（3 个：Info 消息修改、载荷替换、全局取消）；CLI e2e `run_event_modification_reaches_printer_and_observer`、`run_event_global_cancel_skips_printer_and_later_plugins`；core `cancelled_event_stops_later_listeners_and_modified_payload_is_visible`。
 
 ## 9. 沙箱、配额与失败策略
 
@@ -935,7 +939,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `server_write` 未送达/`permission_set` 未生效 | 未声明 `server.write`/`permission.write`（`plugin info` 有 permission 失败）；服务端未运行；参数非法（空/超长/换行/level 越界）；`cmd` 无服务端 | 补权限；看 `plugin info` 失败记录与 `[plugin]`/`node.error@v1`；`run` 中验证服务端运行；`permission.yml` 是否可写 |
 | 定时任务不触发 | 未声明 `task.spawn`；`delay_ms`/payload/数量超限；未导出 `atlas_on_timer`；被 `cancel`；插件卸载/重载；`cmd` 不轮询 | 检查 `task` 失败记录；确保 `run` 控制循环运行；`plugin info` 查看失败摘要 |
 | 动态补全没生效 | 未导出 `atlas_on_complete`（回退 spec）；回调失败（`command` 失败并回退）；返回空候选；非补全 API 调用 | 导出回调并用 `reply` 返回候选；`plugin info` 看失败；注意 CLI 无交互式 Tab |
-| `event_cancel`/`atlas_on_gate` 无效 | `event_cancel` 只阻止后续插件（内置监听器/模块上报已执行）；`atlas_on_gate` 需 `gate.decide`；返回非 0/1/2 按失败；模块已拒绝时不可放行 | 查看 `gate`/`permission` 失败记录；确认插件加载顺序与权限；不要把 gate 当事件总线取消用 |
+| `event_cancel`/`atlas_on_gate` 无效 | `event_cancel` 全局取消后续插件与后续总线监听器（CLI 打印/日志采集在 1000，被跳过；更早监听器/模块上报不回滚）；`atlas_on_gate` 需 `gate.decide`；返回非 0/1/2 按失败；模块已拒绝时不可放行 |
+| 事件修改看不到/返回 `-1` | `event_set_info_message` 只能在 `Info` 载荷事件上（`general_info`/`user_info`/`server_startup` 等）；不在事件回调返回 `-1`；超 8192 字节 `-2`；未声明 `event.listen` `-3`；插件需先于观察者/内置监听器加载（优先级 500 已保证先于内置，但插件间按加载顺序） | 对 `Info` 用 `event_set_info_message`，其他载荷用 `event_set_payload`；观察者用 `event_field("info.message")`/`text.value` 读生效载荷 | 查看 `gate`/`permission` 失败记录；确认插件加载顺序与权限；不要把 gate 当事件总线取消用 |
 | 失败记录跨重启仍在/重复上报 | 预期：持久化 `.atlas/state/plugin-failures.log`（≤200 条）；`plugin info`/`!!help` 可见历史；`run` 不重复上报历史（`historical_failure_count`） | 需要清空历史删该文件；查看 `!!help` 的 `插件任务/裁决失败`/`其他插件失败` 摘要 |
 | 周期任务不触发/停不下来 | 未声明 `task.spawn`；`interval_ms` 不在 1–86,400,000/payload 超 4096/数量超限；未导出 `atlas_on_timer`；未调用 `cancel`；`cmd` 不轮询 | 补权限；检查 `task` 失败记录；用 `cancel(task_id)`（ID 为 `schedule_every` 返回值）或卸载/重载插件 |
 | `server_status`/`online_players` 返回旧值 | 快照每轮主循环同步（最多滞后一轮）；`cmd` 中为默认（未运行）；`start_server` 前/同轮事件中可能读到启动前快照 | 在 `run` 的命令/定时任务回调中读取；需要严格一致时结合 `event_time_ms`/`now_ms` 与事件判断 |
@@ -981,7 +986,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 - **配置**：标量接口只读标量；对象/数组通过 `config_get_json`/`config_set_json`（JSON 子集，≤64 KiB、≤32 层）与 `config_remove`；manifest `config:` 仍只允许标量/嵌套映射、不允许 `null`；无浮点专用 typed API（JSON 可表达）。
 - **`server.write` / `permission_set` 为异步队列**：由控制循环在下一次 tick/命令处理时落盘/写入；`cmd` 中无服务端（`server_write` 失败提示）、`permission_set` 直接落盘；不提供事务/回滚。
 - **命令系统**：内置根为 `!!atlas`，旧根 `!!MCDR` 已停用（默认无兼容开关）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、非空、无空白/控制字符；名称 `[a-z][a-z0-9_]*`）；保留命名空间 `!!atlas*`、旧根 `!!MCDR`（不分大小写）、`!!help`；`!!` 前缀下其它内置顶层名不再保留；`!!help` 不按调用者权限过滤，并附带失败摘要（`插件命令注册/执行失败：N 条`/`最近命令失败：...`，完整详情看 `plugin info`）；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；`@`/`!!` 之外的未知前缀仅当已注册非字母数字前缀或触发词命中时才给未知命令提示（其余控制台输入转发服务端）。
-- **事件缺口**：生命周期事件、自定义事件（`register_event`/`emit_event`）与权限变更事件（`atlas.permission_changed`）已支持；仍缺事件修改/全局取消（当前 `event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、插件生命周期 gate 之外的事件结构扩展；阻塞型事件走 gate（`atlas_on_gate` 仅 `run` 组合 gate 裁决，不进入 `atlas_on_event`）；`info.player` 当前通常为空；非 `vanilla` handler 下不解析玩家进出/启动完成；`atlas.event_cancel` 仅阻止后续插件，不撤销已执行监听器/模块上报。
+- **事件缺口**：生命周期事件、自定义事件（`register_event`/`emit_event`）、权限变更事件（`atlas.permission_changed`）、事件修改与全局取消已支持；仍缺 CBOR 结构化载荷、插件生命周期 gate 之外的事件结构扩展、更早优先级监听器的取消（当前插件转发 500，更早监听器不受影响）；阻塞型事件走 gate（`atlas_on_gate` 仅 `run` 组合 gate 裁决，不进入 `atlas_on_event`）；`info.player` 当前通常为空；非 `vanilla` handler 下不解析玩家进出/启动完成；`atlas.event_cancel` 仅阻止后续插件，不撤销已执行监听器/模块上报。
 - **失败策略**：仅按连续事件失败次数（默认 3）自动禁用；无时间窗/退避/自动恢复；命令/任务/裁决失败不自动禁用；失败记录持久化已支持（≤200 条，无时间戳/查询 API，`historical_failure_count` 区分历史）。
 - **签名**：本地静态信任根与吊销列表；无在线拉取/缓存、证书链/时间戳、独立签名密钥库与轮换；默认策略 `warn` 待定稿；`.atlas` 包格式/签名字段为原型。
 - **Python 插件**：不支持（`atlas-python-compat` 骨架）。
@@ -1073,6 +1078,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/p5_features.rs` | P5 ABI 集成测试（1 个）：默认/注入快照的 UUID 与在线状态 |
 | `crates/atlas-plugin/tests/fixtures/p6_permission.wat` | P6 权限夹具（on_load 调 `permission_set("Alice",2)` → 触发权限变更事件） |
 | `crates/atlas-plugin/tests/p6_features.rs` | P6 权限变更事件测试（1 个）：变化载荷/观察者接收/重复不触发/默认等级变化 |
+| `crates/atlas-plugin/tests/fixtures/{p8_modify,p8_payload,p8_cancel}.wat` | P8 夹具：Info 消息修改、载荷替换、全局取消（订阅 general_info） |
+| `crates/atlas-plugin/tests/p8_features.rs` | P8 集成测试（3 个）：Info 消息修改、载荷替换、全局取消 |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |
 | `spike/rust-plugin/` | Rust + SDK 示例插件与 harness（含 trap/重载/配置验证） |
 | `docs/USAGE.md` §5 / §11 | 插件使用速查（安装、签名策略、生命周期表）/ 命令系统迁移说明 |

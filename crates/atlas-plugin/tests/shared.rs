@@ -113,7 +113,7 @@ fn general_info(message: &str) -> Event {
 }
 
 #[test]
-fn shared_host_forwards_builtin_bus_events_after_builtin_listeners() {
+fn shared_host_forwards_builtin_bus_events_before_builtin_listeners() {
     let (dir, state, mut shared) = setup("bus", &[("base", &[]), ("app", &["base@^1.0.0"])]);
     let startup = shared.plugin_reloadall();
     assert!(startup.ok, "{startup:?}");
@@ -147,16 +147,17 @@ fn shared_host_forwards_builtin_bus_events_after_builtin_listeners() {
     }
     assert_eq!(bus.listener_ids(events::GENERAL_INFO).len(), 2);
 
-    // 内置监听器（1000）先于插件转发器（2000）；插件按加载顺序（base → app）收到事件。
+    // 插件转发器（500）先于内置监听器（1000）；插件按加载顺序（base → app）收到事件，
+    // 之后普通监听器才执行（插件可修改/全局取消事件）。
     let report = bus.dispatch(&general_info("hello plugins"));
     assert_eq!(report.delivered, 2);
     assert_eq!(report.failed, 0);
     assert_eq!(
         state.lock().unwrap().calls,
         vec![
-            "normal:mcdr.general_info",
             "event:base:mcdr.general_info",
-            "event:app:mcdr.general_info"
+            "event:app:mcdr.general_info",
+            "normal:mcdr.general_info"
         ]
     );
     let info = shared.plugin_info("base");
@@ -202,8 +203,8 @@ fn shared_host_forwards_builtin_bus_events_after_builtin_listeners() {
     assert_eq!(report.delivered, 0);
     assert!(state.lock().unwrap().calls.is_empty());
 
-    // 优先级常量与注册使用的一致（2000 > 默认 1000）。
-    assert_eq!(PLUGIN_LISTENER_PRIORITY, 2000);
+    // 优先级常量与注册使用的一致（500 < 默认 1000：插件先于内置监听器）。
+    assert_eq!(PLUGIN_LISTENER_PRIORITY, 500);
     let _ = fs::remove_dir_all(&dir);
 }
 

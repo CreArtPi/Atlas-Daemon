@@ -2284,6 +2284,9 @@ impl PluginHost {
     ///
     /// 返回本次新增的失败记录；成功分发的事件计入对应插件的 `已分发事件` 计数（`plugin info` 可见）。
     ///
+    /// 事件修改/取消：插件经 `atlas.event_set_payload` / `atlas.event_set_info_message` 修改生效载荷，
+    /// 经 `atlas.event_cancel` 触发全局取消（停止后续插件与事件总线后续监听器）。
+    ///
     /// 失败策略（[`FailurePolicy`]）：事件失败/panic 使该插件连续失败计数 +1，成功回调清零；
     /// 达到 `max_consecutive_failures` 时自动卸载该插件（记录 `stage="disable"` 的失败），
     /// 其他插件继续分发；`reload`/`reloadall`/`reload plugin` 或 `plugin load` 可重新加载重试。
@@ -2311,6 +2314,11 @@ impl PluginHost {
                 let cancelled = self.runtime.take_cancelled_events();
                 let any = !cancelled.is_empty();
                 self.cancelled_events.extend(cancelled);
+                if any {
+                    // 全局取消：置位共享 Event 取消标记；事件总线在插件转发监听器（优先级 500）返回后
+                    // 停止后续内置监听器（CLI 打印、日志采集等）。
+                    event.cancel();
+                }
                 any
             };
             let failure = match result {

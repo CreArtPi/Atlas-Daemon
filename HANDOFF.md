@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0/P1/P2/P3/P4/P5/P6 批次 + **P7 失败策略增强**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0/P1/P2/P3/P4/P5/P6 批次 + P7 失败策略增强 + **P8 事件修改/全局取消**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **290 通过 / 0 失败**（core 85、link 67、plugin 76、plugin-sdk 2、cli 60 = 18 单元 + 42 集成）。
+- 测试：`cargo test --workspace` → **296 通过 / 0 失败**（core 86、link 67、plugin 79、plugin-sdk 2、cli 62 = 18 单元 + 44 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P8 事件修改/全局取消**（USAGE §5.3.2 / §11.11、PLUGIN_DEV §7/§8.4）：插件转发/兜底优先级 2000→500（先于默认 1000 内置监听器）；新导入 `event_set_payload`/`event_set_info_message`（`event.listen`；生效载荷覆盖）；`event_cancel` 升级全局取消（`Event::cancel`、`EventBus` 提前停止、`DispatchReport.cancelled`）；CLI 打印/日志采集/插件事件读取 `effective_payload`；夹具 `p8_modify`/`p8_payload`/`p8_cancel`、`p8_features.rs`（3）、CLI e2e 2、core 测试 1。
 - **P7 失败策略增强**（USAGE §5.3.2 / §11.10、PLUGIN_DEV §9.2）：`FailurePolicy` 新增 `window_ms`、`backoff_ms`（默认 0）；时间窗（宿主 `now_ms`）与自动禁用退避（`auto_disabled_until`、`try_load` 拒绝期内重载、`plugin info` 显示 `退避剩余`）；新增 host 测试 `failure_window_resets_count_outside_window`、`auto_disabled_plugin_respects_backoff_before_reload`。
 - **P6 批次（权限变更事件）**（USAGE §5.3.2 / §11.9、PLUGIN_DEV §8.4）：`atlas.permission_changed`（`ATLAS_EVENTS` +1；`EventPayload::Text` JSON `{"default_level","default_changed","players":[{"name","level"}]}`）；`PluginHost::set_permissions` 对比旧/新快照排队、`prime_permissions` 初始不触发；控制循环 `drain_plugin_actions` 派发（≤32 条；`run` 派发、`cmd` 不派发）；`PluginControl::plugin_take_permission_events`；夹具 `p6_permission.wat`、`p6_features.rs`（1）、CLI e2e `run_emits_permission_changed_event`；`shared::attach_to_bus` 监听器数 +1（12 内置 + 2 自有）。
 - **P5 原生能力批次**（USAGE §5.3.2 / §11.8、PLUGIN_DEV §8.4）：玩家信息 `atlas.player_info(name)` → `{"name","uuid","online"}`（无权限）；`RuntimeSnapshot.player_uuids` 由 CLI 主循环每 ≤1s 从 `<server_cwd>/usercache.json` 刷新；在线状态复用快照；夹具 `p5_player.wat`、`p5_features.rs`（1）、CLI e2e `run_player_info_reads_usercache_and_online_list`。
@@ -43,7 +44,7 @@ docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atl
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 290 通过
+cargo test --workspace                      # 当前 296 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -79,13 +80,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：异步/后台任务、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷、玩家权限/玩家处置、CLI 交互式 Tab 补全（私有 KV、自定义事件、沙箱文件、玩家 UUID/在线、权限变更事件已落地）。
+- 仍缺：异步/后台任务、HTTP API 与沙箱外文件访问、插件间调用/库插件/RPC 导出、CBOR 结构化载荷、玩家权限/玩家处置、CLI 交互式 Tab 补全（私有 KV、自定义事件、沙箱文件、玩家 UUID/在线、权限变更事件、事件修改/全局取消已落地）。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 290，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 296，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -152,6 +153,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P8 事件修改/取消易错点：
+  - 插件转发优先级已改为 **500**（先于默认 1000 的 CLI 打印/日志采集）；`PLUGIN_LISTENER_PRIORITY` 常量与 `shared` 测试已同步；插件间仍按加载顺序（`a_*` 先于 `obs` 等）。
+  - `Event` 保留原始 `payload`，插件修改写入覆盖载荷；监听器/事件字段读 `effective_payload()`；`Event` 仍 `Clone`，`PartialEq` 只比较 name+原始 payload；`DispatchReport` 新增 `cancelled`（测试字面量需带该字段）。
+  - `event_set_info_message` 仅对 `Info` 载荷生效（非 Info 返回 `-1`）；`event_set_payload` 置 `Text`/`None`；两者仅事件回调内有效、≤8192 字节、需 `event.listen`。
+  - 全局取消只影响插件转发之后监听器（更早优先级/已执行监听器、模块上报不回滚）；事件取消回显仍为“取消后续插件分发”。
 - P7 失败策略易错点：
   - `window_ms`/`backoff_ms` 默认 0（关闭），旧行为不变；结构体字面量需带 `..FailurePolicy::default()`；CLI 未暴露配置入口（嵌入宿主可设）。
   - 时间窗与退避均用宿主 `now_ms`（`poll_timers` 更新；CLI 主循环每轮推进）；测试用 `poll_timers(now)` 推进时钟，不要用 `sleep`。
@@ -198,18 +204,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（290）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（296）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 290 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 296 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
-## 10. 最近一次大改（P7/P6/P5/P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
+## 10. 最近一次大改（P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + `be873d6`）摘要
+
+**P8 事件修改/全局取消（本轮）**：插件转发优先级 2000→500；`event_set_payload`/`event_set_info_message`；`event_cancel` 全局取消（`Event` 覆盖载荷/取消标记、`EventBus` 提前停止、`DispatchReport.cancelled`）；CLI 打印/日志采集读取 `effective_payload`；测试 +6（core 86、plugin 79、cli 62，合计 296）；文档更新 README/USAGE §11.11/PLUGIN_DEV §7/§8.4/HANDOFF。
 
 **P7 失败策略增强（本轮）**：`FailurePolicy` 新增 `window_ms`/`backoff_ms`（默认 0）；`dispatch_event` 时间窗重置连续计数、自动禁用记录退避；`try_load` 退避期内拒绝重载、`info` 显示 `退避剩余`；host 测试 +2（plugin 76，合计 290）；文档更新 README/USAGE §11.10/PLUGIN_DEV §9.2/HANDOFF。
 
@@ -285,3 +293,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `FailurePolicy`：新增 `window_ms`、`backoff_ms`（默认 0）；无新增 ABI/权限/导入。
 - 时间窗：`dispatch_event` 失败时距上次失败超过窗口先清零；退避：`auto_disabled_until`、`try_load` 拒绝期内重载、`info` 显示 `退避剩余`。
 - 测试：290（core 85、link 67、plugin 76、sdk 2、cli 60）；新增 host 测试 2 个（`failure_window_resets_count_outside_window`、`auto_disabled_plugin_respects_backoff_before_reload`）。
+
+---
+
+## 附：P8 批次变更（2026-12-17 追加）
+
+- 插件转发/兜底优先级 2000→500；`Event` 增加覆盖载荷/取消标记（`effective_payload`/`set_payload`/`cancel`/`is_cancelled`）；`DispatchReport.cancelled`。
+- 新导入：`event_set_payload`、`event_set_info_message`（均需 `event.listen`；无新增权限，`KNOWN_PERMISSIONS` 仍 13 项）；`event_cancel` 升级全局取消。
+- 测试：296（core 86、link 67、plugin 79、sdk 2、cli 62）；新增 `p8_features.rs`（3）、CLI e2e 2、core 测试 1、夹具 `p8_modify`/`p8_payload`/`p8_cancel`。

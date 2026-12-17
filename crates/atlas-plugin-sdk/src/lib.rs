@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel` + `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`player_info`（玩家名/UUID/在线；无权限）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`player_info`（玩家名/UUID/在线；无权限）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -328,6 +328,12 @@ mod abi {
         pub fn file_list(path_ptr: i32, path_len: i32, out_ptr: i32, out_len: i32) -> i32;
         /// 玩家信息 JSON（`{"name","uuid","online"}`；无权限；名称 1–32 字节无空白/控制字符）；写入 `out` 并返回长度。
         pub fn player_info(name_ptr: i32, name_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        /// 事件回调内修改生效载荷为 `Text`（len=0 → `None`；≤8192 字节；需 `event.listen`）；
+        /// `0` 成功、`-1` 不在事件回调、`-2` 超长、`-3` 权限。
+        pub fn event_set_payload(ptr: i32, len: i32) -> i32;
+        /// 事件回调内修改 `Info.message`（当前生效载荷须为 `Info`；≤8192 字节；需 `event.listen`）；
+        /// `0` 成功、`-1` 不在事件回调/载荷非 Info、`-2` 超长、`-3` 权限。
+        pub fn event_set_info_message(ptr: i32, len: i32) -> i32;
     }
 }
 
@@ -720,6 +726,17 @@ mod wasm_api {
                 abi::player_info(name_ptr, name_len, out_ptr, out_len)
             },
         )
+    }
+
+    /// 事件回调内把生效载荷改为 `Text`（空串 → `None`）；返回 `0` 成功、`-1` 不在事件回调、`-2` 超长、`-3` 权限。
+    pub fn event_set_payload(payload: &str) -> i32 {
+        unsafe { abi::event_set_payload(payload.as_ptr() as i32, payload.len() as i32) }
+    }
+
+    /// 事件回调内替换 `Info.message`（保留 raw/source/player；当前载荷须为 `Info`）。
+    /// 返回 `0` 成功、`-1` 不在事件回调/载荷非 `Info`、`-2` 超长、`-3` 权限。
+    pub fn event_set_info_message(message: &str) -> i32 {
+        unsafe { abi::event_set_info_message(message.as_ptr() as i32, message.len() as i32) }
     }
 
     /// 向服务端控制台写入一行（需 `server.write`）；`0` 已入队。
