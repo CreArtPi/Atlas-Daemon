@@ -1,0 +1,166 @@
+# Atlas-Daemon / Atlas-MCDR 交接文档（面向接手 AI / 开发者）
+
+> 更新时间：2026-12-17。读完本文 + `README.md` + `docs/USAGE.md` 即可接手；插件开发细节看 `docs/PLUGIN_DEV.md`。
+> 仓库代码名 Atlas-MCDR，GitHub 仓库 **Atlas-Daemon**（`https://github.com/CreArtPi/Atlas-Daemon`）。
+
+## 0. 现状快照（接手先核对）
+
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；HEAD `be873d6`（工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 远端：`main` 只有一个快照提交 `364589c`（"feat: import Atlas-MCDR (Atlas-Daemon) node prototype snapshot"）+ 初始 LICENSE 提交；**本地 sha1 历史未上传**（原因见 §5）。
+- 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
+- 测试：`cargo test --workspace` → **257 通过 / 0 失败**（core 83、link 67、plugin 54、plugin-sdk 2、cli 51 = 18 单元 + 33 集成）。
+- 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
+- 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+
+## 1. 项目是什么 / 架构一图流
+
+MCDR 2.16.x 兼容的 Minecraft 服务端托管节点（Rust），目标逐步替代 MCDR Python 侧，并与管理模块通过 `--link` 通信。
+
+```
+atlas-cli (init/run/cmd/plugin pack|sign|validate)
+  ├─ atlas-core   进程接管、日志解析、事件总线、权限(0-4)、配置、命令树、NodeRuntime、NodeController（控制循环）
+  ├─ atlas-plugin WASM 执行器(wasmtime 51)、宿主(PluginHost: 生命周期/命令/权限/订阅/失败策略)、manifest、打包、签名
+  ├─ atlas-plugin-sdk  Rust 薄封装（atlas_on_* 宏 + register_command(prefix,...) 等）
+  ├─ atlas-link   节点↔模块协议：帧/CBOR、握手/会话、心跳、outbox、gate、ULID、错误码、client
+  └─ atlas-python-compat  Python 兼容面（少量）
+spike/   历史实验（proc-parse 日志解析基准、wasm-host 宿主基准、rust-plugin SDK 示例 + harness）
+examples/minimal-node/  最小可运行示例（WAT 插件 + 假服务端 + walkthrough.py）
+docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atlas/（需求/架构工作副本，历史，未同步线上）
+```
+
+数据流：服务端 stdout → `NodeRuntime` 日志解析 → 事件总线（内置 `mcdr.*` + `atlas.bridge_message`）→ 插件 `atlas_on_event` / 模块 `log.entry@v1`。控制台 stdin / 玩家聊天 → `NodeController::handle_input` → 命令匹配（`!!atlas`/`!!help`/插件触发词/转发）→ `BuiltinCommands::execute_with_plugins`。
+模块 `--link`：`console.command`（直写 stdin，不走命令匹配）、`console.server`/`console.reload`（→ `!!atlas server/reload`）、`query.request`、`perm.apply`、`log.entry`、`node.error`、`node.status`、`player.observe`、`event.bridge`，统一 `node.result@v1` 失败回报。
+
+## 2. 常用命令（Windows PowerShell，仓库根）
+
+```powershell
+cargo fmt --all
+cargo test --workspace                      # 当前 257 通过
+cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
+cargo build --release -p atlas-cli          # 发布用
+python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
+cargo test -p atlas-core --test builtin     # 单测
+cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harness -- spike\rust-plugin\target\wasm32-unknown-unknown\release\atlas_rust_plugin.wasm
+```
+
+- 计数：`(cargo test --workspace 2>&1 | Select-String 'test result: ok\. (\d+) passed' | % { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Sum).Sum`
+- 临时目录用 `target/test-tmp`（系统 temp 在沙箱下可能 PermissionDenied）。
+- `examples/minimal-node` 的 `plugin.wasm` 由 WAT 生成：`cargo run -p atlas-plugin --example wat2wasm -- examples/minimal-node/plugins/demo/plugin.wat examples/minimal-node/plugins/demo/plugin.wasm`（仅注释变化时二进制不变）。
+
+## 3. 不变量与设计决策（改代码前必读）
+
+**命名**
+- Atlas 自有用 `atlas`；仅 MCDR 2.16.x 兼容面保留 `mcdr`：内置事件 `mcdr.*`、输出前缀 `[MCDR]`、`config.yml`/`permission.yml`、产品名。
+- 插件事件名 `atlas.bridge_message`；host API 全为 `atlas.*`。
+
+**命令系统（本轮 `be873d6` 改造，重点）**
+- 内置根 `!!atlas`（旧 `!!MCDR` 停用，无兼容开关；`!!MCDR`/`!!mcdr`/`!!MCDRfoo`/`!!MCDR status` → `[MCDR] 未知命令：…（输入 !!help 查看帮助）`）。
+- `!!atlas`（后接空白/结尾）**只走内置树**，后续 token 永不进插件表；`!!atlas pb` 不执行插件 `!!pb`。非 admin 仍先命中根 admin 门（`权限不足：需要 admin (3) 权限`）；admin/控制台报 `未知子命令或参数`。
+- `!!help` / `!!help ...`：不要求 admin；不按调用者权限过滤；列出总览 + 插件命令完整触发词/用法/等级/插件 id + 失败摘要（`插件命令注册/执行失败：N 条…`、`最近命令失败：…`）。
+- 插件命令：完整触发词 = `prefix + name`（`!!pb`、`!!here`、`@foo`、`@@bar`）；按首个空白切 trigger/args，**大小写敏感、整词精确**；参数是触发词后原始文本；参数规格/数量校验、权限按 trigger。匹配顺序：`!!help` → `!!atlas` 内置 → 插件表 → 未命中时命令意图行（`!!`/`@` 开头、已注册非字母数字前缀、首个 token 命中已注册 trigger）给未知提示 → 否则 `NotBuiltin`（控制台转发 stdin；玩家聊天忽略）。
+- 注册：`register_command_with_prefix(prefix,name,desc,level)`、`set_command_args_with_prefix(prefix,name,spec)`；**旧 ABI 保留**：`register_command(name,desc,level)`/`set_command_args(name,spec)` 默认前缀 `!!`（`hello` → `!!hello`，不再挂 `!!atlas`）。
+- 校验：prefix 1–16 字节、非空、无空白/控制字符；name `[a-z][a-z0-9_]*` 1–32；trigger ≤64；重名按完整触发词（`@foo`/`@@foo`、`!!pb`/`@@bar` 不冲突）。保留命名空间：`!!atlas*`、旧根 `!!MCDR`（**不分大小写**，`!!MCDR*`/`!!mcdr*`）、精确 `!!help`；`!!` 下其它内置顶层名（`status` 等）**不再保留**。注册失败记 `stage="command"`，`!!help`/`plugin info` 可见。
+- 回调：`atlas_on_command` 的 `name` 句柄 / SDK `Command.name` = **完整触发词**；`args` 为触发词后原文。
+- 补全：`suggest_with_plugins`：`!!`→`!!atlas`+插件 trigger；`@`→`@foo`/`@@bar`；`@@`→`@@bar`；`!!atlas ` 只补内置；触发词后→参数候选（仅 spec 候选）。
+- `atlas-cli cmd` **不加载插件**：只执行内置/`!!help`；插件命令需 `run`；`cmd` 中 `!!pb` 按未知命令提示（退出码 1），非命令意图行退出码 2。`cmd_builtin` 报错文案已同步。
+- 模块动作：`console.server@v1` → `!!atlas server <action>`；`console.reload@v1` → `!!atlas reload <target>`；`console.command@v1` 原样写 stdin。`run_builtin_command` 对 `NotBuiltin` 返回 `[MCDR] 未知命令：…（输入 !!help 查看帮助）`。
+
+**插件宿主 / ABI**
+- 沙箱：core WASM、无 WASI、每插件独立 `Store`/`Instance`/线性内存/句柄表；无文件/网络/进程/环境变量/时钟；只可调 `atlas.*` 导入；权限+配额（内存 64 MiB、fuel 50M/回调、epoch 5ms+4、栈 512 KiB、句柄 64）。
+- 权限：`event.listen`、`command.register`、`config.read/write`、`permission.read`（`server.write`/`task.spawn` 预留）；违规记 `stage="permission"`，不自动禁用；命令/事件失败按阶段记录，事件连续失败默认 3 次自动禁用；卸载/禁用/重载清理命令。
+- 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
+- `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
+- 无时钟 ABI（`now_ms` 缺失）；无 `server.write`；`task.spawn` 预留；自定义事件派发未做。
+
+**其他**
+- 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
+- 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
+- 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
+- 测试基线 257，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+
+## 4. 环境与操作约束（重要，避免重复踩坑）
+
+- **Windows PowerShell 5.1，无 bash**；Python 可用。内联 Python 引号/反引号（`` ` ``）极易被 PowerShell 转义破坏 → 把脚本写到 `.superpowers/sdd/2026-12-15-atlas-contract-and-requirements-patch/scripts/`（gitignore）再执行；含反引号的中文文本不要放进 PowerShell 双引号字符串。
+- 工具偶发 `Auto review ... TRANSPORT/ABORTED` → 重试同一调用即可。
+- 沙箱下系统临时目录可能 `PermissionDenied`；测试/脚本临时文件放 `target/`。
+- 大仓库/长输出：`cargo test` 输出用 `Select-String 'FAILED|panicked|test result: FAILED|left:|right:'` 过滤；不要把全量输出贴回上下文。
+- `.superpowers/`、`target/` 均 gitignore；`.superpowers/.../scripts/` 存有本轮所有补丁/验证脚本（可参考）。
+- 未跟踪 `plugins/`（MCDReforged 插件参考）与 `skill/` 是本地素材，**勿提交**。
+- 提交信息用中文；提交前 `git status --short` 核对（本仓库包含 `Cargo.lock`）。
+
+## 5. 远端与发布流程（sha256 坑！）
+
+- GitHub 仓库 `CreArtPi/Atlas-Daemon` 是 **sha256 对象格式**；本地 `D:\atlas-MCDR` 是 sha1，**git 无法直接 fetch/push**（`mismatched algorithms` / `does not support this repository's hash algorithm`）。
+- 现行做法：维护 `target/push-sha256`（sha256 快照仓库，已跟踪 `origin/main`）。
+  - 同步更新：`git archive --format=tar HEAD -o target/snapshot.tar`，在 `target/push-sha256` 解包 → `git add -A && git commit` → `git push origin main`。该快照只保留 `main` 当前快照（保留初始 `LICENSE` 提交）。
+  - 本地主仓库的 `origin` 指向同一 URL，但仅作标记，fetch/push 会因算法不匹配失败。
+- 认证：无 `gh`；Git Credential Manager（`git credential-manager` v2.9）已存 GitHub 凭据，token 作用域 `gist, repo, workflow`。取凭据：
+  ```powershell
+  Set-Content target\credin.txt -Value "protocol=https`nhost=github.com`n`n" -NoNewline -Encoding ascii
+  cmd /c "git credential fill < target\credin.txt > target\credout.txt 2> target\credout.err"
+  # 读取 target\credout.txt 的 password=；用完删除 cred* 文件；不要打印 token
+  ```
+- 发布（本次已做，后续版本照做）：
+  1. `cargo build --release -p atlas-cli`；打 zip（`atlas-cli.exe` + README/USAGE/PLUGIN_DEV + `examples/minimal-node` + LICENSE）；算 SHA-256。
+  2. 写 release notes；`POST /repos/CreArtPi/Atlas-Daemon/releases`（tag `vX.Y.Z-alpha.N`、`target_commitish: main`、`prerelease: true`、`draft: false`、`make_latest: "false"`）。
+  3. 上传资产：`POST https://uploads.github.com/repos/CreArtPi/Atlas-Daemon/releases/{id}/assets?name=...`（`Content-Type: application/zip`）。
+  4. PowerShell 的 `Invoke-RestMethod` 不要直接把 `Get-Content` 结果当 JSON body（会序列化成 FileInfo）；用 Python 写 JSON 文件后 `[IO.File]::ReadAllBytes` 作为 body。`curl.exe` 本机 schannel 吊销检查失败，加 `--ssl-no-revoke` 或不用 curl。
+  5. 验证 release/tag/asset digest，删除凭据临时文件。
+- 当前 release：id `486192220`，tag `v0.1.0-alpha.1` → `364589c`；资产 4,666,389 字节，SHA-256 `cff0903848d7f71979e150b4a0622c476b61efa733263105bf485bce5ed28de2`。`target/release/RELEASE_NOTES_v0.1.0-alpha.1.md`、`payload.json`、`release_id.txt` 留在本地 target。
+- 若要上传新的本地提交：先同步 `target/push-sha256` 快照并 push，再在该远端 commit 上打 tag/release（不要假设本地 sha1 提交存在远端）。
+
+## 6. 已知缺口 / 下一步优先级
+
+1. **时钟 ABI**（最优先、改动小）：`atlas.now_ms() -> i64`（Unix 毫秒）；可选单调时钟/时区。改 `wasm.rs` 导入表 + 宿主 `WasmState`/`PluginRuntime` 提供时钟 + SDK 包装 + WAT/集成测试 + USAGE/PLUGIN_DEV ABI 表。注意确定性测试（注入假时钟或容忍范围）。
+2. **`server.write`**（已预留）：插件写服务端 stdin / 执行控制台命令；需 manifest 权限、长度/换行校验、错误码、测试。
+3. **`task.spawn`/定时器**（已预留）：延时/周期回调；需宿主调度、取消、重载清理、fuel/epoch 边界。
+4. **动态命令补全**：目前仅 spec 静态候选；可加 `atlas_on_complete` 或 `atlas.suggest`。
+5. **配置增强**：对象/数组值、删键/枚举键、变更通知、浮点。
+6. **事件增强**：插件侧取消/修改事件、阻塞型事件裁决结果、事件时间戳；自定义事件注册/派发（FR-EVT-05 剩余）。
+7. **权限写入/变更事件**；`preference` 子命令接入；CLI 交互式 Tab 补全。
+8. **测试/平台**：Linux/macOS 实测；插件失败记录持久化；`docs/atlas/` 同步线上；第三方插件兼容性回归。
+9. 性能/安全：沙箱为同进程，非 OS 级隔离；可评估进程隔离/更强签名策略默认值；在线吊销/密钥轮换。
+
+## 7. 文档与代码地图
+
+- 用户使用/命令/ABI/迁移：`docs/USAGE.md`（§4 内置命令、§5 插件 ABI、§6 模块链路、§9 已知限制、§11 迁移说明）。
+- 插件开发：`docs/PLUGIN_DEV.md`（§8 命令匹配与帮助、附录 A WAT、附录 D 迁移）。
+- 总览/状态：`README.md`「命名约定 / 当前状态 / 尚未实现」。
+- 示例：`examples/minimal-node/README.md`、`examples/minimal-node/walkthrough.py`（WAT 旧 ABI → `!!ping`/`!!adm`）。
+- 关键源码：
+  - `crates/atlas-core/src/builtin.rs`：命令树、`!!help`、插件匹配、补全（`execute_with_plugins` / `suggest_with_plugins`）。
+  - `crates/atlas-core/src/controller.rs`：`handle_input`、玩家聊天、`run_builtin_command`、控制循环。
+  - `crates/atlas-core/src/plugin.rs`：`PluginControl` trait、`PluginCommandInfo`。
+  - `crates/atlas-plugin/src/wasm.rs`：ABI 导入/导出、配额、句柄、trap 重建（ABI 权威）。
+  - `crates/atlas-plugin/src/host.rs`：注册校验（`validate_command_identity`）、命令表、帮助/`plugin info`、失败策略。
+  - `crates/atlas-plugin/src/command_args.rs`：参数规格解析/校验/候选。
+  - `crates/atlas-plugin-sdk/src/lib.rs`：SDK。
+  - `crates/atlas-link/src/*`：协议；`crates/atlas-cli/src/main.rs`：CLI（`cmd_builtin`、`run` 主循环、动作映射）。
+  - 夹具：`crates/atlas-plugin/tests/fixtures/prefix_commands.wat`（`!!pb`/`!!here`/`@foo`/`@@bar` + 保留命名空间尝试；被 `atlas-plugin` 与 `atlas-cli` 测试共用）。
+- 测试入口：`crates/atlas-core/tests/builtin.rs`（命令/插件路由）、`crates/atlas-plugin/tests/wasm.rs`（ABI/宿主/端到端 `prefixed_plugin_commands_end_to_end_help_info_and_suggestions`）、`crates/atlas-cli/tests/cli.rs`（`run_custom_prefix_plugin_commands_and_help_in_run`、`cmd_rejects_retired_root_and_plugin_commands_without_run_loop` 等）。
+
+## 8. 常见坑速查
+
+- `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- `!!atlas pb` 不会执行插件 `!!pb`；`!!MCDR pb` 报未知命令；`@FOO`/`!!PB` 大小写敏感不匹配。
+- 注册 `!!atlas`/`!!atlas foo`/`!!help`/`!!MCDR`/`!!mcdr` 必被拒并记 `stage="command"`；`!!status` 等现在允许注册。
+- `!!help` 与 `plugin info` 的期望文案（等级格式 `需要 guest (0)`、插件 id 反引号、失败摘要行）已被测试锁定，改文案需同步测试+文档。
+- `cmd` 不加载插件；测插件命令用 `run`/集成测试/harness。
+- 改 `wasm.rs` ABI 导入表时，`default_runtime`/WAT 测试/`spike`/`examples/minimal-node/plugin.wasm`/文档 ABI 表都要同步；旧 ABI 5 参数导入必须保留（兼容旧插件）。
+- `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
+- 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
+- `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
+- 文档中的测试总数（257）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+
+## 9. 接手 30 分钟清单
+
+1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
+2. 跑 `cargo test --workspace`（应 257 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
+4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
+5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
+6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
+
+## 10. 最近一次大改（`be873d6`）摘要
+
+内置根 `!!MCDR`→`!!atlas`（旧根失效）；插件命令自声明前缀（新 ABI `*_with_prefix`，旧 ABI 默认 `!!`）；`!!atlas` 命名空间隔离；保留命名空间 `!!atlas*`/旧 `!!MCDR*`/`!!help`；`!!help` 完整触发词+失败摘要；补全按 `!!`/`@`/`@@`；controller 路由、CLI 文案、示例（`!!ping`/`!!adm`、`!!hello`）、文档（USAGE §11、PLUGIN_DEV 附录 D）、测试（257）全部同步。历史提交：`9c25ea1`（player.observe + event.bridge + 失败回报）、`76e7e8d`（PLUGIN_DEV）、更早为各模块/链路增量。
