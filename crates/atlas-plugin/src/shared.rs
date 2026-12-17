@@ -16,7 +16,7 @@ use atlas_core::plugin::{
     PluginControl, PluginControlOutcome, PluginPermissionUpdate, PluginServerWrite,
 };
 
-use crate::host::{PluginFailure, PluginHost};
+use crate::host::{PluginFailure, PluginHost, RuntimeSnapshot};
 
 /// 事件总线转发监听器的 owner（可用 `EventBus::unregister_owner` 整体注销）。
 pub const PLUGIN_LISTENER_OWNER: &str = "atlas.plugins";
@@ -86,6 +86,11 @@ impl SharedPluginHost {
     /// 更新插件可见的权限快照（`atlas.permission_level` 查询用；值未变化时不通知执行器）。
     pub fn set_permissions(&self, permissions: &atlas_core::permission::PermissionFile) {
         self.lock().set_permissions(permissions);
+    }
+
+    /// 更新插件可见的节点运行时快照（`atlas.server_status` / `atlas.online_players`）。
+    pub fn set_runtime_snapshot(&self, snapshot: &RuntimeSnapshot) {
+        self.lock().set_runtime_snapshot(snapshot);
     }
 }
 

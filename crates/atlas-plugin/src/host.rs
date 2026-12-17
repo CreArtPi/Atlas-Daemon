@@ -15,7 +15,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use atlas_core::event::Event;
+use atlas_core::event::{events, Event, EventPayload};
 use atlas_core::permission::{PermissionFile, PermissionLevel};
 use atlas_core::plugin::{
     PluginCommandInfo, PluginControl, PluginControlOutcome, PluginPermissionUpdate,
@@ -66,6 +66,10 @@ pub trait PluginRuntime: Send {
     /// 更新插件可见的权限快照（`atlas.permission_level` 查询用）；默认忽略。
     fn set_permissions(&mut self, permissions: &PermissionFile) {
         let _ = permissions;
+    }
+    /// 更新插件可见的节点运行时快照（`atlas.server_status` / `atlas.online_players` 查询用）；默认忽略。
+    fn set_runtime_snapshot(&mut self, snapshot: &RuntimeSnapshot) {
+        let _ = snapshot;
     }
     /// 执行一条插件命令（`atlas_on_command`）；默认表示执行器不支持插件命令。
     fn on_command(
@@ -172,6 +176,17 @@ pub struct ScheduledTask {
     pub task_id: i32,
     pub delay_ms: i64,
     pub payload: String,
+    /// `true` = 周期任务（`atlas.schedule_every`；按 `delay_ms` 间隔重复）；`false` = 一次性。
+    pub repeat: bool,
+}
+
+/// 插件可见的节点运行时快照（`atlas.server_status` / `atlas.online_players`；由控制循环每轮同步）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeSnapshot {
+    pub server_running: bool,
+    pub server_pid: Option<u32>,
+    /// 在线玩家名（排序后输出；空表示无人在线/未知）。
+    pub online_players: Vec<String>,
 }
 
 /// 执行器报告的定时任务取消（`atlas.cancel`）。
@@ -529,6 +544,8 @@ struct PluginTimer {
     task_id: i32,
     due_ms: u64,
     payload: String,
+    /// `Some(interval_ms)` = 周期任务（触发后按间隔重新排期）。
+    repeat_ms: Option<u64>,
 }
 
 fn escape_failure_field(text: &str) -> String {
@@ -717,6 +734,12 @@ impl PluginHost {
         self.runtime.set_permissions(permissions);
     }
 
+    /// 运行时更新插件可见的节点运行时快照（`atlas.server_status` / `atlas.online_players`；
+    /// 值未变化时不通知执行器；已有实例同步更新）。控制循环每轮调用。
+    pub fn set_runtime_snapshot(&mut self, snapshot: &RuntimeSnapshot) {
+        self.runtime.set_runtime_snapshot(snapshot);
+    }
+
     pub fn set_signature_policy(&mut self, policy: SignaturePolicy) {
         self.signature_policy = policy;
     }
@@ -811,12 +834,18 @@ impl PluginHost {
                 );
                 continue;
             }
-            let due_ms = self.now_ms.saturating_add(task.delay_ms.max(0) as u64);
+            let interval = task.delay_ms.max(0) as u64;
+            let due_ms = self.now_ms.saturating_add(interval);
             self.timers.push(PluginTimer {
                 plugin_id: task.plugin_id,
                 task_id: task.task_id,
                 due_ms,
                 payload: task.payload,
+                repeat_ms: if task.repeat {
+                    Some(interval.max(1))
+                } else {
+                    None
+                },
             });
         }
         for cancelled in self.runtime.take_cancelled_tasks() {
@@ -882,6 +911,15 @@ impl PluginHost {
                 .any(|plugin| plugin.id == timer.plugin_id)
             {
                 continue;
+            }
+            if let Some(interval) = timer.repeat_ms {
+                self.timers.push(PluginTimer {
+                    plugin_id: timer.plugin_id.clone(),
+                    task_id: timer.task_id,
+                    due_ms: now_ms.saturating_add(interval),
+                    payload: timer.payload.clone(),
+                    repeat_ms: Some(interval),
+                });
             }
             let result = catch_unwind(AssertUnwindSafe(|| {
                 self.runtime
@@ -1553,10 +1591,12 @@ impl PluginHost {
             Ok(loaded) => {
                 let message = format!("已加载插件 `{}` ({})", loaded.id, loaded.manifest.version);
                 let warning = loaded.signature_warning.clone();
+                let plugin_id = loaded.id.clone();
                 self.loaded.push(loaded);
                 self.drain_registrations();
                 self.drain_subscriptions();
                 self.drain_command_args();
+                self.emit_lifecycle(events::PLUGIN_LOADED, &plugin_id);
                 let mut messages = vec![message];
                 if let Some(warning) = warning {
                     messages.push(warning);
@@ -1619,10 +1659,12 @@ impl PluginHost {
                     loaded.id, loaded.manifest.version
                 );
                 let warning = loaded.signature_warning.clone();
+                let plugin_id = loaded.id.clone();
                 self.loaded.push(loaded);
                 self.drain_registrations();
                 self.drain_subscriptions();
                 self.drain_command_args();
+                self.emit_lifecycle(events::PLUGIN_LOADED, &plugin_id);
                 let mut messages = vec![message];
                 if let Some(warning) = warning {
                     messages.push(warning);
@@ -1675,6 +1717,7 @@ impl PluginHost {
             }
             self.loaded.retain(|plugin| plugin.id != plugin_id);
             self.remove_commands_of(plugin_id);
+            self.emit_lifecycle(events::PLUGIN_UNLOADED, plugin_id);
         }
         let new_name = format!("{}.disabled", entry.file_name);
         let target_path = entry.path.with_file_name(&new_name);
@@ -1726,6 +1769,7 @@ impl PluginHost {
         match unload_result {
             Ok(()) => {
                 self.loaded.remove(position);
+                self.emit_lifecycle(events::PLUGIN_UNLOADED, plugin_id);
                 Self::load_outcome(vec![format!("已卸载插件 `{plugin_id}`")])
             }
             Err(error) => {
@@ -1778,6 +1822,7 @@ impl PluginHost {
             }
             self.loaded.retain(|plugin| &plugin.id != id);
             self.remove_commands_of(id);
+            self.emit_lifecycle(events::PLUGIN_UNLOADED, id);
         }
         self.drain_runtime_logs();
         for id in &order {
@@ -1801,10 +1846,12 @@ impl PluginHost {
                     if let Some(warning) = loaded.signature_warning.clone() {
                         messages.push(warning);
                     }
+                    let plugin_id = loaded.id.clone();
                     self.loaded.push(loaded);
                     self.drain_registrations();
                     self.drain_subscriptions();
                     self.drain_command_args();
+                    self.emit_lifecycle(events::PLUGIN_LOADED, &plugin_id);
                 }
                 Err(error) => {
                     failures += 1;
@@ -1855,6 +1902,7 @@ impl PluginHost {
                 let _ = self.runtime.unload(&id);
                 self.loaded.remove(index);
                 self.remove_commands_of(&id);
+                self.emit_lifecycle(events::PLUGIN_UNLOADED, &id);
                 messages.push(format!("已卸载插件 `{id}`"));
                 unloaded += 1;
             }
@@ -1881,6 +1929,7 @@ impl PluginHost {
                     let _ = self.runtime.unload(&id);
                     self.loaded.remove(index);
                     self.remove_commands_of(&id);
+                    self.emit_lifecycle(events::PLUGIN_UNLOADED, &id);
                     messages.push(format!("已卸载插件 `{id}`（依赖不再满足）"));
                     unloaded += 1;
                     removed_any = true;
@@ -1934,6 +1983,7 @@ impl PluginHost {
                 let _ = self.runtime.unload(&id);
                 self.loaded.remove(index);
                 self.remove_commands_of(&id);
+                self.emit_lifecycle(events::PLUGIN_UNLOADED, &id);
                 previously_loaded.push(id);
             }
             self.drain_runtime_logs();
@@ -1958,6 +2008,7 @@ impl PluginHost {
                 }
                 let _ = self.runtime.unload(id);
                 self.loaded.remove(position);
+                self.emit_lifecycle(events::PLUGIN_UNLOADED, id);
                 previously_loaded.push(id.clone());
             }
             let was_loaded = previously_loaded.contains(id);
@@ -1965,10 +2016,12 @@ impl PluginHost {
                 Ok(loaded) => {
                     let version = loaded.manifest.version;
                     let warning = loaded.signature_warning.clone();
+                    let plugin_id = loaded.id.clone();
                     self.loaded.push(loaded);
                     self.drain_registrations();
                     self.drain_subscriptions();
                     self.drain_command_args();
+                    self.emit_lifecycle(events::PLUGIN_LOADED, &plugin_id);
                     if was_loaded {
                         reloaded_count += 1;
                         messages.push(format!("已重载插件 `{id}` ({version})"));
@@ -2069,6 +2122,7 @@ impl PluginHost {
                 let unload_error = self.runtime.unload(&id).err();
                 self.loaded.retain(|plugin| plugin.id != id);
                 self.remove_commands_of(&id);
+                self.emit_lifecycle(events::PLUGIN_UNLOADED, &id);
                 let mut message = format!(
                     "连续事件失败达到阈值 {threshold}，已自动卸载（禁用）；可用 `plugin load` 或 `reload` 重试"
                 );
@@ -2088,6 +2142,18 @@ impl PluginHost {
             }
         }
         new_failures
+    }
+
+    /// 向已加载插件分发插件生命周期事件（`mcdr.plugin_loaded` / `mcdr.plugin_unloaded`）：
+    /// payload 为 `EventPayload::Plugin { id }`；失败按事件失败处理（连续失败仍可能触发自动禁用）。
+    fn emit_lifecycle(&mut self, event_name: &'static str, plugin_id: &str) {
+        let event = Event::new(
+            event_name,
+            EventPayload::Plugin {
+                id: plugin_id.to_owned(),
+            },
+        );
+        let _ = self.dispatch_event(&event);
     }
 
     /// `!!help` 的插件命令帮助行（含 `atlas.register_command` 注册的命令）。

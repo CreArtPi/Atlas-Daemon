@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule(cancel_task)` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`event_cancel` + `atlas_on_gate!`（`gate.decide`）；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`event_cancel` + `atlas_on_gate!`（`gate.decide`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -296,6 +296,15 @@ mod abi {
         /// 取消当前事件的后续插件分发（需 `event.listen`；仅在事件回调内有效）；
         /// `0` 成功、`-1` 不在事件回调、`-3` 权限不足。
         pub fn event_cancel() -> i32;
+        /// 注册周期性定时任务（需 `task.spawn`）：每 `interval_ms` 调用一次 `atlas_on_timer(task_id, payload)`；
+        /// 返回任务 ID（>0）或负错误码（`-2` 参数非法/上限、`-3` 权限不足）。
+        pub fn schedule_every(interval_ms: i64, payload_ptr: i32, payload_len: i32) -> i32;
+        /// 当前事件回调的宿主接收时间（Unix 毫秒；不在事件回调中返回 `-1`）。
+        pub fn event_time_ms() -> i64;
+        /// 节点运行时状态 JSON（`running`/`pid`/`players_online`/`online_players`）；写入 `out` 并返回长度。
+        pub fn server_status(out_ptr: i32, out_len: i32) -> i32;
+        /// 在线玩家名 JSON 数组；写入 `out` 并返回长度。
+        pub fn online_players(out_ptr: i32, out_len: i32) -> i32;
     }
 }
 
@@ -534,6 +543,38 @@ mod wasm_api {
     /// 取消尚未触发的定时任务（需 `task.spawn`）；`0` 已受理。
     pub fn cancel_task(task_id: i32) -> i32 {
         unsafe { abi::cancel(task_id) }
+    }
+
+    /// 注册周期性定时任务（需 `task.spawn`）；每 `interval_ms` 调用一次 `atlas_on_timer`；
+    /// 返回任务 ID（>0）或负错误码。用 `cancel_task` 取消。
+    pub fn schedule_every(interval_ms: i64, payload: &str) -> i32 {
+        unsafe {
+            abi::schedule_every(
+                interval_ms,
+                payload.as_ptr() as i32,
+                payload.len().min(i32::MAX as usize) as i32,
+            )
+        }
+    }
+
+    /// 当前事件回调的宿主接收时间（Unix 毫秒；不在事件回调中返回 `None`）。
+    pub fn event_time_ms() -> Option<i64> {
+        let value = unsafe { abi::event_time_ms() };
+        (value >= 0).then_some(value)
+    }
+
+    /// 读节点运行时状态 JSON（`running`/`pid`/`players_online`/`online_players`）。
+    pub fn server_status() -> Option<String> {
+        read_field(0, 0, |_, _, out_ptr, out_len| unsafe {
+            abi::server_status(out_ptr, out_len)
+        })
+    }
+
+    /// 读在线玩家名 JSON 数组（如 `["Alice","Bob"]`）。
+    pub fn online_players() -> Option<String> {
+        read_field(0, 0, |_, _, out_ptr, out_len| unsafe {
+            abi::online_players(out_ptr, out_len)
+        })
     }
 
     /// 向服务端控制台写入一行（需 `server.write`）；`0` 已入队。

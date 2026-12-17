@@ -319,6 +319,10 @@ config:                      # 可选：插件配置默认值（加载时合并�
 | `config_set_json(key_ptr, key_len, value_ptr, value_len) -> i32` | 用 JSON 文本写配置值（对象/数组/字符串/数字/布尔/null；需 `config.write`）；≤64 KiB、嵌套 ≤32 层；`0` 成功、`-2` JSON/键/参数非法、`-3` 权限、`-4` 存储 |
 | `config_remove(key_ptr, key_len) -> i32` | 删除配置键（需 `config.write`）；`0` 成功、`-1` 不存在、`-2` 键非法、`-3` 权限、`-4` 存储 |
 | `event_cancel() -> i32` | 取消当前事件对**后续插件**的分发（需 `event.listen`；仅事件回调内有效）；`0` 成功、`-1` 不在事件回调、`-3` 权限不足 |
+| `schedule_every(interval_ms: i64, payload_ptr: i32, payload_len: i32) -> i32` | 注册**周期**定时任务（需 `task.spawn`）；`interval_ms` `1..=86_400_000`、payload ≤4096 字节、单次回调 ≤32 个；返回任务 ID（>0）或 `-2`/`-3`；每 `interval_ms` 调用 `atlas_on_timer`，用 `cancel` 取消 |
+| `event_time_ms() -> i64` | 当前事件回调的宿主接收时间（Unix 毫秒）；不在事件回调中返回 `-1`；无权限要求 |
+| `server_status(out_ptr: i32, out_len: i32) -> i32` | 节点运行时状态 JSON：`{"running":bool,"pid":int|null,"players_online":int,"online_players":[name...]}`（按名排序）；写入 `out` 并返回长度（`out_ptr=0` 只查长度）；≤64 KiB、参数非法 `-2` |
+| `online_players(out_ptr: i32, out_len: i32) -> i32` | 在线玩家名 JSON 数组（如 `["Alice","Bob"]`，按名排序）；其余同上 |
 
 **导出**
 
@@ -421,6 +425,10 @@ atlas::atlas_on_command!(|command| {
 - **事件取消**：`atlas.event_cancel()`（需 `event.listen`，仅事件回调内有效）。取消当前事件对**后续插件**的分发（已执行的内置监听器、日志采集、模块上报不会回滚），控制循环回显 `[MCDR] 插件 `<id>` 取消了事件 `<event>` 的后续插件分发`；`plugin info`/`!!help` 不把取消计为失败。
 - **阻塞型事件裁决**：插件导出 `atlas_on_gate(name_handle, context_handle) -> i32` 并声明 `gate.decide`；`0` 放行、`1` 拒绝、`2` 弃权。`run` 的组合 gate 先询问原 gate（模块 `LinkGate` 或默认 `AlwaysAllow`）：原 gate 拒绝 → 直接拒绝；原 gate 放行后按加载顺序询问插件，任一拒绝 → 拒绝；全部放行/弃权 → 放行。插件**不能绕过模块拒绝**。非法返回码/失败/panic 记 `stage="gate"` 并沿用原 gate 结果；未声明 `gate.decide` 的插件 `atlas_on_gate` 不会被调用。`context` 为 `server_start_command=...` 等原 gate 上下文。
 - **配置 JSON/删除**：`config_get_json` 返回任意值为 JSON 文本（≤64 KiB）；`config_set_json` 接受 JSON 子集（对象/数组/字符串/数字/布尔/null；≤64 KiB、嵌套 ≤32 层）；`config_remove` 删路径键（`0` 成功、`-1` 不存在）。`config_get` 等标量接口保持原语义（对象/数组返回 `-1`）；JSON 非有限浮点序列化为 `null`。
+- **周期任务（P1）**：`atlas.schedule_every(interval_ms, payload)`（需 `task.spawn`）；与一次性任务共用任务 ID 空间与 `atlas_on_timer`；触发后按 `interval_ms` 重新排期，直到 `cancel` 或插件卸载/禁用/重载；单插件待触发上限仍为 64（周期任务占 1 个名额）；回调失败/panic 记 `stage="task"` 但**不会**自动停掉周期任务（仍按间隔继续触发；插件可自行 `cancel` 或由自动禁用清理）。无异步/线程/后台执行。
+- **运行时快照（P1）**：`atlas.server_status(out, out_len)` / `atlas.online_players(out, out_len)` 读取宿主快照（`RuntimeSnapshot { server_running, server_pid, online_players }`）；`run` 主循环每轮用 `NodeController` 当前状态同步（权限快照同理）；`cmd` 中快照为默认值（未运行/无 PID/无玩家）。无权限要求；快照最多滞后一轮主循环（在 `start_server` 前或同轮事件中读到旧值属正常）。在线玩家名来自节点已解析的玩家进出（`handler: vanilla`）。
+- **事件时间（P1）**：`atlas.event_time_ms() -> i64` 在 `atlas_on_event` 内返回宿主接收该事件的 Unix 毫秒（`-1` 表示不在事件回调）；与 `now_ms()` 的区别是它在事件分发期间固定。
+- **生命周期事件派发（P1）**：`mcdr.plugin_loaded` / `mcdr.plugin_unloaded` 在插件加载/卸载（含 reload、reconcile、disable、自动禁用）后派发给已加载插件，payload 为 `plugin:<id>`（`EventPayload::Plugin { id }`）；`mcdr.mcdr_start` 在 `run` 启动、插件加载与事件转发就绪后、服务端启动前经事件总线派发（payload `none`）。插件用 `atlas_on_event`/`subscribe` 接收；`atlas_on_load`/`atlas_on_unload` 仍是加载/卸载回调本身。自动禁用时先记录 `disable` 失败再派发 `mcdr.plugin_unloaded`（可能触发其他插件事件失败/自动禁用）。
 - **失败记录持久化**：`PluginHost::with_failure_store(path)`（CLI 固定为 `.atlas/state/plugin-failures.log`）。每行 `stage\tplugin_id\tmessage`（`\`/`\n`/`\r`/`\t` 转义），原子写回，最多保留最近 200 条；启动时加载历史记录并计入 `historical_failure_count()`，`run` 不重复打印/上报历史失败，但 `plugin info`/`!!help` 可见；`cmd` 每次运行同样加载并追加。
 
 ### 5.4 安装/使用一个插件（开发形态 → `.atlas`）
@@ -602,8 +610,8 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅/取消（仅后续插件）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、权限查询/写入、`server.write`、一次性定时任务（`schedule`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、结构化事件字段（`event_field`）、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：自定义事件扩展载荷/CBOR、周期/异步任务与后台线程、在线玩家/服务端状态查询、KV/HTTP/文件 API、插件间调用/库插件/RPC 导出、事件修改/取消全局传播（当前仅后续插件）、权限变更事件、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
-- **事件载荷**为文本格式（`info:`/`player:` 等）原型；`atlas.event_cancel` 只能阻止后续插件收到该事件（事件总线监听器已按优先级执行，内置监听器/模块上报不回滚）；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出）。
+- **插件 host API**：事件回调/订阅/取消（仅后续插件）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**：自定义事件注册/派发与 CBOR 载荷、事件修改/全局取消（当前仅后续插件）、异步/后台任务与线程、KV/HTTP/文件 API、插件间调用/库插件/RPC 导出、玩家 UUID/玩家处置、权限变更事件、manifest 逐插件配额收紧与时间窗禁用、CLI 交互式 Tab 补全。
+- **事件载荷**为文本格式（`info:`/`player:` 等）原型；`atlas.event_cancel` 只能阻止后续插件收到该事件（事件总线监听器已按优先级执行，内置监听器/模块上报不回滚）；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
 - **签名**：本地静态信任根与吊销列表；无在线吊销拉取/缓存、证书链/时间戳、独立密钥库与轮换；默认策略 `warn` 待定稿。
 - **日志/失败**：插件日志已输出控制台并写入本地运行日志（`logs/MCDR.log`，`[plugin:<id>] ...`）与上报 `log.entry@v1`；插件失败可查（`plugin info`/`[plugin]`/`!!help` 摘要）并持久化到 `.atlas/state/plugin-failures.log`（最多 200 条；无时间戳/时间窗）；节点 `[link]`/`[gate]` 日志未入本地日志与上报；CAP-02 仅运行日志（跨服追踪/审计日志未落盘、无后台清理、未 fsync）。
@@ -615,7 +623,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 268 个）
+# 工作区测试（当前 272 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -678,3 +686,12 @@ cargo test -p atlas-cli --test cli
 - 新失败阶段：`task`（定时任务回调失败/panic/非法）、`gate`（裁决失败/非法码/panic）；`permission` 违规覆盖新 API；失败记录写入 `.atlas/state/plugin-failures.log`（重启可见，历史不计入本次 `[plugin]`/`node.error@v1` 增量）。
 - `atlas.event_cancel` 的取消仅作用于**后续插件**分发；`atlas_on_gate` 仅在 `run` 组合 gate 且模块/默认 gate 放行后追加裁决。
 - 旧 ABI（`register_command(name, desc, level)` 默认前缀 `!!`）与命令模型不变；`!!help` 新增 `插件任务/裁决失败：N 条` 摘要（存在对应失败时）。
+
+### 11.4 P1 原生能力新增 ABI（向后兼容）
+
+2026-12 P1 批次同样只新增导入与生命周期事件派发，旧插件/旧 ABI 不受影响：
+
+- 新增导入：`schedule_every(interval_ms, payload)`（周期任务，需 `task.spawn`，复用 `atlas_on_timer`/`cancel`）、`event_time_ms()`（事件回调内宿主接收时间，Unix 毫秒；外部 `-1`）、`server_status(out, out_len)` / `online_players(out, out_len)`（节点运行时快照 JSON，无权限；`run` 主循环每轮同步，`cmd` 默认快照）。
+- 生命周期事件：`mcdr.plugin_loaded` / `mcdr.plugin_unloaded`（payload `EventPayload::Plugin { id }`，加载/卸载/禁用/重载/自动禁用后派发给已加载插件）与 `mcdr.mcdr_start`（`run` 启动、服务端启动前经总线派发）已生效；`atlas_on_load`/`atlas_on_unload` 仍为回调本身。
+- 周期任务失败记 `stage="task"` 且不会自动停止（可回调内 `cancel` 或卸载/重载）；单插件待触发上限 64 同时约束周期任务。
+- 运行时快照最多滞后一轮主循环；在线玩家来自 `handler: vanilla` 的玩家进出解析；玩家 UUID/处置仍不可用。

@@ -657,10 +657,14 @@ fn wasm_plugin_logs_are_collected_by_host() {
     let out = host.reload_all();
     assert!(out.ok, "{out:?}");
     let logs = host.take_logs();
-    assert_eq!(logs.len(), 1, "logs={logs:?}");
+    // on_load 写 boot-ok；加载后派发的 `mcdr.plugin_loaded` 事件再写一条 warn evt-ok。
+    assert_eq!(logs.len(), 2, "logs={logs:?}");
     assert_eq!(logs[0].plugin_id, "logger");
     assert_eq!(logs[0].level, 0);
     assert_eq!(logs[0].message, "boot-ok");
+    assert_eq!(logs[1].plugin_id, "logger");
+    assert_eq!(logs[1].level, 1);
+    assert_eq!(logs[1].message, "evt-ok");
     assert!(host.take_logs().is_empty(), "take_logs 应清空");
 
     // 事件回调产生的日志进入宿主（warn 级别）。
@@ -936,8 +940,9 @@ fn plugin_host_with_wasm_runtime_executes_and_isolates_failures() {
     let events = host.dispatch_event(&info_event("live"));
     assert!(events.is_empty(), "failures={events:?}");
     let info = host.info("calm");
+    // 加载阶段 calm 收到自身与 trap 的 `mcdr.plugin_loaded`（2）+ 本次 info 事件（1）。
     assert!(
-        info.messages.iter().any(|line| line == "已分发事件：1"),
+        info.messages.iter().any(|line| line == "已分发事件：3"),
         "{info:?}"
     );
 
@@ -954,7 +959,7 @@ fn plugin_host_with_wasm_runtime_executes_and_isolates_failures() {
     );
     let info = host.info("calm");
     assert!(
-        info.messages.iter().any(|line| line == "已分发事件：2"),
+        info.messages.iter().any(|line| line == "已分发事件：4"),
         "{info:?}"
     );
     let info = host.info("trap");
@@ -963,8 +968,8 @@ fn plugin_host_with_wasm_runtime_executes_and_isolates_failures() {
         "{info:?}"
     );
     assert!(
-        info.messages.iter().any(|line| line == "已分发事件：1"),
-        "trap 插件本次失败不计入已分发事件：{info:?}"
+        info.messages.iter().any(|line| line == "已分发事件：2"),
+        "trap 插件本次失败不计入已分发事件（plugin_loaded+info=2）：{info:?}"
     );
 
     // 下一次事件：trap 插件实例被惰性重建后恢复成功；失败记录保留可查询。
@@ -973,7 +978,7 @@ fn plugin_host_with_wasm_runtime_executes_and_isolates_failures() {
     assert_eq!(host.failures().len(), 1);
     let info = host.info("trap");
     assert!(
-        info.messages.iter().any(|line| line == "已分发事件：2"),
+        info.messages.iter().any(|line| line == "已分发事件：3"),
         "{info:?}"
     );
     let _ = fs::remove_dir_all(&dir);

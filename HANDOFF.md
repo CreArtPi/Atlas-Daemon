@@ -5,13 +5,14 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ **P0 原生能力批次**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
-- 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0 原生能力批次 + **P1 原生能力批次**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **268 通过 / 0 失败**（core 84、link 67、plugin 61、plugin-sdk 2、cli 54 = 18 单元 + 36 集成）。
+- 测试：`cargo test --workspace` → **272 通过 / 0 失败**（core 84、link 67、plugin 64、plugin-sdk 2、cli 55 = 18 单元 + 37 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
-- **最新 P0 原生能力批次**（USAGE §5.3.2 / §11.3、PLUGIN_DEV §8.4）：时钟 `now_ms`、`server_write`、`permission_set`、一次性定时任务（`schedule`/`cancel` + `atlas_on_timer`）、动态补全（`atlas_on_complete`）、事件取消（`event_cancel`）与阻塞型事件裁决（`atlas_on_gate` + 新权限 `gate.decide`）、配置 JSON（`config_get_json`/`config_set_json`/`config_remove`）、失败记录持久化（`.atlas/state/plugin-failures.log`，≤200 条）。新增权限 `permission.write`、`gate.decide`（`KNOWN_PERMISSIONS` 9 项）；旧 ABI/旧插件不受影响。
+- **P1 原生能力批次**（USAGE §5.3.2 / §11.4、PLUGIN_DEV §8.4）：周期性定时任务（`atlas.schedule_every` + `atlas.cancel`，复用 `atlas_on_timer`）、运行时快照（`atlas.server_status` / `atlas.online_players`，`run` 每轮同步）、事件时间（`atlas.event_time_ms`）、生命周期事件派发（`mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start`）。夹具 `{p1_repeat,p1_info,event_logger,minimal_listener}.wat`、`p1_features.rs`、CLI e2e `run_dispatches_mcdr_start_lifecycle_and_runtime_snapshot`。
+- **P0 原生能力批次**（USAGE §5.3.2 / §11.3、PLUGIN_DEV §8.4）：时钟 `now_ms`、`server_write`、`permission_set`、一次性定时任务（`schedule`/`cancel` + `atlas_on_timer`）、动态补全（`atlas_on_complete`）、事件取消（`event_cancel`）与阻塞型事件裁决（`atlas_on_gate` + 新权限 `gate.decide`）、配置 JSON（`config_get_json`/`config_set_json`/`config_remove`）、失败记录持久化（`.atlas/state/plugin-failures.log`，≤200 条）。新增权限 `permission.write`、`gate.decide`（`KNOWN_PERMISSIONS` 9 项）；旧 ABI/旧插件不受影响。
 
 ## 1. 项目是什么 / 架构一图流
 
@@ -36,7 +37,7 @@ docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atl
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 268 通过
+cargo test --workspace                      # 当前 272 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -72,13 +73,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：周期/异步任务、在线玩家/服务端状态查询、KV/HTTP/文件 API、插件间调用/库插件/RPC 导出、自定义事件派发、事件修改/全局取消、权限变更事件、CLI 交互式 Tab 补全。
+- 仍缺：异步/后台任务、KV/HTTP/文件 API、插件间调用/库插件/RPC 导出、自定义事件注册/派发、事件修改/全局取消、玩家 UUID/玩家处置、权限变更事件、CLI 交互式 Tab 补全。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 268，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 272，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -114,11 +115,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 6. 已知缺口 / 下一步优先级
 
 > P0 批次（时钟/server_write/permission_set/一次性定时任务/动态补全/事件取消与裁决/配置 JSON/失败持久化）已落地；以下为剩余项按优先级：
-1. **周期任务/异步回调**：在一次性 `schedule` 基础上加 repeat/取消语义、重载清理、fuel/epoch 边界；或引入后台任务队列。
-2. **玩家/服务端查询类插件 API**：在线玩家列表、玩家 UUID/权限、服务端运行/PID 状态（复用 `player.observe`/`node.status` 数据源）。
+1. **异步/后台任务**：周期任务已支持；剩余异步回调/后台执行/任务队列（需设计执行模型与 fuel/epoch 边界）。
+2. **玩家/服务端查询扩展**：快照已支持在线玩家名/运行状态/PID；剩余 UUID/权限查询（可接 `usercache`）与玩家处置（谨慎设计）。
 3. **KV/HTTP/文件**（设计取舍）：若开放走受控能力 + 新权限，避免为单插件加专用 API；可考虑通用 RPC/组件模型。
 4. **插件间调用/库插件**：可选导出 + 通用 RPC（`atlas_on_rpc`）或组件模型 WIT。
-5. **事件增强**：事件修改/全局取消（需事件总线支持）、事件时间戳、自定义事件注册/派发（FR-EVT-05 剩余）、插件生命周期事件派发。
+5. **事件增强**：事件修改/全局取消（需事件总线支持）、自定义事件注册/派发（FR-EVT-05 剩余）；事件时间与生命周期事件已支持。
 6. **`preference` 子命令**、CLI 交互式 Tab 补全、`cmd` 插件命令（当前不加载插件）。
 7. **失败/持久化增强**：失败记录查询/时间戳/清理、时间窗退避与自动禁用状态标注；配置变更通知/浮点 typed API/枚举键。
 8. **模块/链路收尾**：`file.read@1`、`node.status@v1` 周期重发、心跳资源字段、`[link]`/`[gate]` 日志入上报、链路自身错误上报、模块握手限流。
@@ -145,6 +146,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P1 新能力易错点：
+  - 周期任务在 `poll_timers` 里**先重排下一次**再执行回调（回调内 `cancel` 会移除下一次）；失败不会自动停周期任务；`schedule_every` interval 范围 `1..=86_400_000`。
+  - `server_status`/`online_players` 读的是 `RuntimeSnapshot`：`run` 主循环每轮在 tick 前同步；`cmd` 为默认值；`start_server` 前读到旧值正常。
+  - 生命周期事件：`plugin_loaded`/`plugin_unloaded` 在加载/卸载后派发（payload `plugin:<id>`）；`mcdr.mcdr_start` 只在 `run` 启动且事件转发就绪后经总线派发；`cmd` 不派发；自动禁用也会派发 `plugin_unloaded`（观察者可能被连带禁用）。
+  - 事件时间 `event_time_ms` 仅事件回调内有效（外部 `-1`）；与 `now_ms` 不同（分发期间固定）。
 - P0 新能力易错点：
   - `atlas.schedule` 在 `atlas_on_load` 中触发时插件尚未加入 `host.loaded`，`sync_tasks` 不能按 loaded 过滤（否则任务被丢）；未加载残留任务在 `poll_timers` 清理。
   - 定时任务只有控制循环 `tick`（`plugin_poll_timers`）才触发；`cmd` 不轮询；测试用 `host.clock_ms()` 推算 `poll_timers(base+delay)`。
@@ -161,21 +167,31 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（268）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（272）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 268 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 272 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
-## 10. 最近一次大改（P0 批次 + `be873d6`）摘要
+## 10. 最近一次大改（P1/P0 批次 + `be873d6`）摘要
+
+**P1 原生能力批次（本轮）**：新增 `schedule_every`（周期任务，复用 `on_timer`/`cancel`）、`server_status`/`online_players`（`RuntimeSnapshot`，`run` 主循环每轮同步）、`event_time_ms`、生命周期事件派发（`mcdr.plugin_loaded`/`plugin_unloaded`/`mcdr_start`）；`PluginHost`/`SharedPluginHost` 新增 `set_runtime_snapshot`；CLI 启动派发 `mcdr_start`；测试 +4（plugin 64、cli 55，合计 272）；文档更新 README/USAGE §11.4/PLUGIN_DEV §8.4/HANDOFF。
 
 **P0 原生能力批次（本轮）**：新增 `atlas.now_ms`、`server_write`、`permission_set`、`schedule`/`cancel` + `atlas_on_timer`、`atlas_on_complete`、`event_cancel`、`atlas_on_gate` + 权限 `gate.decide`、`config_get_json`/`config_set_json`/`config_remove`、失败记录持久化；`PluginControl` 新增 `plugin_take_server_writes`/`plugin_take_permission_updates`/`plugin_poll_timers`/`plugin_gate_decide`/`plugin_take_cancelled_events`；CLI 组合 gate、run 主循环历史失败计数、cmd 副作用落盘；测试 +11（core 84、plugin 61、cli 54，合计 268）；文档更新 README / USAGE §5.3.2 §11.3 / PLUGIN_DEV §8.4 / HANDOFF。
 
 **`be873d6` 命令系统改造**：
 
 内置根 `!!MCDR`→`!!atlas`（旧根失效）；插件命令自声明前缀（新 ABI `*_with_prefix`，旧 ABI 默认 `!!`）；`!!atlas` 命名空间隔离；保留命名空间 `!!atlas*`/旧 `!!MCDR*`/`!!help`；`!!help` 完整触发词+失败摘要；补全按 `!!`/`@`/`@@`；controller 路由、CLI 文案、示例（`!!ping`/`!!adm`、`!!hello`）、文档（USAGE §11、PLUGIN_DEV 附录 D）、测试（257）全部同步。历史提交：`9c25ea1`（player.observe + event.bridge + 失败回报）、`76e7e8d`（PLUGIN_DEV）、更早为各模块/链路增量。
+
+---
+
+## 附：P1 批次变更（2026-12-17 追加）
+
+- 新增导入：`schedule_every`、`event_time_ms`、`server_status`、`online_players`（无新增权限；周期任务复用 `task.spawn`）。
+- 生命周期事件：`mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 已派发；`cmd` 不派发 `mcdr.mcdr_start`。
+- 测试：272（core 84、link 67、plugin 64、sdk 2、cli 55）；新增 `p1_features.rs`（3）、CLI e2e 1、夹具 `p1_repeat.wat`/`p1_info.wat`/`event_logger.wat`/`minimal_listener.wat`。

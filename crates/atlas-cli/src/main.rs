@@ -60,7 +60,7 @@ use atlas_core::node::{init_layout, AlwaysAllow, GateDecider, NodeRuntime};
 use atlas_core::permission::{PermissionFile, PermissionLevel, PermissionMeta};
 use atlas_core::plugin::PluginControl;
 use atlas_link::identity::load_private_key;
-use atlas_plugin::host::{PluginFailure, PluginHost};
+use atlas_plugin::host::{PluginFailure, PluginHost, RuntimeSnapshot};
 use atlas_plugin::signature::{unix_now, SignaturePolicy, TrustStore};
 use atlas_plugin::wasm::{WasmRuntime, WasmRuntimeConfig};
 use atlas_plugin::{AtlasPackage, SharedPluginHost};
@@ -262,6 +262,16 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
     if let Err(error) = plugin_host.attach_to_bus(&mut runtime.bus) {
         eprintln!("atlas-cli run: 注册插件事件转发失败：{error}");
     }
+    // `mcdr.mcdr_start`：插件已加载、事件转发已就绪后派发（阻塞型语义，同步等待全部监听器；失败由主循环输出）。
+    let start_report = runtime
+        .bus
+        .dispatch(&Event::new(events::MCDR_START, EventPayload::None));
+    if start_report.failed > 0 {
+        eprintln!(
+            "atlas-cli run: mcdr.mcdr_start 事件有 {} 个监听器异常",
+            start_report.failed
+        );
+    }
     // 事件失败/插件日志的增量输出：共享宿主的 clone 保留给主循环（宿主本体移交给控制器）。
     let plugin_observer = plugin_host.clone();
 
@@ -411,6 +421,14 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         // 权限快照同步：让插件权限查询 API（`atlas.permission_level`）看到最新权限
         // （`!!atlas permission ...` / `reload permission` 后；未变化时执行器内部跳过）。
         plugin_observer.with_host(|host| host.set_permissions(&controller.runtime().permissions));
+        // 运行时快照同步：`atlas.server_status` / `atlas.online_players`（服务端运行/PID、在线玩家）。
+        plugin_observer.with_host(|host| {
+            host.set_runtime_snapshot(&RuntimeSnapshot {
+                server_running: controller.is_running(),
+                server_pid: controller.server_pid(),
+                online_players: controller.runtime().online_players(),
+            });
+        });
         // 节点状态快照（`node.status@v1` 载荷）：服务端状态/PID、在线玩家、插件计数、版本。
         if let Some(snapshot) = &status_snapshot {
             let (plugins_loaded, plugins_installed) =

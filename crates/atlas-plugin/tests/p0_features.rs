@@ -249,6 +249,16 @@ fn p0_event_cancel_stops_later_plugins_for_that_event() {
     let out = host.reload_all();
     assert!(out.ok, "{out:?}");
     assert_eq!(host.loaded_ids(), vec!["cancel", "observer"]);
+    // 加载期间 cancel 插件也会取消生命周期事件 mcdr.plugin_loaded 的后续分发（observer 收不到）；
+    // 清空初始记录，再验证普通事件。
+    let initial_cancelled = host.take_cancelled_events();
+    assert!(
+        initial_cancelled
+            .iter()
+            .any(|(id, event)| id == "cancel" && event == "mcdr.plugin_loaded"),
+        "{initial_cancelled:?}"
+    );
+    let _ = host.take_logs();
 
     let event = Event::new(
         events::GENERAL_INFO,

@@ -161,13 +161,15 @@ fn shared_host_forwards_builtin_bus_events_after_builtin_listeners() {
     );
     let info = shared.plugin_info("base");
     assert!(info.ok, "{info:?}");
+    // 加载阶段：base 收到自身与 app 的 mcdr.plugin_loaded（2），再加本次 general_info（1）。
     assert!(
-        info.messages.iter().any(|line| line == "已分发事件：1"),
+        info.messages.iter().any(|line| line == "已分发事件：3"),
         "{info:?}"
     );
     let info = shared.plugin_info("app");
+    // app 收到自身 mcdr.plugin_loaded（1）+ general_info（1）。
     assert!(
-        info.messages.iter().any(|line| line == "已分发事件：1"),
+        info.messages.iter().any(|line| line == "已分发事件：2"),
         "{info:?}"
     );
 
@@ -248,17 +250,17 @@ fn event_failures_and_panics_are_isolated_and_recorded() {
     let info = shared.plugin_info("base");
     assert!(info.ok, "{info:?}");
     assert!(
-        info.messages.iter().any(|line| line == "已分发事件：2"),
+        info.messages.iter().any(|line| line == "已分发事件：4"),
         "{info:?}"
     );
-    // panic 插件未被计入已分发事件，仍处于已加载状态。
+    // panic 插件未被计入已分发事件（仅加载阶段的 plugin_loaded=1），仍处于已加载状态。
     let info = shared.plugin_info("app");
     assert!(
         info.messages.iter().any(|line| line == "状态：已加载"),
         "{info:?}"
     );
     assert!(
-        info.messages.iter().any(|line| line == "已分发事件：0"),
+        info.messages.iter().any(|line| line == "已分发事件：1"),
         "{info:?}"
     );
     // 恢复后继续正常分发（锁未中毒）。

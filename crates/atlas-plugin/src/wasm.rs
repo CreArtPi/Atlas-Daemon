@@ -51,7 +51,11 @@
 //! - P0 新增（详见 USAGE §5.3.2）：`now_ms() -> i64`；`schedule(delay_ms, payload) -> i32` / `cancel(task_id) -> i32`
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
-//!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）。
+//!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P1 新增（详见 USAGE §5.3.2/§11.4）：`schedule_every(interval_ms, payload) -> i32`（周期任务，需 `task.spawn`）、
+//!   `event_time_ms() -> i64`（事件回调内宿主接收时间，外部 `-1`）、`server_status(out_ptr, out_len) -> i32`、
+//!   `online_players(out_ptr, out_len) -> i32`（节点运行时快照 JSON）；另派发 `mcdr.plugin_loaded`/
+//!   `mcdr.plugin_unloaded`（payload `plugin:<id>`）与 `mcdr.mcdr_start`（`run` 启动时）。
 //!
 //! 导出：
 //! - `atlas_on_event(name_handle: i64, payload_handle: i64) -> i32`：事件回调；`payload_handle` 为载荷文本：
@@ -89,7 +93,7 @@ use wasmtime::{
 use crate::command_args;
 use crate::host::{
     CancelledTask, CapabilityViolation, CommandArgsUpdate, CommandRegistration, PluginLogLine,
-    PluginRuntime, ScheduledTask, SubscriptionUpdate,
+    PluginRuntime, RuntimeSnapshot, ScheduledTask, SubscriptionUpdate,
 };
 use crate::manifest::{PluginError, PluginManifest};
 
@@ -208,12 +212,16 @@ struct WasmState {
     permission_updates: Vec<(String, u8)>,
     /// 定时任务自增 ID（`atlas.schedule` 返回）。
     next_task_id: i32,
-    /// `atlas.schedule` 暂存的定时任务 `(task_id, delay_ms, payload)`。
-    scheduled_tasks: Vec<(i32, i64, String)>,
+    /// `atlas.schedule`/`schedule_every` 暂存的定时任务 `(task_id, delay_ms/interval_ms, payload, repeat)`。
+    scheduled_tasks: Vec<(i32, i64, String, bool)>,
     /// `atlas.cancel` 暂存的任务取消 ID。
     cancelled_tasks: Vec<i32>,
     /// 当前事件回调中是否调用了 `atlas.event_cancel`。
     event_cancelled: bool,
+    /// 当前事件回调的宿主接收时间（Unix 毫秒；`atlas.event_time_ms` 用；不在事件回调中为 0）。
+    event_time_ms: i64,
+    /// 节点运行时快照（`atlas.server_status` / `atlas.online_players`；由控制循环同步）。
+    runtime_snapshot: RuntimeSnapshot,
     /// epoch deadline 增量（宿主内做阻塞 I/O 后据此重新布防，避免 I/O 耗时触发 Interrupt）。
     epoch_deadline_ticks: u64,
     limits: StoreLimits,
@@ -598,7 +606,7 @@ struct SideEffects {
     subscriptions: Vec<String>,
     server_writes: Vec<String>,
     permission_updates: Vec<(String, u8)>,
-    scheduled_tasks: Vec<(i32, i64, String)>,
+    scheduled_tasks: Vec<(i32, i64, String, bool)>,
     cancelled_tasks: Vec<i32>,
 }
 
@@ -615,6 +623,25 @@ fn collect_side_effects(store: &mut Store<WasmState>) -> SideEffects {
         scheduled_tasks: std::mem::take(&mut state.scheduled_tasks),
         cancelled_tasks: std::mem::take(&mut state.cancelled_tasks),
     }
+}
+
+/// 把配置值/JSON 写入 guest 输出缓冲（`server_status`/`online_players` 用；≤64 KiB）。
+fn write_json_out(
+    caller: &mut Caller<'_, WasmState>,
+    value: &ConfigValue,
+    out_ptr: i32,
+    out_len: i32,
+) -> i32 {
+    let text = crate::json::to_json(value);
+    let bytes = text.as_bytes();
+    if bytes.len() > 64 * 1024 {
+        return -4;
+    }
+    let len = bytes.len();
+    if out_ptr != 0 && (out_len as usize) >= len && !write_guest_bytes(caller, out_ptr, bytes) {
+        return -2;
+    }
+    len.min(i32::MAX as usize) as i32
 }
 
 fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
@@ -1125,7 +1152,9 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
                 }
                 state.next_task_id = state.next_task_id.wrapping_add(1).max(1);
                 let task_id = state.next_task_id;
-                state.scheduled_tasks.push((task_id, delay_ms, payload));
+                state
+                    .scheduled_tasks
+                    .push((task_id, delay_ms, payload, false));
                 task_id
             },
         )
@@ -1313,6 +1342,109 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 event_cancel", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "schedule_every",
+            |mut caller: Caller<'_, WasmState>,
+             interval_ms: i64,
+             payload_ptr: i32,
+             payload_len: i32|
+             -> i32 {
+                let Some(payload) = read_guest_string(&mut caller, payload_ptr, payload_len) else {
+                    return -2;
+                };
+                if !(1..=86_400_000).contains(&interval_ms) || payload.len() > 4096 {
+                    return -2;
+                }
+                let state = caller.data_mut();
+                if !state.permissions.iter().any(|p| p == "task.spawn") {
+                    state.violations.push(("task.spawn", "schedule_every"));
+                    return -3;
+                }
+                if state.scheduled_tasks.len() >= 32 {
+                    return -2;
+                }
+                state.next_task_id = state.next_task_id.wrapping_add(1).max(1);
+                let task_id = state.next_task_id;
+                state
+                    .scheduled_tasks
+                    .push((task_id, interval_ms, payload, true));
+                task_id
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 schedule_every", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "event_time_ms",
+            |caller: Caller<'_, WasmState>| -> i64 {
+                let state = caller.data();
+                if state.event_payload.is_some() {
+                    state.event_time_ms
+                } else {
+                    -1
+                }
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 event_time_ms", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "server_status",
+            |mut caller: Caller<'_, WasmState>, out_ptr: i32, out_len: i32| -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let snapshot = caller.data().runtime_snapshot.clone();
+                let mut players: Vec<&str> =
+                    snapshot.online_players.iter().map(String::as_str).collect();
+                players.sort_unstable();
+                let value = ConfigValue::Map(vec![
+                    (
+                        "running".to_owned(),
+                        ConfigValue::Bool(snapshot.server_running),
+                    ),
+                    (
+                        "pid".to_owned(),
+                        match snapshot.server_pid {
+                            Some(pid) => ConfigValue::Int(i64::from(pid)),
+                            None => ConfigValue::Null,
+                        },
+                    ),
+                    (
+                        "players_online".to_owned(),
+                        ConfigValue::Int(players.len() as i64),
+                    ),
+                    (
+                        "online_players".to_owned(),
+                        ConfigValue::List(
+                            players
+                                .iter()
+                                .map(|name| ConfigValue::Str((*name).to_owned()))
+                                .collect(),
+                        ),
+                    ),
+                ]);
+                write_json_out(&mut caller, &value, out_ptr, out_len)
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 server_status", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "online_players",
+            |mut caller: Caller<'_, WasmState>, out_ptr: i32, out_len: i32| -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let mut players = caller.data().runtime_snapshot.online_players.clone();
+                players.sort();
+                let value = ConfigValue::List(players.into_iter().map(ConfigValue::Str).collect());
+                write_json_out(&mut caller, &value, out_ptr, out_len)
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 online_players", error))?;
     Ok(linker)
 }
 
@@ -1370,6 +1502,7 @@ pub struct WasmRuntime {
     pending_cancelled_events: Vec<(String, String)>,
     config_dir: Option<PathBuf>,
     permission_file: Option<PermissionFile>,
+    runtime_snapshot: RuntimeSnapshot,
     stats: WasmRuntimeStats,
     _ticker: EpochTicker,
 }
@@ -1407,6 +1540,7 @@ impl WasmRuntime {
             pending_cancelled_events: Vec::new(),
             config_dir: None,
             permission_file: None,
+            runtime_snapshot: RuntimeSnapshot::default(),
             stats: WasmRuntimeStats::default(),
             _ticker: ticker,
         })
@@ -1472,12 +1606,13 @@ impl WasmRuntime {
                     level,
                 });
         }
-        for (task_id, delay_ms, payload) in effects.scheduled_tasks {
+        for (task_id, delay_ms, payload, repeat) in effects.scheduled_tasks {
             self.pending_scheduled_tasks.push(ScheduledTask {
                 plugin_id: plugin_id.to_owned(),
                 task_id,
                 delay_ms,
                 payload,
+                repeat,
             });
         }
         for task_id in effects.cancelled_tasks {
@@ -1543,6 +1678,8 @@ impl WasmRuntime {
             scheduled_tasks: Vec::new(),
             cancelled_tasks: Vec::new(),
             event_cancelled: false,
+            event_time_ms: 0,
+            runtime_snapshot: self.runtime_snapshot.clone(),
             epoch_deadline_ticks: self.config.epoch_deadline_ticks,
             limits,
         };
@@ -1718,6 +1855,10 @@ impl PluginRuntime for WasmRuntime {
             state.handles.push(payload);
             state.event_payload = Some(event.payload.clone());
             state.event_cancelled = false;
+            state.event_time_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0);
         }
         let armed = arm(&mut instance.store, &self.config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
@@ -1738,6 +1879,7 @@ impl PluginRuntime for WasmRuntime {
             state.replies.clear();
             state.event_payload = None;
             state.event_cancelled = false;
+            state.event_time_ms = 0;
         }
         self.apply_side_effects(plugin_id, effects);
         if cancelled {
@@ -1792,6 +1934,16 @@ impl PluginRuntime for WasmRuntime {
 
     fn take_command_args(&mut self) -> Vec<CommandArgsUpdate> {
         std::mem::take(&mut self.pending_command_args)
+    }
+
+    fn set_runtime_snapshot(&mut self, snapshot: &RuntimeSnapshot) {
+        if self.runtime_snapshot == *snapshot {
+            return;
+        }
+        self.runtime_snapshot = snapshot.clone();
+        for instance in self.instances.values_mut() {
+            instance.store.data_mut().runtime_snapshot = snapshot.clone();
+        }
     }
 
     fn set_config_dir(&mut self, dir: PathBuf) {

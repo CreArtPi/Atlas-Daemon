@@ -360,7 +360,16 @@ fn reload_reloads_dependency_closure_and_records_failures() {
     assert!(out.ok, "{out:?}");
     assert_eq!(
         calls(&state),
-        vec!["unload:app", "unload:base", "load:base", "load:app"]
+        vec![
+            "unload:app",
+            "event:base:mcdr.plugin_unloaded",
+            "unload:base",
+            "load:base",
+            "event:base:mcdr.plugin_loaded",
+            "load:app",
+            "event:base:mcdr.plugin_loaded",
+            "event:app:mcdr.plugin_loaded",
+        ]
     );
     assert_eq!(host.loaded_ids(), vec!["base", "app"]);
     assert!(has_line(&out, "已重载插件 `base` (1.1.0)"), "{out:?}");
@@ -370,7 +379,16 @@ fn reload_reloads_dependency_closure_and_records_failures() {
     clear_calls(&state);
     let out = host.reload("app");
     assert!(out.ok, "{out:?}");
-    assert_eq!(calls(&state), vec!["unload:app", "load:app"]);
+    assert_eq!(
+        calls(&state),
+        vec![
+            "unload:app",
+            "event:base:mcdr.plugin_unloaded",
+            "load:app",
+            "event:base:mcdr.plugin_loaded",
+            "event:app:mcdr.plugin_loaded",
+        ]
+    );
 
     // 执行器加载失败：app 被卸载且不再加载，base 保留；失败被记录。
     clear_calls(&state);
@@ -380,7 +398,14 @@ fn reload_reloads_dependency_closure_and_records_failures() {
     assert!(!out.ok, "{out:?}");
     assert_eq!(
         calls(&state),
-        vec!["unload:app", "unload:base", "load:base", "load:app"]
+        vec![
+            "unload:app",
+            "event:base:mcdr.plugin_unloaded",
+            "unload:base",
+            "load:base",
+            "event:base:mcdr.plugin_loaded",
+            "load:app",
+        ]
     );
     assert_eq!(host.loaded_ids(), vec!["base"]);
     assert!(has_line(&out, "重载插件 `app` 失败"), "{out:?}");
@@ -423,7 +448,16 @@ fn reload_changed_skips_unchanged_and_reload_all_forces_rebuild() {
     clear_calls(&state);
     let out = host.reload_changed();
     assert!(out.ok, "{out:?}");
-    assert_eq!(calls(&state), vec!["unload:app", "load:app"]);
+    assert_eq!(
+        calls(&state),
+        vec![
+            "unload:app",
+            "event:base:mcdr.plugin_unloaded",
+            "load:app",
+            "event:base:mcdr.plugin_loaded",
+            "event:app:mcdr.plugin_loaded",
+        ]
+    );
     assert!(has_line(&out, "已重载插件 `app`"), "{out:?}");
     assert_eq!(host.loaded_ids(), vec!["base", "app"]);
 
@@ -432,7 +466,15 @@ fn reload_changed_skips_unchanged_and_reload_all_forces_rebuild() {
     clear_calls(&state);
     let out = host.reload_changed();
     assert!(out.ok, "{out:?}");
-    assert_eq!(calls(&state), vec!["load:extra"]);
+    assert_eq!(
+        calls(&state),
+        vec![
+            "load:extra",
+            "event:base:mcdr.plugin_loaded",
+            "event:app:mcdr.plugin_loaded",
+            "event:extra:mcdr.plugin_loaded",
+        ]
+    );
     assert!(has_line(&out, "已加载插件 `extra`"), "{out:?}");
     assert_eq!(host.loaded_ids(), vec!["base", "app", "extra"]);
 
@@ -441,7 +483,14 @@ fn reload_changed_skips_unchanged_and_reload_all_forces_rebuild() {
     clear_calls(&state);
     let out = host.reload_changed();
     assert!(out.ok, "{out:?}");
-    assert_eq!(calls(&state), vec!["unload:extra"]);
+    assert_eq!(
+        calls(&state),
+        vec![
+            "unload:extra",
+            "event:base:mcdr.plugin_unloaded",
+            "event:app:mcdr.plugin_unloaded",
+        ]
+    );
     assert!(has_line(&out, "已卸载插件 `extra`"), "{out:?}");
     assert_eq!(host.loaded_ids(), vec!["base", "app"]);
 
@@ -454,7 +503,10 @@ fn reload_changed_skips_unchanged_and_reload_all_forces_rebuild() {
     clear_calls(&state);
     let out = host.reload_changed();
     assert!(out.ok, "{out:?}");
-    assert_eq!(calls(&state), vec!["unload:app"]);
+    assert_eq!(
+        calls(&state),
+        vec!["unload:app", "event:base:mcdr.plugin_unloaded"]
+    );
     assert!(has_line(&out, "已卸载插件 `app`"), "{out:?}");
     assert_eq!(host.loaded_ids(), vec!["base"]);
 
@@ -471,7 +523,16 @@ fn reload_changed_skips_unchanged_and_reload_all_forces_rebuild() {
     assert!(out.ok, "{out:?}");
     assert_eq!(
         calls(&state),
-        vec!["unload:app", "unload:base", "load:base", "load:app"]
+        vec![
+            "unload:app",
+            "event:base:mcdr.plugin_unloaded",
+            "unload:base",
+            "load:base",
+            "event:base:mcdr.plugin_loaded",
+            "load:app",
+            "event:base:mcdr.plugin_loaded",
+            "event:app:mcdr.plugin_loaded",
+        ]
     );
     assert!(has_line(&out, "已重载插件 `base`"), "{out:?}");
     assert!(has_line(&out, "已重载插件 `app`"), "{out:?}");
@@ -552,7 +613,8 @@ fn consecutive_event_failures_auto_disable_and_can_recover() {
     assert!(failures.is_empty(), "{failures:?}");
     let info = host.info("flaky");
     assert!(has_line(&info, "状态：已加载"), "{info:?}");
-    assert!(has_line(&info, "已分发事件：1"), "{info:?}");
+    // 重新加载时自身收到 `mcdr.plugin_loaded`（1）+ 之后的 general_info（1）。
+    assert!(has_line(&info, "已分发事件：2"), "{info:?}");
     assert!(has_line(&info, "连续失败：0"), "{info:?}");
     assert!(has_line(&info, "失败记录：3"), "{info:?}");
 

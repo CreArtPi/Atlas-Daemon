@@ -1559,8 +1559,8 @@ fn plugin_event_failure_is_reported_and_queryable_in_run() {
         .spawn()
         .expect("spawn atlas-cli run");
     let mut stdin = child.stdin.take().expect("stdin piped");
-    // 启动事件 `mcdr.server_start`（载荷 none）会触发插件 trap；之后假服务端日志的
-    // general_info 事件成功，使连续失败清零。等待这些事件完成后再查询与停止。
+    // 启动事件 `mcdr.mcdr_start` 与 `mcdr.server_start`（载荷 none）会触发插件 trap（失败记录 2）；
+    // 之后假服务端日志的 general_info 事件成功，使连续失败清零。等待这些事件完成后再查询与停止。
     thread::sleep(Duration::from_millis(2500));
     stdin
         .write_all(
@@ -1583,7 +1583,8 @@ fn plugin_event_failure_is_reported_and_queryable_in_run() {
     assert!(stdout.contains("Unreachable"), "stdout={stdout}");
     // `plugin info` 可查询失败记录/最近错误/连续失败（成功回调后清零，插件保持已加载）。
     assert!(stdout.contains("状态：已加载"), "stdout={stdout}");
-    assert!(stdout.contains("失败记录：1"), "stdout={stdout}");
+    // 生命周期 `mcdr.mcdr_start` + `mcdr.server_start` 各触发一次 trap → 失败记录 2。
+    assert!(stdout.contains("失败记录：2"), "stdout={stdout}");
     assert!(stdout.contains("最近错误：[event]"), "stdout={stdout}");
     assert!(stdout.contains("连续失败：0"), "stdout={stdout}");
     assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
@@ -1924,11 +1925,35 @@ fn run_with_link_reports_plugin_failures_as_node_error_events() {
         "内置事件不应外发：{:?}",
         s.event_types
     );
-    let envelope = s
+    let error_envelopes: Vec<_> = s
         .envelopes
         .iter()
-        .find(|envelope| envelope.event_type == "node.error@v1")
-        .expect("应为 node.error@v1 事件信封");
+        .filter(|envelope| envelope.event_type == "node.error@v1")
+        .collect();
+    // 生命周期 `mcdr.mcdr_start` 与 `mcdr.server_start` 都会触发 trap → 各自一条 node.error@v1。
+    assert!(
+        error_envelopes.iter().any(|envelope| {
+            envelope
+                .payload
+                .get("summary")
+                .and_then(|value| value.as_text())
+                .unwrap_or("")
+                .contains("mcdr.mcdr_start")
+        }),
+        "应包含 mcdr.mcdr_start 的失败上报"
+    );
+    let envelope = error_envelopes
+        .iter()
+        .copied()
+        .find(|envelope| {
+            envelope
+                .payload
+                .get("summary")
+                .and_then(|value| value.as_text())
+                .unwrap_or("")
+                .contains("mcdr.server_start")
+        })
+        .expect("应为 mcdr.server_start 的 node.error@v1 事件信封");
     assert_eq!(envelope.droppability, "P0");
     assert_eq!(envelope.severity, "error");
     assert_eq!(envelope.source.node_id.as_deref(), Some("node-1"));
@@ -4012,4 +4037,90 @@ fn cmd_applies_p0_plugin_side_effects_and_failure_store() {
     assert!(stdout.contains("失败记录："), "stdout={stdout}");
     assert!(stdout.contains("最近错误：[permission]"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn p1_info_plugin_wasm() -> Vec<u8> {
+    wat::parse_str(include_str!(
+        "../../atlas-plugin/tests/fixtures/p1_info.wat"
+    ))
+    .expect("valid p1_info WAT")
+}
+
+#[test]
+fn run_dispatches_mcdr_start_lifecycle_and_runtime_snapshot() {
+    let run_dir = temp_dir("p1-info-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&run_dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &run_dir,
+        "obs",
+        "1.0.0",
+        &[],
+        &["command.register", "event.listen"],
+        &p1_info_plugin_wasm(),
+    );
+    let server_command = write_fake_server(&run_dir);
+    fs::write(
+        run_dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&run_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!p1\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+
+    // 生命周期事件：加载时 `mcdr.plugin_loaded`，run 启动时 `mcdr.mcdr_start`，服务端启动 `mcdr.server_start`。
+    assert!(
+        stdout.contains("[plugin:obs] mcdr.plugin_loaded"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[plugin:obs] mcdr.mcdr_start"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[plugin:obs] mcdr.server_start"),
+        "stdout={stdout}"
+    );
+    // 事件时间戳：事件回调内 event_time_ms > 0 → event-time-ok。
+    assert!(
+        stdout.contains("[plugin:obs] event-time-ok"),
+        "stdout={stdout}"
+    );
+    // 运行时快照：服务端运行中、PID 存在、在线玩家为空（假服务端未模拟玩家加入）。
+    assert!(
+        stdout.contains(r#"[MCDR] {"running":true,"pid":"#)
+            && stdout.contains(r#","players_online":0,"online_players":[]}"#),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("[MCDR] []"), "stdout={stdout}");
+    assert!(stdout.contains("服务端已停止"), "stdout={stdout}");
+    assert!(stdout.contains("exit code: 0"), "stdout={stdout}");
+    let _ = fs::remove_dir_all(&run_dir);
 }
