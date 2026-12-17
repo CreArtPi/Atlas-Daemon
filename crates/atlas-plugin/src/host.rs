@@ -215,6 +215,8 @@ pub struct RuntimeSnapshot {
     pub server_pid: Option<u32>,
     /// 在线玩家名（排序后输出；空表示无人在线/未知）。
     pub online_players: Vec<String>,
+    /// 玩家名（小写）→ UUID（来自服务端 `usercache.json`；供 `atlas.player_info`）。
+    pub player_uuids: BTreeMap<String, String>,
 }
 
 /// 执行器报告的定时任务取消（`atlas.cancel`）。

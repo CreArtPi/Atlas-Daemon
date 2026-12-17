@@ -70,6 +70,7 @@
 | 写服务端控制台 / 修改权限 | ✅（P0） | `atlas.server_write`（`server.write`）/ `atlas.permission_set`（`permission.write`） |
 | 一次性/周期定时任务 | ✅（P0/P1） | `atlas.schedule`/`atlas.schedule_every`/`atlas.cancel` + `atlas_on_timer`（`task.spawn`） |
 | 节点运行时快照 / 事件时间 / 生命周期事件 | ✅（P1） | `atlas.server_status`、`atlas.online_players`、`atlas.event_time_ms`；`mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 已派发 |
+| 玩家信息（名称/UUID/在线） | ✅（P5） | `atlas.player_info(name)`（无权限；UUID 来自 usercache 快照；不含玩家权限/处置） |
 | 注册自声明前缀的插件命令（完整触发词 `prefix + name`）、参数规格/校验/补全候选、动态补全、回复 | ✅ | `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete`（需 `command.register`；旧 ABI `register_command(name, desc, level)` 默认前缀 `!!`） |
 | 读写本插件配置（字符串 / Int / Bool / JSON 对象与数组 / 删除，manifest 默认值） | ✅ | `config_*`、`config_get_json`/`config_set_json`/`config_remove`（需 `config.read` / `config.write`） |
 | 插件私有 KV 存储（JSON 值；独立于用户配置） | ✅（P2） | `store_get_json`/`store_set_json`/`store_delete`/`store_keys`（需 `storage.read` / `storage.write`） |
@@ -560,6 +561,7 @@ config:
 | 读沙箱文件 | `file_read(path) -> Option<Vec<u8>>` / `file_read_string(path)` | `file_read(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 返回长度；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4`（含 >1 MiB） |
 | 删沙箱文件 | `file_delete(path) -> i32` | `file_delete(path_ptr, path_len) -> i32` | `files.write` | 仅删文件；`0` 成功、`-1` 缺失、`-2` 路径/目录、`-3`、`-4` |
 | 列沙箱目录 | `file_list(dir) -> Option<String>` | `file_list(path_ptr, path_len, out_ptr, out_len) -> i32` | `files.read` | 空路径=根；单层 ≤256 项；JSON `[{"name","type":"file"|"dir","size"}]` 按名排序；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4` |
+| 玩家信息 | `player_info(name) -> Option<String>` | `player_info(name_ptr, name_len, out_ptr, out_len) -> i32` | — | JSON `{"name","uuid","online"}`；无权限；名称 1–32 无空白/控制字符（否则 `-2`）；UUID/在线大小写不敏感；`cmd` 为默认快照 |
 | 修改权限 | `permission_set(player, level) -> i32` | `permission_set(name_ptr, name_len, level: i32) -> i32` | `permission.write` | `0` 入队；`-2` 名称非法/level 非 0–4；`-3` 权限 |
 | 取消事件 | `event_cancel() -> i32` | `event_cancel() -> i32` | `event.listen` | `0` 成功、`-1` 不在事件回调、`-3` 权限；仅阻止后续插件分发 |
 | 周期定时任务 | `schedule_every(interval_ms, payload) -> i32` | `schedule_every(interval_ms, payload_ptr, payload_len) -> i32` | `task.spawn` | `interval_ms` 1–86,400,000；任务 ID>0 或 `-2`/`-3`；每 interval 调 `atlas_on_timer`，`cancel_task` 取消 |
@@ -799,6 +801,8 @@ let reply = format!("{}：你好，{target}", command.name);
 - 夹具与测试（P3）：`crates/atlas-plugin/tests/fixtures/{p3_events,p3_events_bad}.wat`；`crates/atlas-plugin/tests/p3_features.rs`（3 个：注册/派发/送达、非法名与未注册、缺权限）；CLI e2e `run_custom_events_dispatch_through_bus`；core `fallback_listeners_receive_only_custom_events`。
 - **沙箱文件（P4）**：`file_write`/`file_read`/`file_delete`/`file_list`（`files.read`/`files.write`），根目录 `<node>/data/<plugin_id>/files/`（与 KV 同 `data/`；`PluginHost::with_data_dir`，CLI `run`/`cmd` 注入）；相对路径 1–8 段 `[A-Za-z0-9_.-]`（每段 ≤64、总长 ≤128），禁 `.`/`..`/绝对路径/反斜杠；单文件 ≤1 MiB、≤512 文件、总量 ≤8 MiB（写配额 `-5`）；`file_write` 原子写（`*.tmp` + rename）并建父目录；`file_delete` 仅删文件；`file_list` 单层 ≤256 项按名排序（目录 size=0）；错误码同 KV（`-1`/`-2`/`-3`/`-4`/`-5`）；不提供沙箱外访问/符号链接/递归删除。`cmd` 中同样可读写并持久化。
 - 夹具与测试（P4）：`crates/atlas-plugin/tests/fixtures/{p4_files,p4_files_bad}.wat`；`crates/atlas-plugin/tests/p4_features.rs`（3 个：写读列删+预置文件、路径校验、缺权限）；CLI e2e `cmd_writes_plugin_sandbox_files`。
+- **玩家信息（P5）**：`player_info(name)`（无权限）→ `{"name","uuid","online"}`；`RuntimeSnapshot.player_uuids`（名称小写键）由 CLI 主循环从服务端工作目录 `usercache.json` 读取（最多每 1s 刷新）；在线状态来自 `online_players` 快照（大小写不敏感；玩家加入/离开由 `handler: vanilla` 日志解析更新，最多滞后一轮主循环）；`cmd` 为默认快照（`uuid:null`、`online:false`）；名称 1–32 字节且无空白/控制字符（否则 `-2`）；不提供玩家权限查询/处置（kick/ban 用 `server_write`）。
+- 夹具与测试（P5）：`crates/atlas-plugin/tests/fixtures/p5_player.wat`；`crates/atlas-plugin/tests/p5_features.rs`（1 个：默认快照/注入快照的 UUID 与在线状态）；CLI e2e `run_player_info_reads_usercache_and_online_list`。
 
 ## 9. 沙箱、配额与失败策略
 
@@ -933,6 +937,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `store_*` 返回 `-4`/`-5` | 未配置 data 目录（嵌入宿主未 `with_data_dir`）；存储文件损坏/IO 失败（`-4`）；键 >256 或总量 >1 MiB（`-5`）；未声明 `storage.read`/`storage.write`（`-3` + `permission` 违规） | 检查 `data/<id>/store.json` 与权限；清理不再需要的键；`run`/`cmd` 默认已注入 `<node>/data` |
 | 自定义事件没送达/打印 | 未注册就 `emit_event`（`event` 失败）；事件名内置/保留前缀/非法；未声明 `event.listen`；`cmd` 不派发；订阅过滤（`subscribe` 只订了别的事件）；单轮超过 64 条 | 先 `register_event`；用 `mydomain:event` 形式；`run` 中验证；看 `plugin info` 的失败记录与 `[event]` 输出 |
 | `file_*` 返回 `-2`/`-4`/`-5` | 路径含 `..`/绝对路径/空段/非法字符/超过 8 段；删除的是目录；内容 >1 MiB（读超限也 `-4`）；文件数 >512 或总量 >8 MiB（`-5`）；未声明 `files.read`/`files.write`（`-3`）；未配置 data 目录（`-4`） | 用 `notes/a.txt` 这类相对路径；删目录前先删其中文件（无递归删除）；检查权限与 `data/<id>/files/` 配额；`run`/`cmd` 默认已注入 `<node>/data` |
+| `player_info` 的 UUID 为 null / online 不对 | `usercache.json` 不在服务端工作目录或未含该玩家（最多 1s 刷新）；`cmd` 为默认快照；玩家加入/离开需由 `handler: vanilla` 日志解析（假服务端需打印 `Alice joined the game`）；名称大小写不影响匹配 | 检查 `<server_cwd>/usercache.json` 与 `handler: vanilla`；`run` 中等待一轮主循环/刷新；用 `online_players`/`server_status` 交叉验证 |
 
 ### 11.3 测试建议
 
@@ -965,7 +970,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 - **无 WASI / 文件 / 网络 / 进程 / 环境变量**：插件是纯计算 + `"atlas"` host API；持久化用配置（含 JSON 对象/数组）与 `.atlas/state/plugin-failures.log`（宿主侧）；时钟仅 `now_ms`（无单调/时区）。
 - **自定义事件（P3 已支持）**：`register_event`/`emit_event`（`event.listen`）→ `EventPayload::Text`；事件名 1–64 `[A-Za-z0-9_.:-]`，不得为内置/`mcdr.`/`atlas.`，进程内最多 256 个；单回调 ≤32、单轮 ≤64；`cmd` 不派发；仍**不支持**事件修改/全局取消（`event_cancel` 仅阻止后续插件）、CBOR 结构化载荷；跨服桥接事件 `atlas.bridge_message` 仍单独存在。
 - **无异步/线程/后台任务**：回调是同步的，长任务会消耗 fuel/epoch 配额；定时任务支持一次性与周期（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`，由控制循环 `tick` 驱动；无异步/后台线程，`cmd` 不轮询）。
-- **玩家观察/文件通道**：插件可查询**快照**（`online_players` 名称数组、`server_status` 的 running/pid/人数；无 UUID/玩家处置）；`player.observe@1` 仍是模块协议而非插件 host API；有插件私有 KV（`store_*`，`data/<id>/store.json`）与**沙箱文件**（`file_*`，`data/<id>/files/`）；无沙箱外任意文件系统/HTTP API，无跨插件共享存储（跨服消息由节点经 `atlas.bridge_message` 转发给插件）。
+- **玩家观察/文件通道**：插件可查询**快照**（`online_players` 名称数组、`server_status` 的 running/pid/人数、`player_info` 的名称/UUID/在线；**无**玩家权限查询/玩家处置）；`player.observe@1` 仍是模块协议而非插件 host API；有插件私有 KV（`store_*`，`data/<id>/store.json`）与**沙箱文件**（`file_*`，`data/<id>/files/`）；无沙箱外任意文件系统/HTTP API，无跨插件共享存储（跨服消息由节点经 `atlas.bridge_message` 转发给插件）。
 - **配置**：标量接口只读标量；对象/数组通过 `config_get_json`/`config_set_json`（JSON 子集，≤64 KiB、≤32 层）与 `config_remove`；manifest `config:` 仍只允许标量/嵌套映射、不允许 `null`；无浮点专用 typed API（JSON 可表达）。
 - **`server.write` / `permission_set` 为异步队列**：由控制循环在下一次 tick/命令处理时落盘/写入；`cmd` 中无服务端（`server_write` 失败提示）、`permission_set` 直接落盘；不提供事务/回滚。
 - **命令系统**：内置根为 `!!atlas`，旧根 `!!MCDR` 已停用（默认无兼容开关）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、非空、无空白/控制字符；名称 `[a-z][a-z0-9_]*`）；保留命名空间 `!!atlas*`、旧根 `!!MCDR`（不分大小写）、`!!help`；`!!` 前缀下其它内置顶层名不再保留；`!!help` 不按调用者权限过滤，并附带失败摘要（`插件命令注册/执行失败：N 条`/`最近命令失败：...`，完整详情看 `plugin info`）；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；`@`/`!!` 之外的未知前缀仅当已注册非字母数字前缀或触发词命中时才给未知命令提示（其余控制台输入转发服务端）。
@@ -1057,6 +1062,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/p3_features.rs` | P3 ABI 集成测试（3 个）：注册/派发/送达、非法名与未注册、缺权限拒绝 |
 | `crates/atlas-plugin/tests/fixtures/{p4_files,p4_files_bad}.wat` | P4 沙箱文件夹具（写读列删；非法路径/空路径/目录删除） |
 | `crates/atlas-plugin/tests/p4_features.rs` | P4 ABI 集成测试（3 个）：写读列删+预置文件、路径校验、缺权限拒绝 |
+| `crates/atlas-plugin/tests/fixtures/p5_player.wat` | P5 玩家信息夹具（`!!who` Alice / `!!ghost` Ghost；回复 `player_info` JSON） |
+| `crates/atlas-plugin/tests/p5_features.rs` | P5 ABI 集成测试（1 个）：默认/注入快照的 UUID 与在线状态 |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |
 | `spike/rust-plugin/` | Rust + SDK 示例插件与 harness（含 trap/重载/配置验证） |
 | `docs/USAGE.md` §5 / §11 | 插件使用速查（安装、签名策略、生命周期表）/ 命令系统迁移说明 |

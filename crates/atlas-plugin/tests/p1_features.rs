@@ -126,6 +126,7 @@ fn p1_runtime_snapshot_and_event_time() {
         server_running: true,
         server_pid: Some(4242),
         online_players: vec!["Bob".to_owned(), "Alice".to_owned()],
+        player_uuids: Default::default(),
     });
     let outcome = host
         .execute_command("!!p1", "", 4, "console")

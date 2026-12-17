@@ -27,7 +27,7 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
-//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel` + `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
+//! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel` + `register_event`/`emit_event` + `atlas_on_gate!`（`gate.decide`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`player_info`（玩家名/UUID/在线；无权限）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
 //! - 权限查询：`permission_level`（需 manifest `permission.read`）；
@@ -326,6 +326,8 @@ mod abi {
         pub fn file_delete(path_ptr: i32, path_len: i32) -> i32;
         /// 列沙箱目录（需 `files.read`；`""` = 根目录）；返回 JSON 数组长度；缺失 `-1`、路径/参数 `-2`、权限 `-3`、存储 `-4`。
         pub fn file_list(path_ptr: i32, path_len: i32, out_ptr: i32, out_len: i32) -> i32;
+        /// 玩家信息 JSON（`{"name","uuid","online"}`；无权限；名称 1–32 字节无空白/控制字符）；写入 `out` 并返回长度。
+        pub fn player_info(name_ptr: i32, name_len: i32, out_ptr: i32, out_len: i32) -> i32;
     }
 }
 
@@ -705,6 +707,17 @@ mod wasm_api {
             dir.len() as i32,
             |path_ptr, path_len, out_ptr, out_len| unsafe {
                 abi::file_list(path_ptr, path_len, out_ptr, out_len)
+            },
+        )
+    }
+
+    /// 玩家信息 JSON：`{"name":"Alice","uuid":"...|null","online":true|false}`（无权限；UUID 来自快照/usercache）。
+    pub fn player_info(name: &str) -> Option<String> {
+        read_field(
+            name.as_ptr() as i32,
+            name.len() as i32,
+            |name_ptr, name_len, out_ptr, out_len| unsafe {
+                abi::player_info(name_ptr, name_len, out_ptr, out_len)
             },
         )
     }

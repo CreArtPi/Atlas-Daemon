@@ -52,6 +52,8 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P5 新增（详见 USAGE §5.3.2/§11.8）：`player_info(name, out, out_len) -> i32`（玩家信息 JSON
+//!   `{"name","uuid","online"}`；UUID 来自 usercache 快照；无权限要求；名称 1–32 字节无空白/控制字符）；
 //! - P4 新增（详见 USAGE §5.3.2/§11.7）：沙箱文件 API `file_write(path, data)` / `file_read(path, out, out_len)` /
 //!   `file_delete(path)` / `file_list(dir, out, out_len)`（根目录 `<data_dir>/<plugin_id>/files/`；需 `files.read`/`files.write`；
 //!   相对路径 1–8 段 `[A-Za-z0-9_.-]`、单文件 ≤1 MiB、≤512 文件、总量 ≤8 MiB（`-5`）；错误码同 KV）；
@@ -809,6 +811,13 @@ fn validate_plugin_event_name(name: &str) -> bool {
         && name
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+}
+
+/// 玩家名基础校验（1–32 字节，无空白/控制字符；大小写不敏感匹配快照）。
+fn validate_player_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
@@ -2096,6 +2105,44 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
             },
         )
         .map_err(|error| wasm_error("注册宿主函数 file_list", error))?;
+    linker
+        .func_wrap(
+            "atlas",
+            "player_info",
+            |mut caller: Caller<'_, WasmState>,
+             name_ptr: i32,
+             name_len: i32,
+             out_ptr: i32,
+             out_len: i32|
+             -> i32 {
+                if out_ptr < 0 || out_len < 0 {
+                    return -2;
+                }
+                let Some(name) = read_guest_string(&mut caller, name_ptr, name_len) else {
+                    return -2;
+                };
+                if !validate_player_name(&name) {
+                    return -2;
+                }
+                let snapshot = caller.data().runtime_snapshot.clone();
+                let needle = name.to_ascii_lowercase();
+                let online = snapshot
+                    .online_players
+                    .iter()
+                    .any(|player| player.eq_ignore_ascii_case(&name));
+                let uuid = snapshot.player_uuids.get(&needle).cloned();
+                let value = ConfigValue::Map(vec![
+                    ("name".to_owned(), ConfigValue::Str(name)),
+                    (
+                        "uuid".to_owned(),
+                        uuid.map(ConfigValue::Str).unwrap_or(ConfigValue::Null),
+                    ),
+                    ("online".to_owned(), ConfigValue::Bool(online)),
+                ]);
+                write_json_out(&mut caller, &value, out_ptr, out_len)
+            },
+        )
+        .map_err(|error| wasm_error("注册宿主函数 player_info", error))?;
     Ok(linker)
 }
 

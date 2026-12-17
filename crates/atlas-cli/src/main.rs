@@ -421,8 +421,29 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         plugin_observer.with_host(|host| host.historical_failure_count());
     let mut reported_plugin_failures = printed_plugin_failures;
     let mut handled_signals = 0u32;
+    // 玩家名 → UUID 缓存（`usercache.json`；每 1s 最多刷新一次，避免每轮主循环读盘）。
+    let mut cached_player_uuids: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut last_usercache_refresh: Option<std::time::Instant> = None;
     loop {
         let now = now_ms();
+        if last_usercache_refresh
+            .map(|last| last.elapsed() >= std::time::Duration::from_millis(1000))
+            .unwrap_or(true)
+        {
+            let server_config = controller.runtime().server_process_config();
+            let server_dir = server_config
+                .cwd
+                .unwrap_or_else(|| controller.runtime().layout.workdir().to_path_buf());
+            let mut uuids = std::collections::BTreeMap::new();
+            if let Some(entries) = read_usercache(&server_dir) {
+                for entry in entries {
+                    uuids.insert(entry.name.to_ascii_lowercase(), entry.uuid);
+                }
+            }
+            cached_player_uuids = uuids;
+            last_usercache_refresh = Some(std::time::Instant::now());
+        }
         // 权限快照同步：让插件权限查询 API（`atlas.permission_level`）看到最新权限
         // （`!!atlas permission ...` / `reload permission` 后；未变化时执行器内部跳过）。
         plugin_observer.with_host(|host| host.set_permissions(&controller.runtime().permissions));
@@ -432,6 +453,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                 server_running: controller.is_running(),
                 server_pid: controller.server_pid(),
                 online_players: controller.runtime().online_players(),
+                player_uuids: cached_player_uuids.clone(),
             });
         });
         // 节点状态快照（`node.status@v1` 载荷）：服务端状态/PID、在线玩家、插件计数、版本。
