@@ -6072,3 +6072,129 @@ fn run_audit_log_verify_export_and_tamper() {
     assert!(verify2_err.contains("哈希不匹配"), "{verify2_err}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn migrate_config_legacy_dry_run_apply_and_auto_on_run() {
+    let dir = temp_dir("p24-migrate-config");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let server_command = write_fake_server(&dir);
+    let legacy_config = format!(
+        "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nplugin_directories:\n  - plugins\n"
+    );
+    fs::write(dir.join("config.yml"), &legacy_config).unwrap();
+    // .atlas/node.yml 也去掉 schema_version，模拟旧配置。
+    let node_yml = dir.join(".atlas").join("node.yml");
+    if let Ok(text) = fs::read_to_string(&node_yml) {
+        let legacy = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("schema_version:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&node_yml, legacy + "\n").unwrap();
+    }
+
+    // dry-run：只报告计划，不改文件、不产生备份。
+    let dry = Command::new(bin())
+        .args(["migrate", "config", "--dir"])
+        .arg(&dir)
+        .args(["--dry-run"])
+        .output()
+        .unwrap();
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert_eq!(dry.status.code(), Some(0), "out={dry_out}\nerr={dry_err}");
+    assert!(dry_out.contains("schema_version=0 → 1"), "{dry_out}");
+    assert_eq!(
+        fs::read_to_string(dir.join("config.yml")).unwrap(),
+        legacy_config
+    );
+    assert!(!fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().contains(".bak.")));
+
+    // 应用：备份 + 原子替换 + schema_version=1 + 保留原有键。
+    let apply = Command::new(bin())
+        .args(["migrate", "config", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let apply_out = String::from_utf8_lossy(&apply.stdout);
+    let apply_err = String::from_utf8_lossy(&apply.stderr);
+    assert_eq!(
+        apply.status.code(),
+        Some(0),
+        "out={apply_out}\nerr={apply_err}"
+    );
+    assert!(apply_out.contains("schema_version 0 → 1"), "{apply_out}");
+    assert!(apply_out.contains("备份"), "{apply_out}");
+    let migrated = fs::read_to_string(dir.join("config.yml")).unwrap();
+    assert!(migrated.contains("schema_version: 1"), "{migrated}");
+    assert!(migrated.contains("plugin_directories:"), "{migrated}");
+    let backups: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("config.yml.bak."))
+        })
+        .collect();
+    assert!(!backups.is_empty(), "expected config backup");
+    let backup_text = fs::read_to_string(&backups[0]).unwrap();
+    assert!(!backup_text.contains("schema_version"), "{backup_text}");
+
+    // 再次 dry-run：无需迁移。
+    let dry2 = Command::new(bin())
+        .args(["migrate", "config", "--dir"])
+        .arg(&dir)
+        .args(["--dry-run"])
+        .output()
+        .unwrap();
+    let dry2_out = String::from_utf8_lossy(&dry2.stdout);
+    assert!(dry2_out.contains("无需迁移"), "{dry2_out}");
+
+    // 未来版本：拒绝且不修改文件。
+    let future = "schema_version: 99\nhandler: vanilla\n";
+    fs::write(dir.join("config.yml"), future).unwrap();
+    let rejected = Command::new(bin())
+        .args(["migrate", "config", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    let rejected_err = String::from_utf8_lossy(&rejected.stderr);
+    assert!(rejected_err.contains("高于当前支持版本"), "{rejected_err}");
+    assert_eq!(fs::read_to_string(dir.join("config.yml")).unwrap(), future);
+
+    // run 自动迁移旧配置：启动成功并写回 schema_version。
+    fs::write(dir.join("config.yml"), &legacy_config).unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    let after_run = fs::read_to_string(dir.join("config.yml")).unwrap();
+    assert!(after_run.contains("schema_version: 1"), "{after_run}");
+    let _ = fs::remove_dir_all(&dir);
+}

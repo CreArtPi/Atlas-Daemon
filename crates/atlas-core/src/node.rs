@@ -31,6 +31,8 @@ use crate::process::{ProcessConfig, ProcessSession};
 
 /// 默认 config.yml（MCDR 兼容键名；`server_start_command` 留空，需运维配置后才可启动服务端）。
 pub const DEFAULT_CONFIG_YAML: &str = r#"# Atlas 节点默认配置（兼容 MCDR config.yml 结构与键名）
+# 配置 schema 版本（FR-EVO-02；缺失视为 0，加载时按版本迁移并备份原文件）
+schema_version: 1
 handler: vanilla
 server_start_command: ""
 server_stop_command: stop
@@ -51,6 +53,8 @@ log_report:
 
 /// `.atlas/node.yml` 默认内容（节点侧配置；当前含节点本地日志保留 `node_logs:` 段，CAP-02 原型）。
 pub const NODE_YML_PLACEHOLDER: &str = r#"# Atlas 节点侧配置（.atlas/node.yml）；可手工维护，缺失项按默认值处理。
+# 配置 schema 版本（FR-EVO-02）
+schema_version: 1
 # 节点本地日志保留（CAP-02 原型）：时间（retention_days）与容量（max_storage_mb，硬约束）双阈值；
 # 单文件上限 max_file_mb 触发同日轮转。配置键为节点侧 `node_logs.*`，与模块侧 `log.*` 无关。
 node_logs:
@@ -67,6 +71,7 @@ pub enum NodeError {
     Config(ConfigError),
     Permission(PermissionError),
     MissingServerCommand,
+    Migration(String),
     Blocked(String),
     UnknownBlockingEvent(String),
 }
@@ -78,6 +83,7 @@ impl fmt::Display for NodeError {
             NodeError::Process(e) => write!(f, "process error: {e}"),
             NodeError::Config(e) => write!(f, "config error: {e}"),
             NodeError::Permission(e) => write!(f, "permission error: {e}"),
+            NodeError::Migration(message) => write!(f, "config migration error: {message}"),
             NodeError::MissingServerCommand => {
                 write!(
                     f,
@@ -306,6 +312,8 @@ impl NodeRuntime {
     /// 加载工作目录：建立缺失目录与默认文件，解析 `config.yml`（补齐默认键并写回）与 `permission.yml`。
     pub fn load(workdir: impl Into<PathBuf>) -> Result<Self, NodeError> {
         let layout = init_layout(workdir)?;
+        // FR-EVO-02：配置 schema 版本迁移（备份 + 原子替换；失败不破坏原文件）。
+        crate::migration::migrate_node_files(layout.workdir()).map_err(NodeError::Migration)?;
         let config_text = fs::read_to_string(layout.config_yml())?;
         let mut config = Config::parse(&config_text)?;
         let defaults = Config::parse(DEFAULT_CONFIG_YAML)?;

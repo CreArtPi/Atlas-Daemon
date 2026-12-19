@@ -82,7 +82,7 @@ use crate::player_observe::{find_by_name, find_by_uuid, read_usercache};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli --version"
+        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  atlas-cli migrate config [--dir PATH] [--dry-run]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli --version"
     );
     std::process::exit(2);
 }
@@ -1976,10 +1976,82 @@ fn cmd_storage(args: &[String]) -> i32 {
     }
 }
 
+/// `atlas-cli migrate config [--dir PATH] [--dry-run]`（FR-EVO-02）：
+/// 检查/应用 `config.yml` 与 `.atlas/node.yml` 的 schema_version 迁移；默认应用（备份 + 原子替换），
+/// `--dry-run` 只报告计划、不改文件。
+fn cmd_migrate_config(args: &[String]) -> i32 {
+    let workdir = std::path::PathBuf::from(dir_arg(args));
+    let dry_run = args.iter().any(|arg| arg == "--dry-run");
+    if dry_run {
+        match atlas_core::migration::inspect_node_files(&workdir) {
+            Ok(items) => {
+                for (path, from, steps) in items {
+                    if steps.is_empty() {
+                        println!("{}: schema_version={from}（无需迁移）", path.display());
+                    } else {
+                        println!(
+                            "{}: schema_version={from} → {}（计划 {} 步；--dry-run 不修改）",
+                            path.display(),
+                            atlas_core::migration::CURRENT_CONFIG_SCHEMA,
+                            steps.len()
+                        );
+                        for step in steps {
+                            println!("  - {step}");
+                        }
+                    }
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("atlas-cli migrate config: {error}");
+                1
+            }
+        }
+    } else {
+        match atlas_core::migration::migrate_node_files(&workdir) {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    if outcome.migrated {
+                        println!(
+                            "{}: schema_version {} → {}（{} 步；备份 {}）",
+                            outcome.path.display(),
+                            outcome.from,
+                            outcome.to,
+                            outcome.applied.len(),
+                            outcome
+                                .backup
+                                .as_ref()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| "无".to_owned())
+                        );
+                        for step in &outcome.applied {
+                            println!("  - {step}");
+                        }
+                    } else {
+                        println!(
+                            "{}: schema_version={}（无需迁移）",
+                            outcome.path.display(),
+                            outcome.from
+                        );
+                    }
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("atlas-cli migrate config: {error}（原文件未修改）");
+                1
+            }
+        }
+    }
+}
+
 /// `atlas-cli migrate scan|precheck [--dir PATH] [--plugins PATH] [--output FILE] [--strict]`
 /// （FR-EVO-03：静态迁移预检；不加载插件、不启动服务端）。
 fn cmd_migrate(args: &[String]) -> i32 {
     let sub = args.get(1).map(String::as_str).unwrap_or("scan");
+    if sub == "config" {
+        return cmd_migrate_config(args);
+    }
     if !matches!(sub, "scan" | "precheck") {
         eprintln!(
             "atlas-cli migrate: 未知子命令 `{sub}`（用法：migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]）"

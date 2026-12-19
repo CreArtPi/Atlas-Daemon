@@ -163,6 +163,7 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `metrics_token` | 空 | 指标端点 Bearer token（配置后所有请求需 `Authorization: Bearer` 或 `X-Atlas-Token`；也支持 `metrics_token_file`） |
 | `audit_retention_days` | `30` | 审计日志保留期（天；0=不清理；启动时清理过期轮转片段并写锚点） |
 | `audit_max_file_bytes` | `8388608` | 单个审计活动文件上限（字节；0=不轮转；写前超限轮转为 `logs/audit-<首ts>-<末ts>.log`） |
+| `schema_version` | `1` | 配置 schema 版本（顶层键；`config.yml` 与 `.atlas/node.yml`；缺失=0 旧配置；加载时自动迁移并备份；高于当前版本拒绝） |
 | `node_logs.max_file_mb` | `16` | 单活动文件上限；超过即同日轮转（`MCDR-<日期>[-N].log`） |
 
 容量清理后仍放不下、或写入失败（磁盘满/权限）：本行丢弃并**降级**——打印一次 `[node-log]` 告警、累计 `dropped_lines`/`write_errors`（退出时输出 `[node-log]` 统计），不阻塞主循环、不影响链路上报。当前只落运行日志；跨服追踪日志与审计日志尚未由节点产生。
@@ -695,7 +696,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 344 个）
+# 工作区测试（当前 348 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -986,3 +987,17 @@ cargo test -p atlas-cli --test cli
   - `atlas-cli audit export [--dir PATH] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]`（默认 JSONL 输出到 stdout；CSV 含表头）。
 - 已知限制：远程动作载荷当前不含模块用户 ID，`actor=module`/`principal=atlas:module` 为占位（FR-PERM-03 的 `atlas:<模块用户ID>` 待模块鉴权身份接入）；远程动作审计记录受理结果，失败详情以 `node.result@v1`/`node.error@v1` 为准；仅控制台与远程动作已接入审计（插件 host API 拒绝/权限违规仍走失败记录/指标，尚未写入审计）；`audit.anchor` 仅用于保留期清理后的链校验。
 - 测试：`audit.rs` 单元（3：链/篡改、轮转/锚点、导出与远程动作描述）；CLI e2e `run_audit_log_verify_export_and_tamper`（run 生成审计 → verify ok → tail/export CSV → 篡改后 verify 失败并报哈希不匹配）。
+
+### 11.28 P24 批次新增：配置 schema 版本与迁移（FR-EVO-02，备份 + 原子替换）
+
+- 版本键：`config.yml` 与 `.atlas/node.yml` 顶层 `schema_version`（当前支持 **1**；缺失视为 0 旧配置）。`init` 生成的默认模板与 `examples/minimal-node` 示例配置已含 `schema_version: 1`。
+- 自动迁移：`NodeRuntime::load`（`run`/`cmd` 加载节点）时按版本链执行：
+  - v0→v1：写入 `schema_version: 1`（MCDR 兼容键与其余内容保持不变）；
+  - 迁移前把原文件复制为 `<file>.bak.<unix_ts>`；迁移结果写入同目录临时文件，再 `rename` 原子替换；
+  - 应用/写入/替换任一失败：**原文件保持不变**，清理临时文件（应用失败时清理备份），返回错误并中止加载；
+  - `schema_version` 高于当前支持版本：拒绝（不降级、不修改），错误提示升级程序；
+  - 已是当前版本：不做任何写入/备份。
+- CLI：`atlas-cli migrate config [--dir PATH] [--dry-run]`（默认应用迁移并打印备份路径；`--dry-run` 只报告 `schema_version X → 1` 计划与步骤，不写文件）；`atlas-cli migrate` 原有 `scan`/`precheck` 插件预检不变。
+- 新增核心模块 `atlas_core::migration`（`CURRENT_CONFIG_SCHEMA`、`migrate_config_file`、`migrate_node_files`、`inspect_node_files`、可注入迁移链与失败步骤的 `migrate_config_file_with`）；后续新版本在 `default_migrations()` 追加 `from→to` 步骤即可。
+- 备份不自动清理（保留用于回滚/审计）；`permission.yml` 不在本迁移范围（MCDR 兼容格式保持原位）。
+- 测试：`migration.rs` 单元（3：旧配置迁移+备份+保留键+二次 no-op、未来版本拒绝且不改文件、失败迁移保留原文件并清理备份/临时文件）；CLI e2e `migrate_config_legacy_dry_run_apply_and_auto_on_run`（dry-run 不改文件 → 应用 + 备份 → 再次 dry-run 无需迁移 → 未来版本拒绝 → `run` 自动迁移旧配置）。

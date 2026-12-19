@@ -22,6 +22,7 @@ pub mod config;
 pub mod controller;
 pub mod event;
 pub mod log;
+pub mod migration;
 pub mod node;
 pub mod permission;
 pub mod plugin;
