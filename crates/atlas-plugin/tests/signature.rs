@@ -9,8 +9,8 @@ use atlas_plugin::package::{
     AtlasPackage, PACKAGE_MAGIC, SIGNATURE_BLOCK_LEN, SIGNED_PACKAGE_MAGIC,
 };
 use atlas_plugin::signature::{
-    apply_policy, parse_public_key_hex, public_key_hex, unix_now, SignaturePolicy,
-    SignatureVerdict, TrustStore,
+    apply_policy, load_configured, load_source, parse_public_key_hex, public_key_hex, unix_now,
+    SignaturePolicy, SignatureVerdict, TrustSourceKind, TrustStore,
 };
 
 const SEED: [u8; 32] = [0x11; 32];
@@ -590,5 +590,167 @@ fn host_applies_signature_policy_off_warn_enforce() {
     let list = host.list();
     assert!(has_line(&list, "unsigned (1.0.0) [未加载]"), "{list:?}");
     assert_eq!(PluginState::NotLoaded.label(), "未加载");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn spawn_http_server(
+    responses: Vec<String>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_thread = Arc::clone(&hits);
+    let stop_thread = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        let bodies: Vec<Vec<u8>> = responses
+            .iter()
+            .map(|body| body.as_bytes().to_vec())
+            .collect();
+        while !stop_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut buffer = [0u8; 1024];
+                    let _ = stream.read(&mut buffer);
+                    let index = hits_thread.fetch_add(1, Ordering::SeqCst);
+                    let body = bodies
+                        .get(index.min(bodies.len().saturating_sub(1)))
+                        .cloned()
+                        .unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    });
+    (format!("http://{addr}"), hits, stop, handle)
+}
+
+#[test]
+fn trust_source_url_fetch_cache_ttl_and_stale_fallback() {
+    use std::sync::atomic::Ordering;
+    let pk = public_key_of(&SEED);
+    let (base, hits, stop, handle) =
+        spawn_http_server(vec![format!("trusted {}\n", public_key_hex(&pk))]);
+    let url = format!("{base}/trust.txt");
+    let cache_dir = temp_dir("trust-cache");
+    let now = 1_000u64;
+
+    let (store, report) = load_source(&url, Some(&cache_dir), "trust", 60, now).expect("fetch");
+    assert_eq!(report.kind, TrustSourceKind::Fetched);
+    assert!(store.is_trusted(&pk));
+    let cache_path = report.cache_path.clone().expect("cache path written");
+    assert!(cache_path.exists(), "{cache_path:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // TTL 内命中缓存，不再请求。
+    let (store, report) =
+        load_source(&url, Some(&cache_dir), "trust", 60, now + 10).expect("cached");
+    assert_eq!(report.kind, TrustSourceKind::Cached);
+    assert!(store.is_trusted(&pk));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 超过 TTL 重新拉取（TTL=60；now+100 - fetched 1000 = 100 ≥ 60）。
+    let (_, report) = load_source(&url, Some(&cache_dir), "trust", 60, now + 100).expect("refresh");
+    assert_eq!(report.kind, TrustSourceKind::Fetched);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 停服后：TTL 内仍用缓存；超过 TTL 拉取失败 → 回退旧缓存并告警。
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    let (store, report) =
+        load_source(&url, Some(&cache_dir), "trust", 60, now + 130).expect("cached after stop");
+    assert_eq!(report.kind, TrustSourceKind::Cached);
+    assert!(store.is_trusted(&pk));
+    let (store, report) =
+        load_source(&url, Some(&cache_dir), "trust", 60, now + 200).expect("stale fallback");
+    assert_eq!(report.kind, TrustSourceKind::StaleFallback);
+    assert!(store.is_trusted(&pk));
+    let warning = report.warning.unwrap_or_default();
+    assert!(warning.contains("回退到缓存"), "{warning}");
+    let _ = fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn revocation_source_stale_cache_fallback_and_missing_cache_error() {
+    use std::sync::atomic::Ordering;
+    let pk = public_key_of(&OTHER_SEED);
+    let (base, _hits, stop, handle) =
+        spawn_http_server(vec![format!("revoked {}\n", public_key_hex(&pk))]);
+    let url = format!("{base}/revocation.txt");
+    let cache_dir = temp_dir("revocation-cache");
+    let (store, report) =
+        load_source(&url, Some(&cache_dir), "revocation", 10, 1_000).expect("fetch");
+    assert_eq!(report.kind, TrustSourceKind::Fetched);
+    assert!(store.is_revoked(&pk));
+
+    stop.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+    // 超 TTL 拉取失败 → 回退缓存，仍保持吊销。
+    let (store, report) =
+        load_source(&url, Some(&cache_dir), "revocation", 10, 2_000).expect("fallback");
+    assert_eq!(report.kind, TrustSourceKind::StaleFallback);
+    assert!(store.is_revoked(&pk));
+    assert!(report.warning.is_some());
+
+    // 无缓存 + 拉取失败 → 明确错误。
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let dead_url = format!("http://{dead_addr}/revocation.txt");
+    let fresh_cache = temp_dir("revocation-empty");
+    let error = load_source(&dead_url, Some(&fresh_cache), "revocation", 10, 2_000)
+        .expect_err("must fail without cache")
+        .to_string();
+    assert!(error.contains("加载信任源"), "{error}");
+    let _ = fs::remove_dir_all(&cache_dir);
+    let _ = fs::remove_dir_all(&fresh_cache);
+}
+
+#[test]
+fn configured_sources_merge_trust_and_revocation_files() {
+    let pk_a = public_key_of(&SEED);
+    let pk_b = public_key_of(&OTHER_SEED);
+    let dir = temp_dir("merge");
+    let trust_path = dir.join("trust.txt");
+    let revocation_path = dir.join("revocation.txt");
+    fs::write(&trust_path, format!("trusted {}\n", public_key_hex(&pk_a))).unwrap();
+    fs::write(
+        &revocation_path,
+        format!("revoked {}\n", public_key_hex(&pk_b)),
+    )
+    .unwrap();
+    let (store, reports) = load_configured(
+        Some(trust_path.to_str().unwrap()),
+        Some(revocation_path.to_str().unwrap()),
+        Some(&dir.join("cache")),
+        60,
+        1_000,
+    )
+    .expect("load configured");
+    assert!(store.is_trusted(&pk_a));
+    assert!(store.is_revoked(&pk_b));
+    assert_eq!(reports.len(), 2);
+    assert!(reports
+        .iter()
+        .all(|report| report.kind == TrustSourceKind::File));
+    assert!(reports.iter().all(|report| report.warning.is_none()));
+    // 空来源 → 明确错误。
+    assert!(load_source("  ", None, "trust", 60, 1_000).is_err());
     let _ = fs::remove_dir_all(&dir);
 }

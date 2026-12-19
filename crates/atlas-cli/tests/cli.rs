@@ -5215,3 +5215,88 @@ fn run_sysinfo_host_api() {
     assert!(stdout.contains("\"node\":"), "stdout={stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_signature_config_policy_and_trust_file() {
+    let dir = temp_dir("p18-sig-config");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "sig",
+        "1.0.0",
+        &[],
+        &["command.register"],
+        &wat::parse_str(
+            r#"(module
+  (import "atlas" "register_command_with_prefix"
+    (func $register (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "reply" (func $reply (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "!!")
+  (data (i32.const 4) "ping")
+  (data (i32.const 12) "ping")
+  (data (i32.const 32) "pong")
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 2
+    i32.const 4
+    i32.const 4
+    i32.const 12
+    i32.const 4
+    i32.const 0
+    call $register
+    drop
+    i32.const 0)
+  (func (export "atlas_on_command") (param i64 i64 i32 i64) (result i32)
+    i32.const 32
+    i32.const 4
+    call $reply
+    drop
+    i32.const 0))"#,
+        )
+        .unwrap(),
+    );
+    // 信任根通过 config.yml 配置（相对节点目录）；enforce 下未签名开发插件被拒绝加载。
+    fs::write(
+        dir.join("trust.txt"),
+        format!("# test trust\ntrusted {}\n", "11".repeat(32)),
+    )
+    .unwrap();
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nsignature_policy: enforce\ntrust_file: trust.txt\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("签名校验未通过") || stderr.contains("签名校验未通过"),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

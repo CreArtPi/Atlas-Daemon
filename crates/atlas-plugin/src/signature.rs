@@ -9,11 +9,14 @@
 //! - 校验顺序：验签 → 吊销 → 过期 → 签发时间（允许 300 秒时钟偏差）→ 信任根；
 //! - 策略：`off` 不校验；`warn` 未受信任/无效时告警但仍加载；`enforce` 要求"签名有效且公钥在信任根中"，
 //!   否则拒绝加载。**默认级别文档未定义，本原型取 `warn`**（FR-PLG-16 待定稿）；
-//! - 吊销列表与信任根为本地文本文件（`TrustStore::parse/load`）：`trusted <hex>` / `revoked <hex>`，
-//!   静态加载、无在线拉取与缓存（FR-PLG-16 的"拉取与缓存"待后续增量）。
+//! - 信任根/吊销列表仍为 `trusted <hex>` / `revoked <hex>` 文本；支持本地文件或 `http(s)://` URL：
+//!   URL 经系统 `curl` 拉取（超时 5s、≤256 KiB）并缓存到 `<cache_dir>/{trust|revocation}-<哈希>.txt`；
+//!   缓存带拉取时间（`.meta`），在 TTL（默认 3600s，可配）内直接复用；拉取失败时若存在缓存则回退并告警；
+//!   无缓存且拉取失败 → 明确错误（FR-PLG-16 的信任根配置与吊销列表拉取/缓存）。
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +28,12 @@ use crate::manifest::{PluginError, PluginManifest};
 pub const SIGNING_DOMAIN: &[u8] = b"atlas.atlas-package.v1\0";
 /// 允许的签发时间超前量（秒）。
 pub const CLOCK_SKEW_SECONDS: u64 = 300;
+/// 信任根/吊销列表拉取缓存默认 TTL（秒）。
+pub const DEFAULT_TRUST_CACHE_TTL_SECONDS: u64 = 3600;
+/// 信任根/吊销列表拉取大小上限（字节）。
+pub const MAX_TRUST_SOURCE_BYTES: usize = 256 * 1024;
+/// 信任根/吊销列表拉取超时（秒）。
+pub const TRUST_FETCH_TIMEOUT_SECONDS: u64 = 5;
 /// Ed25519 公钥长度。
 pub const PUBLIC_KEY_LEN: usize = 32;
 /// Ed25519 签名长度。
@@ -195,6 +204,16 @@ impl TrustStore {
         Self::parse(&text)
     }
 
+    /// 合并另一个信任根/吊销列表（吊销优先于信任：校验时先查吊销）。
+    pub fn merge(&mut self, other: TrustStore) {
+        for key in other.trusted_keys {
+            self.add_trusted(key);
+        }
+        for key in other.revoked_keys {
+            self.add_revoked(key);
+        }
+    }
+
     /// 渲染为可再次解析的文本。
     pub fn to_text(&self) -> String {
         let mut out = String::from(
@@ -236,6 +255,228 @@ impl TrustStore {
     pub fn revoked_keys(&self) -> &[[u8; PUBLIC_KEY_LEN]] {
         &self.revoked_keys
     }
+}
+
+/// 信任根/吊销列表来源类型（`TrustLoadReport::kind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustSourceKind {
+    /// 本地文件。
+    File,
+    /// 本次从 URL 拉取成功（并已写缓存）。
+    Fetched,
+    /// TTL 内命中缓存，未发起网络请求。
+    Cached,
+    /// 拉取失败，回退到旧缓存（带告警）。
+    StaleFallback,
+}
+
+/// 信任根/吊销列表来源加载报告。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustLoadReport {
+    pub source: String,
+    pub kind: TrustSourceKind,
+    pub cache_path: Option<PathBuf>,
+    pub fetched_at: Option<u64>,
+    pub warning: Option<String>,
+}
+
+fn is_remote_source(source: &str) -> bool {
+    source.starts_with("http://") || source.starts_with("https://")
+}
+
+/// FNV-1a 64 位哈希（用于缓存文件名；非安全用途）。
+fn source_hash_hex(source: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in source.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn cache_paths(cache_dir: &Path, prefix: &str, source: &str) -> (PathBuf, PathBuf) {
+    let stem = format!("{prefix}-{}", source_hash_hex(source));
+    (
+        cache_dir.join(format!("{stem}.txt")),
+        cache_dir.join(format!("{stem}.meta")),
+    )
+}
+
+fn read_cache_fetched_at(meta_path: &Path) -> Option<u64> {
+    std::fs::read_to_string(meta_path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建缓存目录 {} 失败：{error}", parent.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|error| format!("写缓存 {} 失败：{error}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .map_err(|error| format!("替换缓存 {} 失败：{error}", path.display()))
+}
+
+/// 经系统 `curl` 拉取文本（仅 http/https；超时 5s、≤256 KiB；不跟随重定向？允许 3xx 跟随：`-L`）。
+fn fetch_remote_text(url: &str) -> Result<String, String> {
+    let output = Command::new("curl")
+        .args([
+            "-sS",
+            "-L",
+            "--fail",
+            "--max-time",
+            &TRUST_FETCH_TIMEOUT_SECONDS.to_string(),
+            "--max-filesize",
+            &MAX_TRUST_SOURCE_BYTES.to_string(),
+            url,
+        ])
+        .output()
+        .map_err(|error| format!("执行 curl 失败（需要系统 curl）：{error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "curl 退出码 {:?}：{}",
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+    if output.stdout.len() > MAX_TRUST_SOURCE_BYTES {
+        return Err(format!("响应超过 {} 字节上限", MAX_TRUST_SOURCE_BYTES));
+    }
+    String::from_utf8(output.stdout).map_err(|_| "响应不是合法 UTF-8".to_owned())
+}
+
+/// 加载单个信任根/吊销列表来源（本地文件或 `http(s)://` URL；URL 带缓存、TTL 与失效回退）。
+pub fn load_source(
+    source: &str,
+    cache_dir: Option<&Path>,
+    cache_prefix: &str,
+    ttl_seconds: u64,
+    now_unix: u64,
+) -> Result<(TrustStore, TrustLoadReport), PluginError> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err(PluginError::Io("信任源不能为空".to_owned()));
+    }
+    if !is_remote_source(source) {
+        let store = TrustStore::load(Path::new(source))?;
+        return Ok((
+            store,
+            TrustLoadReport {
+                source: source.to_owned(),
+                kind: TrustSourceKind::File,
+                cache_path: None,
+                fetched_at: None,
+                warning: None,
+            },
+        ));
+    }
+    let cache = cache_dir.map(|dir| cache_paths(dir, cache_prefix, source));
+    let cached = cache.as_ref().and_then(|(data_path, meta_path)| {
+        let text = std::fs::read_to_string(data_path).ok()?;
+        let fetched_at = read_cache_fetched_at(meta_path);
+        Some((text, fetched_at, data_path.clone()))
+    });
+    if let Some((text, fetched_at, data_path)) = &cached {
+        let fresh = fetched_at.is_some_and(|fetched| {
+            ttl_seconds > 0 && now_unix >= fetched && now_unix - fetched < ttl_seconds
+        });
+        if fresh {
+            if let Ok(store) = TrustStore::parse(text) {
+                return Ok((
+                    store,
+                    TrustLoadReport {
+                        source: source.to_owned(),
+                        kind: TrustSourceKind::Cached,
+                        cache_path: Some(data_path.clone()),
+                        fetched_at: *fetched_at,
+                        warning: None,
+                    },
+                ));
+            }
+        }
+    }
+    let fetched = fetch_remote_text(source).and_then(|text| {
+        TrustStore::parse(&text)
+            .map(|store| (store, text))
+            .map_err(|error| error.to_string())
+    });
+    match fetched {
+        Ok((store, text)) => {
+            let mut warning = None;
+            let mut cache_path = None;
+            if let Some((data_path, meta_path)) = &cache {
+                if let Err(error) = write_atomic(data_path, &text) {
+                    warning = Some(format!("信任源缓存写入失败：{error}"));
+                } else if let Err(error) = write_atomic(meta_path, &format!("{now_unix}\n")) {
+                    warning = Some(format!("信任源缓存时间写入失败：{error}"));
+                } else {
+                    cache_path = Some(data_path.clone());
+                }
+            }
+            Ok((
+                store,
+                TrustLoadReport {
+                    source: source.to_owned(),
+                    kind: TrustSourceKind::Fetched,
+                    cache_path,
+                    fetched_at: Some(now_unix),
+                    warning,
+                },
+            ))
+        }
+        Err(error) => {
+            if let Some((text, fetched_at, data_path)) = cached {
+                if let Ok(store) = TrustStore::parse(&text) {
+                    let fetched_label = fetched_at
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| "未知".to_owned());
+                    return Ok((
+                        store,
+                        TrustLoadReport {
+                            source: source.to_owned(),
+                            kind: TrustSourceKind::StaleFallback,
+                            cache_path: Some(data_path),
+                            fetched_at,
+                            warning: Some(format!(
+                                "拉取 {} 失败（{}）；回退到缓存（拉取时间 {fetched_label}）",
+                                source, error
+                            )),
+                        },
+                    ));
+                }
+            }
+            Err(PluginError::Io(format!(
+                "加载信任源 {source} 失败：{error}"
+            )))
+        }
+    }
+}
+
+/// 按配置加载并合并信任根与吊销列表来源（`trust_source` / `revocation_source`；均可为文件或 URL）。
+pub fn load_configured(
+    trust_source: Option<&str>,
+    revocation_source: Option<&str>,
+    cache_dir: Option<&Path>,
+    ttl_seconds: u64,
+    now_unix: u64,
+) -> Result<(TrustStore, Vec<TrustLoadReport>), PluginError> {
+    let mut store = TrustStore::new();
+    let mut reports = Vec::new();
+    if let Some(source) = trust_source {
+        let (part, report) = load_source(source, cache_dir, "trust", ttl_seconds, now_unix)?;
+        store.merge(part);
+        reports.push(report);
+    }
+    if let Some(source) = revocation_source {
+        let (part, report) = load_source(source, cache_dir, "revocation", ttl_seconds, now_unix)?;
+        store.merge(part);
+        reports.push(report);
+    }
+    Ok((store, reports))
 }
 
 /// 签名校验结论（未应用策略）。

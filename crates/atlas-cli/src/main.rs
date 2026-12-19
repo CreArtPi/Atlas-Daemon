@@ -61,7 +61,7 @@ use atlas_core::permission::{PermissionFile, PermissionLevel, PermissionMeta};
 use atlas_core::plugin::PluginControl;
 use atlas_link::identity::load_private_key;
 use atlas_plugin::host::{PluginFailure, PluginHost, RuntimeSnapshot};
-use atlas_plugin::signature::{unix_now, SignaturePolicy, TrustStore};
+use atlas_plugin::signature::{load_configured, unix_now, SignaturePolicy, TrustStore};
 use atlas_plugin::wasm::{WasmRuntime, WasmRuntimeConfig};
 use atlas_plugin::{AtlasPackage, SharedPluginHost};
 
@@ -266,13 +266,18 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             return 1;
         }
     };
-    let (signature_policy, trust_store) = match signature_options(args) {
-        Ok(options) => options,
-        Err(error) => {
-            eprintln!("atlas-cli run: {error}");
-            return 1;
-        }
-    };
+    let signature_workdir = runtime.layout.workdir().to_path_buf();
+    let (signature_policy, trust_store, signature_warnings) =
+        match signature_options(args, &runtime.config, &signature_workdir) {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("atlas-cli run: {error}");
+                return 1;
+            }
+        };
+    for warning in &signature_warnings {
+        eprintln!("atlas-cli run: 警告：{warning}");
+    }
     let mut plugin_host = SharedPluginHost::new(
         PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
             .with_signature_policy(signature_policy, trust_store)
@@ -1427,13 +1432,18 @@ fn cmd_builtin(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let (signature_policy, trust_store) = match signature_options(args) {
-        Ok(options) => options,
-        Err(error) => {
-            eprintln!("atlas-cli cmd: {error}");
-            return 1;
-        }
-    };
+    let signature_workdir = runtime.layout.workdir().to_path_buf();
+    let (signature_policy, trust_store, signature_warnings) =
+        match signature_options(args, &runtime.config, &signature_workdir) {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("atlas-cli cmd: {error}");
+                return 1;
+            }
+        };
+    for warning in &signature_warnings {
+        eprintln!("atlas-cli cmd: 警告：{warning}");
+    }
     let mut plugin_host = PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
         .with_signature_policy(signature_policy, trust_store)
         .with_config_dir(runtime.layout.config_dir())
@@ -1561,19 +1571,65 @@ fn cmd_plugin_pack(args: &[String]) -> i32 {
     }
 }
 
-/// 解析签名校验选项：`--signature-policy off|warn|enforce`（默认 `warn`，原型取值）与 `--trust FILE`。
-fn signature_options(args: &[String]) -> Result<(SignaturePolicy, TrustStore), String> {
+/// 解析签名校验选项（FR-PLG-16）：
+/// - `--signature-policy off|warn|enforce`（覆盖 `config.yml` 的 `signature_policy`；默认 `warn`）；
+/// - 信任根：`--trust FILE|URL`（覆盖 `trust_file`）；吊销列表：`--revocation FILE|URL`（覆盖 `revocation_file`）；
+/// - 拉取缓存 TTL：`--trust-cache-ttl 秒`（覆盖 `trust_cache_ttl_seconds`，默认 3600；0=总是重新拉取）；
+/// - 相对路径相对节点工作目录；URL 经系统 curl 拉取并缓存到 `<workdir>/.atlas/cache/`。
+fn signature_options(
+    args: &[String],
+    config: &atlas_core::config::Config,
+    workdir: &std::path::Path,
+) -> Result<(SignaturePolicy, TrustStore, Vec<String>), String> {
     let policy = match flag_arg(args, "--signature-policy") {
         Some(text) => SignaturePolicy::parse(&text).map_err(|error| error.to_string())?,
-        None => SignaturePolicy::default(),
+        None => match config.get_str("signature_policy") {
+            Some(text) => SignaturePolicy::parse(text).map_err(|error| error.to_string())?,
+            None => SignaturePolicy::default(),
+        },
     };
-    let trust_store = match flag_arg(args, "--trust") {
-        Some(path) => {
-            TrustStore::load(std::path::Path::new(&path)).map_err(|error| error.to_string())?
+    let resolve = |value: &str| -> String {
+        if value.starts_with("http://") || value.starts_with("https://") {
+            return value.to_owned();
         }
-        None => TrustStore::default(),
+        let path = std::path::Path::new(value);
+        if path.is_absolute() {
+            value.to_owned()
+        } else {
+            workdir.join(path).to_string_lossy().into_owned()
+        }
     };
-    Ok((policy, trust_store))
+    let trust = flag_arg(args, "--trust")
+        .or_else(|| config.get_str("trust_file").map(str::to_owned))
+        .map(|value| resolve(&value));
+    let revocation = flag_arg(args, "--revocation")
+        .or_else(|| config.get_str("revocation_file").map(str::to_owned))
+        .map(|value| resolve(&value));
+    let ttl = match flag_arg(args, "--trust-cache-ttl") {
+        Some(text) => text
+            .parse::<u64>()
+            .map_err(|_| format!("无效的 --trust-cache-ttl `{text}`"))?,
+        None => match config.get_str("trust_cache_ttl_seconds") {
+            Some(text) => text
+                .parse::<u64>()
+                .map_err(|_| format!("无效的 trust_cache_ttl_seconds `{text}`"))?,
+            None => atlas_plugin::signature::DEFAULT_TRUST_CACHE_TTL_SECONDS,
+        },
+    };
+    let cache_dir = workdir.join(".atlas").join("cache");
+    let (store, reports) = load_configured(
+        trust.as_deref(),
+        revocation.as_deref(),
+        Some(&cache_dir),
+        ttl,
+        unix_now(),
+    )
+    .map_err(|error| error.to_string())?;
+    let warnings = reports
+        .into_iter()
+        .filter_map(|report| report.warning)
+        .collect();
+    Ok((policy, store, warnings))
 }
 
 fn signature_label(verdict: &atlas_plugin::signature::SignatureVerdict) -> &'static str {
@@ -1675,7 +1731,9 @@ fn cmd_plugin_validate(args: &[String]) -> i32 {
             continue;
         }
         match token.as_str() {
-            "--trust" | "--policy" => skip_next = true,
+            "--trust" | "--policy" | "--revocation" | "--cache-dir" | "--trust-cache-ttl" => {
+                skip_next = true
+            }
             other if other.starts_with("--") => {}
             _ => paths.push(token),
         }
@@ -1694,15 +1752,36 @@ fn cmd_plugin_validate(args: &[String]) -> i32 {
         },
         None => SignaturePolicy::default(),
     };
-    let trust_store = match flag_arg(args, "--trust") {
-        Some(path) => match TrustStore::load(std::path::Path::new(&path)) {
-            Ok(trust) => trust,
-            Err(error) => {
-                eprintln!("atlas-cli plugin validate: {error}");
+    let cache_dir = flag_arg(args, "--cache-dir").map(std::path::PathBuf::from);
+    let ttl = match flag_arg(args, "--trust-cache-ttl") {
+        Some(text) => match text.parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("atlas-cli plugin validate: 无效的 --trust-cache-ttl `{text}`");
                 return 2;
             }
         },
-        None => TrustStore::default(),
+        None => atlas_plugin::signature::DEFAULT_TRUST_CACHE_TTL_SECONDS,
+    };
+    let trust_store = match load_configured(
+        flag_arg(args, "--trust").as_deref(),
+        flag_arg(args, "--revocation").as_deref(),
+        cache_dir.as_deref(),
+        ttl,
+        unix_now(),
+    ) {
+        Ok((store, reports)) => {
+            for report in &reports {
+                if let Some(warning) = &report.warning {
+                    eprintln!("atlas-cli plugin validate: 警告：{warning}");
+                }
+            }
+            store
+        }
+        Err(error) => {
+            eprintln!("atlas-cli plugin validate: {error}");
+            return 2;
+        }
     };
     let mut failed = false;
     for path in paths {

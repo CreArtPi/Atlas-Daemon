@@ -939,14 +939,17 @@ trusted <64位hex公钥>
 revoked <64位hex被吊销公钥>
 ```
 
-- 校验策略：`off`（不校验）、`warn`（默认；未签名/不受信任/无效时告警但加载）、`enforce`（必须签名有效且公钥在信任根中，否则拒绝加载并记加载失败）。
-- 校验顺序：验签 → 吊销 → 过期 → 签发时间偏差 → 信任根。
+- 校验策略：`off`（不校验）、`warn`（默认；未签名/不受信任/无效时告警但加载）、`enforce`（必须签名有效且公钥在信任根中，否则拒绝加载并记加载失败）。可在 `config.yml` 配 `signature_policy` 或 `--signature-policy` 覆盖。
+- 校验顺序：验签 → 吊销 → 过期 → 签发时间偏差 → 信任根；`expires_at` 过期、`signed_at` 超前（>300 s）分别记 `expired`/`not_yet_valid`。
+- 信任根与吊销列表来源：本地文件或 `http(s)://` URL（`config.yml` 的 `trust_file`/`revocation_file`，或 `--trust`/`--revocation`）；URL 经 curl 拉取（超时 5s、≤256 KiB）并缓存在 `<节点>/.atlas/cache/{trust|revocation}-<哈希>.txt`（`*.meta` 记录拉取时间）；`trust_cache_ttl_seconds`（默认 3600）内命中缓存；拉取失败回退旧缓存并告警；无缓存则失败。
 - 使用：
 
 ```powershell
 atlas-cli run --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\trust.txt
 atlas-cli cmd --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\trust.txt "!!atlas plugin reloadall"
 atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atlas\trust.txt --policy enforce
+# URL 来源与缓存目录（validate 默认不写缓存，可显式指定）
+atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://example.invalid/trust.txt --revocation https://example.invalid/revocation.txt --cache-dir .atlas\cache --policy enforce
 ```
 
 - `warn` 告警形如 `[MCDR] 警告：插件 `demo` 未签名（策略 warn，仍加载）`；`plugin info` 显示 `签名：未签名` 或 `签名：Ed25519 公钥 ...（签发时间/过期）`。
@@ -1045,10 +1048,10 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 - **命令系统**：内置根为 `!!atlas`，旧根 `!!MCDR` 已停用（默认无兼容开关）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、非空、无空白/控制字符；名称 `[a-z][a-z0-9_]*`）；保留命名空间 `!!atlas*`、旧根 `!!MCDR`（不分大小写）、`!!help`；`!!` 前缀下其它内置顶层名不再保留；`!!help` 不按调用者权限过滤，并附带失败摘要（`插件命令注册/执行失败：N 条`/`最近命令失败：...`，完整详情看 `plugin info`）；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；`@`/`!!` 之外的未知前缀仅当已注册非字母数字前缀或触发词命中时才给未知命令提示（其余控制台输入转发服务端）。
 - **事件缺口**：生命周期事件、自定义事件（`register_event`/`emit_event`）、权限变更事件（`atlas.permission_changed`）、事件修改与全局取消已支持；仍缺插件生命周期 gate 之外的事件结构扩展、更早优先级监听器的取消（当前插件转发 500，更早监听器不受影响）；阻塞型事件走 gate（`atlas_on_gate` 仅 `run` 组合 gate 裁决，不进入 `atlas_on_event`）；`info.player` 当前通常为空；非 `vanilla` handler 下不解析玩家进出/启动完成；`atlas.event_cancel` 仅阻止后续插件，不撤销已执行监听器/模块上报。
 - **失败策略**：连续事件失败计数（默认 3）自动禁用；时间窗/退避默认关闭（`window_ms`/`backoff_ms`=0）；无自动恢复；命令/任务/裁决失败不自动禁用；失败记录持久化已支持（≤200 条，无时间戳/查询 API，`historical_failure_count` 区分历史）。
-- **签名**：本地静态信任根与吊销列表；无在线拉取/缓存、证书链/时间戳、独立签名密钥库与轮换；默认策略 `warn` 待定稿；`.atlas` 包格式/签名字段为原型。
+- **签名**：信任根/吊销列表支持本地文件或 URL 拉取缓存（TTL、失效回退）；`signed_at`/`expires_at` 校验与策略 `off/warn/enforce` 生效；仍无证书链、独立时间戳服务、独立签名密钥库与轮换；默认策略 `warn` 待定稿；`.atlas` 包格式/签名字段为原型。
 - **Python 插件**：不支持（`atlas-python-compat` 骨架）。
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
-- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
+- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
 
 ---
 

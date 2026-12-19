@@ -147,6 +147,10 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `node_logs.max_storage_mb` | `64` | `logs/` 目录总占用上限（硬约束；从最旧轮转文件开始删，其他日志类文件占用也计入） |
 | `http_allowed_hosts` | 空（全部拒绝） | 插件 `atlas.http_request`/`http_request_async` 允许的目标主机（逗号分隔；匹配 `host`/`host:port`/`*`；支持 `http://` 与 `https://`（HTTPS 经系统 curl）） |
 | `file_allowed_roots` | 空（全部拒绝） | 插件 `atlas.file_*_external` 允许访问的根目录（逗号分隔绝对路径；按规范路径匹配；默认空=全部拒绝） |
+| `signature_policy` | `warn` | 插件签名校验策略：`off`/`warn`/`enforce`（CLI `--signature-policy` 优先；默认级别文档未定稿，本实现取 `warn`） |
+| `trust_file` | 空 | 签名信任根来源：本地文件或 `http(s)://` URL（相对路径相对节点目录；URL 经 curl 拉取并缓存；CLI `--trust` 优先） |
+| `revocation_file` | 空 | 吊销列表来源：本地文件或 `http(s)://` URL（与 `trust_file` 合并，吊销优先；CLI `--revocation` 优先） |
+| `trust_cache_ttl_seconds` | `3600` | `trust_file`/`revocation_file` 为 URL 时的缓存 TTL（秒；0=每次重新拉取；CLI `--trust-cache-ttl` 优先） |
 | `node_logs.max_file_mb` | `16` | 单活动文件上限；超过即同日轮转（`MCDR-<日期>[-N].log`） |
 
 容量清理后仍放不下、或写入失败（磁盘满/权限）：本行丢弃并**降级**——打印一次 `[node-log]` 告警、累计 `dropped_lines`/`write_errors`（退出时输出 `[node-log]` 统计），不阻塞主循环、不影响链路上报。当前只落运行日志；跨服追踪日志与审计日志尚未由节点产生。
@@ -515,7 +519,7 @@ atlas-cli plugin sign D:\mc-atlas\plugins\demo `
 # 省略 --output 时默认：开发目录 → <源目录>.signed.atlas；xxx.atlas → xxx.signed.atlas
 ```
 
-- 信任根/吊销列表文件（纯文本，`#` 注释）：
+- 信任根/吊销列表（纯文本，`#` 注释；本地文件或 URL 内容相同）：
 
 ```text
 # trust.txt
@@ -523,21 +527,23 @@ trusted <64位hex公钥>
 revoked <64位hex被吊销公钥>
 ```
 
-- 校验策略 `off | warn | enforce`（**默认 `warn`**；FR-PLG-16 默认级别待定稿）：`off` 不校验；`warn` 未签名/不受信任/无效时告警但加载；`enforce` 要求签名有效且公钥在信任根中，否则拒绝加载（记录加载失败）。
-- 校验顺序：验签 → 吊销 → 过期 → 签发时间偏差 → 信任根。
+- 校验策略 `off | warn | enforce`（**默认 `warn`**；FR-PLG-16 默认级别待定稿）：`off` 不校验；`warn` 未签名/不受信任/无效时告警但加载；`enforce` 要求签名有效且公钥在信任根中，否则拒绝加载（记录加载失败）。可在 `config.yml` 配 `signature_policy`，或 CLI `--signature-policy` 覆盖。
+- 校验顺序：验签 → 吊销 → 过期 → 签发时间偏差 → 信任根；`expires_at` 过期与 `signed_at` 超前（>300 s）均拒绝（`expired`/`not_yet_valid`）。
+- **信任根配置**：`config.yml` 的 `trust_file` 与 `revocation_file`（本地文件或 `http(s)://` URL；相对路径相对节点目录）；CLI `--trust`/`--revocation` 覆盖配置。
+- **拉取与缓存（FR-PLG-16）**：URL 来源经系统 `curl` 拉取（超时 5s、≤256 KiB），缓存到 `<节点>/.atlas/cache/{trust|revocation}-<哈希>.txt`，同目录 `*.meta` 记录拉取时间；`trust_cache_ttl_seconds`（默认 3600；0=总是重新拉取）内命中缓存不再请求；拉取失败时若已有缓存则回退旧缓存并告警（继续校验），无缓存则启动/校验失败；信任根与吊销列表合并，吊销优先。`plugin validate` 支持 `--revocation`、`--cache-dir`、`--trust-cache-ttl`。
 - 使用：
 
 ```powershell
-# run / cmd 均可指定策略与信任根
+# 配置优先（config.yml），或 CLI 覆盖
 atlas-cli run --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\trust.txt
-atlas-cli cmd --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\trust.txt "!!atlas plugin reloadall"
+atlas-cli cmd --dir D:\mc-atlas --signature-policy enforce --trust https://example.invalid/trust.txt "!!atlas plugin reloadall"
 
-# 离线校验
+# 离线校验（可带 URL 与缓存目录）
 atlas-cli plugin validate D:\mc-atlas\plugins\demo.atlas --trust D:\mc-atlas\trust.txt --policy enforce
 ```
 
 - `warn` 下的告警形如 `[MCDR] 警告：插件 `demo` 未签名（策略 warn，仍加载）`；`plugin info` 显示 `签名：未签名` 或 `签名：Ed25519 公钥 ...（签发时间/过期）`。
-- 限制：信任根与吊销列表为本地静态文件（无在线拉取/缓存、无证书链/时间戳）；独立签名密钥库与轮换未做。
+- 限制：URL 拉取依赖系统 `curl` 与网络；TTL 为固定值（无 ETag/条件请求）；无证书链/独立时间戳服务（`signed_at` 为签发时间字段）；独立签名密钥库与轮换未做。
 
 ### 5.6 插件生命周期与失败处理（速查）
 
@@ -663,7 +669,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）或 `EventPayload::Cbor`（`cbor:<hex>`，P15）；插件可修改生效载荷（`event_set_payload`/`event_set_info_message`）并全局取消（`event_cancel`）；插件转发优先级 500（先于默认 1000 内置监听器）；已执行监听器/模块上报不回滚；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
@@ -677,7 +683,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 320 个）
+# 工作区测试（当前 324 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -897,3 +903,11 @@ cargo test -p atlas-cli --test cli
 - 生效：`WasmRuntime` 按插件保存生效配额（`WasmRuntime::effective_config(id)`）；`StoreLimits`、fuel/epoch、回调句柄上限与栈均按生效值执行；`max_instances` 当前宿主上限为 1（单实例/插件）。
 - 超限：内存超限实例化失败/内存增长 trap；fuel/epoch 超限 trap 并记录（事件失败计入连续失败，达阈值自动禁用，重建/禁用按既有失败策略）；句柄不足在回调前拒绝并记录；命令失败不计入自动禁用连续计数。
 - 测试：`p17_features.rs`（3：生效配额与 to_yaml 往返、句柄/fuel trap 记录、超上限与非法 limits 拒绝）；夹具 `p17_limits.wat`/`p17_loop.wat`。
+
+### 11.22 P18 批次新增：签名信任根配置与吊销列表拉取/缓存（FR-PLG-16，向后兼容）
+
+- `config.yml` 新增：`signature_policy`、`trust_file`、`revocation_file`、`trust_cache_ttl_seconds`；CLI 参数 `--signature-policy`/`--trust`/`--revocation`/`--trust-cache-ttl` 覆盖配置；相对路径相对节点目录。
+- URL 来源（`http(s)://`）：经系统 `curl` 拉取（`--fail`、不限制重定向次数 `-L`、超时 5s、≤256 KiB）；缓存到 `<节点>/.atlas/cache/{trust|revocation}-<fnv64>.txt` + `.meta`（拉取时间）；TTL 内直接命中缓存；超过 TTL 重新拉取；拉取/解析失败且有缓存 → 回退旧缓存并告警；无缓存 → 加载失败。
+- 合并：`trust_file` 与 `revocation_file` 合并为一个 `TrustStore`；校验时吊销优先于信任；来源报告含 `File`/`Fetched`/`Cached`/`StaleFallback` 与告警。
+- 缺失项（按需求文档仍待续）：在线证书链、独立时间戳服务、密钥库与轮换（属 FR-XS-24/后续安全增强）。
+- 测试：`signature.rs` 新增 3 个（URL 拉取/缓存/TTL/停服回退、吊销列表缓存回退与无缓存失败、信任+吊销合并）；CLI e2e `run_signature_config_policy_and_trust_file`（`config.yml` 的 `signature_policy`/`trust_file` 生效）。
