@@ -39,6 +39,8 @@ pub struct AuditEntry {
     pub target: String,
     pub result: String,
     pub event_id: String,
+    /// 链路追踪 ID（FR-OPS-08；仅跨服消息/远程动作可能非空；旧条目为空）。
+    pub trace_id: String,
     pub prev_hash: String,
     pub hash: String,
 }
@@ -137,6 +139,7 @@ fn write_anchor(logs_dir: &Path, last_seq: u64, last_hash: &str) -> std::io::Res
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn canonical_fields(
     seq: u64,
     ts: u64,
@@ -147,9 +150,10 @@ fn canonical_fields(
     target: &str,
     result: &str,
     event_id: &str,
+    trace_id: &str,
     prev_hash: &str,
 ) -> String {
-    atlas_plugin::json::to_json(&ConfigValue::Map(vec![
+    let mut entries = vec![
         ("seq".to_owned(), ConfigValue::Int(seq as i64)),
         ("ts".to_owned(), ConfigValue::Int(ts as i64)),
         ("source".to_owned(), ConfigValue::Str(source.to_owned())),
@@ -162,11 +166,16 @@ fn canonical_fields(
         ("target".to_owned(), ConfigValue::Str(target.to_owned())),
         ("result".to_owned(), ConfigValue::Str(result.to_owned())),
         ("event_id".to_owned(), ConfigValue::Str(event_id.to_owned())),
-        (
-            "prev_hash".to_owned(),
-            ConfigValue::Str(prev_hash.to_owned()),
-        ),
-    ]))
+    ];
+    // 仅非空 trace_id 写入（保持与历史审计日志的哈希兼容：旧条目无 trace_id 字段）。
+    if !trace_id.is_empty() {
+        entries.push(("trace_id".to_owned(), ConfigValue::Str(trace_id.to_owned())));
+    }
+    entries.push((
+        "prev_hash".to_owned(),
+        ConfigValue::Str(prev_hash.to_owned()),
+    ));
+    atlas_plugin::json::to_json(&ConfigValue::Map(entries))
 }
 
 fn entry_hash(prev_hash: &str, body: &str) -> String {
@@ -226,6 +235,7 @@ pub fn parse_entry(line: &str) -> Option<AuditEntry> {
         target: str_field("target")?,
         result: str_field("result")?,
         event_id: str_field("event_id")?,
+        trace_id: str_field("trace_id").unwrap_or_default(),
         prev_hash: str_field("prev_hash")?,
         hash: str_field("hash")?,
     })
@@ -333,7 +343,8 @@ impl AuditLog {
         );
     }
 
-    /// 追加一条审计（时间 = 当前 Unix 秒）；失败不阻塞主流程，计数并告警。
+    /// 追加一条审计（时间 = 当前 Unix 秒；无 trace_id）；失败不阻塞主流程，计数并告警。
+    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         source: &str,
@@ -344,7 +355,25 @@ impl AuditLog {
         result: &str,
         event_id: &str,
     ) {
-        self.record_at(
+        self.record_traced(
+            source, actor, principal, action, target, result, event_id, "",
+        );
+    }
+
+    /// 追加一条带链路追踪 ID 的审计（FR-OPS-08）；失败不阻塞主流程。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_traced(
+        &mut self,
+        source: &str,
+        actor: &str,
+        principal: &str,
+        action: &str,
+        target: &str,
+        result: &str,
+        event_id: &str,
+        trace_id: &str,
+    ) {
+        self.record_at_traced(
             unix_now(),
             source,
             actor,
@@ -353,11 +382,12 @@ impl AuditLog {
             target,
             result,
             event_id,
+            trace_id,
         );
     }
 
-    /// 以指定时间追加（测试/回放用）。
-    #[allow(clippy::too_many_arguments)]
+    /// 以指定时间追加（测试/回放用；无 trace_id）。
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn record_at(
         &mut self,
         ts: u64,
@@ -369,8 +399,27 @@ impl AuditLog {
         result: &str,
         event_id: &str,
     ) {
+        self.record_at_traced(
+            ts, source, actor, principal, action, target, result, event_id, "",
+        );
+    }
+
+    /// 以指定时间/Trace ID 追加（测试/回放用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_at_traced(
+        &mut self,
+        ts: u64,
+        source: &str,
+        actor: &str,
+        principal: &str,
+        action: &str,
+        target: &str,
+        result: &str,
+        event_id: &str,
+        trace_id: &str,
+    ) {
         if let Err(error) = self.try_append(
-            ts, source, actor, principal, action, target, result, event_id,
+            ts, source, actor, principal, action, target, result, event_id, trace_id,
         ) {
             self.failures += 1;
             if self.failures == 1 || self.failures % 100 == 0 {
@@ -390,6 +439,7 @@ impl AuditLog {
         target: &str,
         result: &str,
         event_id: &str,
+        trace_id: &str,
     ) -> Result<(), String> {
         std::fs::create_dir_all(&self.logs_dir)
             .map_err(|error| format!("创建 {} 失败：{error}", self.logs_dir.display()))?;
@@ -404,7 +454,8 @@ impl AuditLog {
         let seq = self.next_seq;
         let prev_hash = self.expected_prev.clone();
         let body = canonical_fields(
-            seq, ts, source, actor, principal, action, target, result, event_id, &prev_hash,
+            seq, ts, source, actor, principal, action, target, result, event_id, trace_id,
+            &prev_hash,
         );
         let hash = entry_hash(&prev_hash, &body);
         let line = format!(
@@ -511,6 +562,7 @@ pub fn verify(logs_dir: &Path) -> VerifyReport {
                 &entry.target,
                 &entry.result,
                 &entry.event_id,
+                &entry.trace_id,
                 &entry.prev_hash,
             );
             let expected_hash = entry_hash(&entry.prev_hash, &body);
@@ -567,6 +619,7 @@ pub fn render_export(entries: &[AuditEntry], format: &str) -> Result<String, Str
                     &entry.target,
                     &entry.result,
                     &entry.event_id,
+                    &entry.trace_id,
                     &entry.prev_hash,
                 );
                 out.push_str(&format!(
@@ -579,11 +632,11 @@ pub fn render_export(entries: &[AuditEntry], format: &str) -> Result<String, Str
         }
         "csv" => {
             let mut out = String::from(
-                "seq,ts,source,actor,principal,action,target,result,event_id,prev_hash,hash\n",
+                "seq,ts,source,actor,principal,action,target,result,event_id,trace_id,prev_hash,hash\n",
             );
             for entry in entries {
                 out.push_str(&format!(
-                    "{},{},{},{},{},{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{},{},{},{},{},{}\n",
                     entry.seq,
                     entry.ts,
                     csv_escape(&entry.source),
@@ -593,6 +646,7 @@ pub fn render_export(entries: &[AuditEntry], format: &str) -> Result<String, Str
                     csv_escape(&entry.target),
                     csv_escape(&entry.result),
                     csv_escape(&entry.event_id),
+                    csv_escape(&entry.trace_id),
                     csv_escape(&entry.prev_hash),
                     csv_escape(&entry.hash),
                 ));
@@ -616,18 +670,28 @@ pub fn console_result(messages: &[String]) -> &'static str {
     "ok"
 }
 
-/// 远程动作 → 审计 `(action, target)`。
-pub fn describe_inbound(action: &InboundAction) -> (&'static str, String, String) {
+/// 远程动作 → 审计 `(action, target, event_id, trace_id)`；跨服消息使用载荷中的 trace_id
+/// （缺省回退 event_id），其余远程动作以 event_id 作为 trace_id（模块可据此串到节点侧；FR-OPS-08）。
+pub fn describe_inbound(action: &InboundAction) -> (&'static str, String, String, String) {
     match action {
-        InboundAction::ConsoleCommand { event_id, command } => {
-            ("remote.console.command", command.clone(), event_id.clone())
-        }
-        InboundAction::ServerControl { event_id, action } => {
-            ("remote.server.control", action.clone(), event_id.clone())
-        }
-        InboundAction::Reload { event_id, target } => {
-            ("remote.reload", target.clone(), event_id.clone())
-        }
+        InboundAction::ConsoleCommand { event_id, command } => (
+            "remote.console.command",
+            command.clone(),
+            event_id.clone(),
+            event_id.clone(),
+        ),
+        InboundAction::ServerControl { event_id, action } => (
+            "remote.server.control",
+            action.clone(),
+            event_id.clone(),
+            event_id.clone(),
+        ),
+        InboundAction::Reload { event_id, target } => (
+            "remote.reload",
+            target.clone(),
+            event_id.clone(),
+            event_id.clone(),
+        ),
         InboundAction::Query {
             event_id,
             kind,
@@ -639,10 +703,12 @@ pub fn describe_inbound(action: &InboundAction) -> (&'static str, String, String
                 None => kind.clone(),
             },
             event_id.clone(),
+            event_id.clone(),
         ),
         InboundAction::PermApply { event_id, .. } => (
             "remote.perm.apply",
             "permission payload".to_owned(),
+            event_id.clone(),
             event_id.clone(),
         ),
         InboundAction::PlayerObserve {
@@ -657,12 +723,26 @@ pub fn describe_inbound(action: &InboundAction) -> (&'static str, String, String
                 None => action.clone(),
             },
             event_id.clone(),
+            event_id.clone(),
         ),
-        InboundAction::BridgeMessage { event_id, message } => (
+        InboundAction::BridgeMessage {
+            event_id,
+            message,
+            trace_id,
+        } => (
             "remote.bridge.message",
             message.chars().take(120).collect(),
             event_id.clone(),
+            trace_id.clone().unwrap_or_else(|| event_id.clone()),
         ),
+    }
+}
+
+/// 跨服消息的节点日志行（FR-OPS-08：trace_id 存在时记录同一 ID）。
+pub fn bridge_log_line(message: &str, trace_id: Option<&str>) -> String {
+    match trace_id {
+        Some(trace) if !trace.is_empty() => format!("[bridge] {message} (trace_id={trace})"),
+        _ => format!("[bridge] {message}"),
     }
 }
 
@@ -826,7 +906,7 @@ mod tests {
         let csv = render_export(&entries, "csv").unwrap();
         assert!(
             csv.starts_with(
-                "seq,ts,source,actor,principal,action,target,result,event_id,prev_hash,hash"
+                "seq,ts,source,actor,principal,action,target,result,event_id,trace_id,prev_hash,hash"
             ),
             "{csv}"
         );
@@ -836,12 +916,85 @@ mod tests {
             event_id: "e1".to_owned(),
             target: "config".to_owned(),
         };
-        let (name, target, event_id) = describe_inbound(&action);
+        let (name, target, event_id, trace_id) = describe_inbound(&action);
         assert_eq!(name, "remote.reload");
         assert_eq!(target, "config");
         assert_eq!(event_id, "e1");
+        assert_eq!(trace_id, "e1");
         assert_eq!(console_result(&["[MCDR] 权限不足：x".to_owned()]), "error");
         assert_eq!(console_result(&["[MCDR] ok".to_owned()]), "ok");
+        let _ = std::fs::remove_dir_all(&workdir);
+    }
+
+    #[test]
+    fn trace_id_roundtrip_legacy_compat_and_bridge_log() {
+        let workdir = temp_workdir("trace");
+        let mut log = AuditLog::open(&workdir, &config("audit_retention_days: 30\n"));
+        // 无 trace 条目：与旧格式一致（不写 trace_id 字段），且可校验。
+        log.record_at(
+            300,
+            "console",
+            "console",
+            "console",
+            "console.command",
+            "!!atlas status",
+            "ok",
+            "",
+        );
+        // 带 trace 条目：写入 trace_id 并参与哈希。
+        log.record_at_traced(
+            301,
+            "remote",
+            "module",
+            "atlas:module",
+            "remote.bridge.message",
+            "hello cross-server",
+            "accepted",
+            "ev-bridge-1",
+            "trace-abc-123",
+        );
+        let text = std::fs::read_to_string(workdir.join("logs").join("audit.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines[0].contains("\"trace_id\""), "{}", lines[0]);
+        assert!(
+            lines[1].contains("\"trace_id\":\"trace-abc-123\""),
+            "{}",
+            lines[1]
+        );
+        let report = verify(&workdir.join("logs"));
+        assert!(report.ok, "{report:?}");
+        let (entries, _) = read_entries(&workdir, None, None);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].trace_id, "");
+        assert_eq!(entries[1].trace_id, "trace-abc-123");
+        assert_eq!(entries[1].event_id, "ev-bridge-1");
+        let jsonl = render_export(&entries, "jsonl").unwrap();
+        assert!(jsonl.contains("\"trace_id\":\"trace-abc-123\""), "{jsonl}");
+        let csv = render_export(&entries, "csv").unwrap();
+        assert!(csv.contains("trace-abc-123"), "{csv}");
+        // 跨服消息日志行带同一 trace_id；无 trace 保持原格式。
+        assert_eq!(
+            bridge_log_line("hello cross-server", Some("trace-abc-123")),
+            "[bridge] hello cross-server (trace_id=trace-abc-123)"
+        );
+        assert_eq!(bridge_log_line("hello", None), "[bridge] hello");
+        // 跨服动作描述：trace 优先载荷 trace_id；缺省回退 event_id。
+        let bridge = InboundAction::BridgeMessage {
+            event_id: "ev-1".to_owned(),
+            message: "hi".to_owned(),
+            trace_id: Some("tr-9".to_owned()),
+        };
+        let (action, _, event_id, trace_id) = describe_inbound(&bridge);
+        assert_eq!(action, "remote.bridge.message");
+        assert_eq!(event_id, "ev-1");
+        assert_eq!(trace_id, "tr-9");
+        let bridge_no_trace = InboundAction::BridgeMessage {
+            event_id: "ev-2".to_owned(),
+            message: "hi".to_owned(),
+            trace_id: None,
+        };
+        let (_, _, _, trace_id) = describe_inbound(&bridge_no_trace);
+        assert_eq!(trace_id, "ev-2");
         let _ = std::fs::remove_dir_all(&workdir);
     }
 }

@@ -696,7 +696,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 352 个）
+# 工作区测试（当前 354 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -974,7 +974,7 @@ cargo test -p atlas-cli --test cli
 ### 11.27 P23 批次新增：审计日志（FR-SEC-01，追加写 + 哈希链、可校验/导出）
 
 - 存储：`<node>/logs/audit.log`（JSONL，一行一条）；轮转片段 `logs/audit-<首ts>-<末ts>.log`；锚点 `logs/audit.anchor`（`{"last_seq","last_hash"}`）。
-- 条目字段：`seq`、`ts`（Unix 秒）、`source`（`console`/`remote`）、`actor`（原始操作者）、`principal`（映射后的权限主体）、`action`、`target`、`result`、`event_id`、`prev_hash`、`hash`。
+- 条目字段：`seq`、`ts`（Unix 秒）、`source`（`console`/`remote`）、`actor`（原始操作者）、`principal`（映射后的权限主体）、`action`、`target`、`result`、`event_id`、`trace_id`（可选；仅非空写入以保持历史日志哈希兼容；FR-OPS-08）、`prev_hash`、`hash`。
 - 防篡改：`hash = SHA-256(prev_hash + "\n" + canonical_fields_json)`；`prev_hash` 链式连接上一条（首条为 `0`×64 或锚点 `last_hash`）；`audit verify` 校验哈希、`prev_hash` 连续性、`seq` 连续性；任意字段篡改/删行/断链均报错并退出 1。
 - 记录范围（当前原型）：
   - 控制台输入（`run` 主循环的每一行非空控制台命令，`cmd` 的一次性命令）：`action=console.command`、`actor=console`、`principal=console`、`result` 由输出启发式判断（含失败/错误/未知/权限不足/无法/拒绝/未找到 → `error`，否则 `ok`）；
@@ -1016,3 +1016,12 @@ cargo test -p atlas-cli --test cli
 - `atlas-cli upgrade rollback --dir PATH --backup DIR [--with-plugins]`：按清单原子恢复配置（临时文件 + rename；恢复前校验备份文件齐全）；`--with-plugins` 时先把当前 `plugins/` 重命名为 `plugins.before-rollback.<ts>`（不删除），再复制备份的 `plugins/`；备份未含 plugins 时明确报错。
 - 限制：`upgrade` 不下载/校验新版本二进制、不替换进程、不自动重启；`rollback` 仅恢复备份中的配置/插件，不处理 `.atlas/` 其他状态（outbox/keys 等不备份，避免误覆盖身份）；FR-EVO-04（回滚到 MCDR 2.16.x 的完整兼容清单）仍为独立项。
 - 测试：`upgrade.rs` 单元（3：自检等级/未来版本与协议不兼容、备份回滚含插件与清单校验、计划步骤与清理清单）；CLI e2e `upgrade_check_backup_plan_and_rollback`。
+
+### 11.30 P26 批次新增：链路追踪标识（FR-OPS-08，跨服消息 trace ID）
+
+- **跨服消息携带 trace ID**：模块下发 `event.bridge@v1` 载荷可带可选 `trace_id`（字符串；仅 `[A-Za-z0-9_.:-]`、1–64 字节；空/非法 → 忽略并告警，不影响消息投递）；缺省时节点以该事件的下行 `event_id` 作为追踪 ID。
+- **节点日志**：跨服消息写入 `logs/MCDR.log` 的行形如 `[bridge] <message> (trace_id=<id>)`（无 trace 时保持 `[bridge] <message>`）；控制台不打印该行（与既有行为一致）。
+- **审计**：审计条目新增 `trace_id`（仅非空时写入规范字段，**与历史审计日志哈希兼容**；旧条目解析为 `""`）；远程动作 `trace_id`：跨服消息取载荷 `trace_id`（缺省 `event_id`），其余远程动作取 `event_id`（模块侧可用下行事件 ID 串到节点侧）；控制台命令 `trace_id` 为空；CSV 导出新增 `trace_id` 列；`audit verify` 校验范围包含 `trace_id`（篡改会使哈希不匹配）。
+- **模块侧 → 节点侧串联**：模块按自己的 trace ID（或下行 `event_id`）下发 `event.bridge@v1`；节点日志与 `logs/audit.log` 中记录同一 `trace_id`，可用 `atlas-cli audit export --format csv`/`tail` 与节点日志对应排查；`node.result@v1` 仍按 `related_event_id` 回关联。
+- 边界：`trace_id` 仅用于节点日志/审计；本地事件 `atlas.bridge_message` 的事件载荷仍为文本消息（插件暂不能通过 `event_field` 读取 trace；如需可在后续版本加入字段）；出站跨服事件（节点→模块）沿用 `event_id`/`related_event_id` 关联。
+- 测试：`audit.rs` 单元（新增 trace 往返/旧格式无 `trace_id` 哈希兼容/桥接日志行/`describe_inbound` 4 元组）；`link.rs` 单元 `normalize_trace_id_accepts_safe_ids_only`；既有 `audit` CLI e2e 同步更新 CSV 表头断言。

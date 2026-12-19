@@ -6053,7 +6053,7 @@ fn run_audit_log_verify_export_and_tamper() {
     let csv = fs::read_to_string(&csv_path).unwrap();
     assert!(
         csv.starts_with(
-            "seq,ts,source,actor,principal,action,target,result,event_id,prev_hash,hash"
+            "seq,ts,source,actor,principal,action,target,result,event_id,trace_id,prev_hash,hash"
         ),
         "{csv}"
     );

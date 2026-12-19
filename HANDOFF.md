@@ -8,9 +8,10 @@
 - 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P15 批次 + **P16 系统信息（`sysinfo`）**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **352 通过 / 0 失败**（core 90、link 67、plugin 102、plugin-sdk 2、cli 91 = 32 单元 + 59 集成）。
+- 测试：`cargo test --workspace` → **354 通过 / 0 失败**（core 90、link 67、plugin 102、plugin-sdk 2、cli 93 = 34 单元 + 59 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P26 链路追踪标识（FR-OPS-08）**（USAGE §11.30）：`event.bridge@v1` 可选 `trace_id`（`[A-Za-z0-9_.:-]`、≤64；无效忽略并告警）；节点日志 `[bridge] <msg> (trace_id=<id>)`（缺省 `event_id`）；审计条目可选 `trace_id`（非空才写入，历史哈希兼容；CSV 新列；`audit verify` 覆盖）；远程动作 trace=跨服载荷 trace/其余 `event_id`；`link::normalize_trace_id`；测试 `audit` 单元 +1、`link` 单元 +1。
 - **P25 升级路径与升级前自检（FR-EVO-01）**（USAGE §11.29）：`atlas-cli upgrade check|plan|backup|rollback`（不自动升级/替换进程）；check 覆盖配置 schema/插件兼容性（复用 FR-EVO-03）/协议版本（1.0，`--target-protocol`）/布局；block→退出 1，`--strict` 下 warn→1；plan 输出步骤、回滚与清理清单；backup/rollback 支持 `--with-plugins` 与 `backup.json`（配置原子恢复；插件先保留 `plugins.before-rollback.<ts>`）；测试 `upgrade.rs` 单元（3）、CLI e2e `upgrade_check_backup_plan_and_rollback`。
 - **P24 配置 schema 版本与迁移（FR-EVO-02）**（USAGE §11.28）：`config.yml`/`.atlas/node.yml` 顶层 `schema_version`（当前 1；缺失=0）；`NodeRuntime::load` 自动迁移（v0→v1），迁移前备份 `<file>.bak.<ts>` + 临时文件原子替换；失败保留原文件并清理；高于当前版本拒绝；新增 `atlas-cli migrate config [--dir] [--dry-run]`；`init` 模板与示例配置含 `schema_version: 1`；测试 `migration.rs` 单元（3）、CLI e2e `migrate_config_legacy_dry_run_apply_and_auto_on_run`。
 - **P23 审计日志（FR-SEC-01）**（USAGE §3.1 / §11.27）：`logs/audit.log` JSONL + SHA-256 哈希链；字段 ts/source/actor/principal/action/target/result/event_id/seq/prev_hash/hash；`run` 审计控制台命令与远程动作（受理 accepted；actor=module、principal=atlas:module）、`cmd` 审计一次性命令；写入失败仅告警不阻塞；轮转（`audit_max_file_bytes`）+ 保留期（`audit_retention_days`）+ 锚点；`atlas-cli audit tail|verify|export`；测试 `audit.rs` 单元（3）、CLI e2e `run_audit_log_verify_export_and_tamper`。
@@ -59,7 +60,7 @@ docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atl
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 352 通过
+cargo test --workspace                      # 当前 354 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -101,7 +102,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 352，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 354，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -137,7 +138,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 6. 已知缺口 / 下一步优先级
 
 > P0 批次（时钟/server_write/permission_set/一次性定时任务/动态补全/事件取消与裁决/配置 JSON/失败持久化）已落地；以下为剩余项按优先级：
-0. **FR-PLG-15 manifest 配额**：已落地（P17）；**FR-PLG-16 签名信任根/吊销拉取缓存**：已落地（P18，见 USAGE §11.22 / PLUGIN_DEV §10.3）；**FR-CAP-03 磁盘配额与清理**：已落地（P19，见 USAGE §11.23 / PLUGIN_DEV §13）；**FR-EVO-03 迁移预检**：已落地（P20，见 USAGE §11.24 / PLUGIN_DEV §13）；**FR-XS-14 节点调试口**：已落地（P21，见 USAGE §11.25）；**FR-OPS-06 指标导出**：已落地（P22，见 USAGE §11.26）；**FR-SEC-01 审计日志**：已落地（P23，见 USAGE §11.27）；**FR-EVO-02 配置 schema 迁移**：已落地（P24，见 USAGE §11.28）；**FR-EVO-01 升级路径与自检**：已落地（P25，见 USAGE §11.29）。
+0. **FR-PLG-15 manifest 配额**：已落地（P17）；**FR-PLG-16 签名信任根/吊销拉取缓存**：已落地（P18，见 USAGE §11.22 / PLUGIN_DEV §10.3）；**FR-CAP-03 磁盘配额与清理**：已落地（P19，见 USAGE §11.23 / PLUGIN_DEV §13）；**FR-EVO-03 迁移预检**：已落地（P20，见 USAGE §11.24 / PLUGIN_DEV §13）；**FR-XS-14 节点调试口**：已落地（P21，见 USAGE §11.25）；**FR-OPS-06 指标导出**：已落地（P22，见 USAGE §11.26）；**FR-SEC-01 审计日志**：已落地（P23，见 USAGE §11.27）；**FR-EVO-02 配置 schema 迁移**：已落地（P24，见 USAGE §11.28）；**FR-EVO-01 升级路径与自检**：已落地（P25，见 USAGE §11.29）；**FR-OPS-08 链路追踪标识**：已落地（P26，见 USAGE §11.30）。
 1. **异步事件监听器（FR-EVT-06）**：当前插件回调同步；后台 HTTP 仅 `http_request_async` 专用；通用异步监听器未实现。
 2. **玩家能力**：玩家观察（FR-EVT-07）已实现（在线列表/UUID/`player_info`）与权限查询（`permission_level`）；按需求文档不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 3. **模块侧能力/系统信息**：按架构 §4/§7，系统信息与文件管理由模块经主机通道/SSH 完成；节点宿主提供 `atlas.sysinfo` 仅供插件读取宿主视角（P16）。
@@ -169,6 +170,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P26 追踪标识易错点：
+  - `trace_id` 仅在 `event.bridge@v1` 载荷；`link::normalize_trace_id` 只允许 `[A-Za-z0-9_.:-]`、1–64 字节；非法忽略并告警；缺省用下行 `event_id`。
+  - 审计 `trace_id` 仅非空写入规范字段 → 历史审计日志（无 trace_id）仍可 verify；CSV 表头新增 `trace_id`（位置在 event_id 与 prev_hash 之间）；`audit tail` 显示 trace_id。
+  - 远程动作 trace：跨服消息取载荷 trace（缺省 event_id），其余远程动作取 event_id；控制台命令 trace 为空；`atlas.bridge_message` 插件载荷仍为消息文本，不含 trace。
+  - 节点日志 `[bridge] ... (trace_id=...)` 写入 `logs/MCDR.log`；控制台不打印该行（原有行为）。
 - P25 升级工具易错点：
   - `upgrade` 不自动升级/替换进程、不自动重启；仅自检/计划/备份/回滚。
   - `check` 的 block：配置未来版本/解析失败、缺 config.yml/permission.yml、插件 high 风险、目标协议主版本不符；warn：待迁移配置、插件仅 medium、目标协议次版本差异；`--strict` 将 warn 视作失败。
@@ -288,18 +294,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（352）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（354）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 352 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 354 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
-## 10. 最近一次大改（P25/P24/P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+## 10. 最近一次大改（P26/P25/P24/P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+
+**P26 链路追踪标识（FR-OPS-08，本轮）**：`event.bridge@v1` 可选 `trace_id`；节点日志 `[bridge] ... (trace_id=...)`；审计条目可选 `trace_id`（历史哈希兼容；CSV 新列）；远程动作 trace=载荷 trace/event_id；测试 +2（cli 93 = 34 单元 + 59 集成；合计 354）；文档更新 README/USAGE §11.27/§11.30/PLUGIN_DEV §13/HANDOFF。
 
 **P25 升级路径与升级前自检（FR-EVO-01，本轮）**：`upgrade check|plan|backup|rollback`（不自动升级进程）；自检配置 schema/插件/协议/布局；备份配置（可选 plugins）与 `backup.json`；原子回滚配置、插件保留旧目录；计划含回滚与清理清单；测试 +4（cli 91 = 32 单元 + 59 集成；合计 352）；文档更新 README/USAGE §11.29/PLUGIN_DEV §13/HANDOFF。
 
@@ -543,4 +551,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `check`：config schema（待迁移 warn/未来 block）、plugins（复用 migrate scan；high block/medium warn）、protocol（1.0/v1；`--target-protocol`）、布局；block→1，`--strict` 下 warn→1。
 - `plan`：脚本化步骤、回滚步骤、迁移期文件清理清单；`backup`：配置（可选 plugins）+ `backup.json`；`rollback`：原子恢复配置（可选恢复 plugins，先保留 `plugins.before-rollback.<ts>`）。
 - 测试：当前 352（core 90、link 67、plugin 102、sdk 2、cli 91 = 32 单元 + 59 集成）；新增 `upgrade.rs` 单元（3）、CLI e2e `upgrade_check_backup_plan_and_rollback`。
+- 仍未做（按需求文档）：见 HANDOFF §6 与 README/PLUGIN_DEV 的剩余列表。
+
+---
+
+## 附：P26 批次变更（2026-12-19 追加）
+
+- FR-OPS-08：`event.bridge@v1` 载荷可选 `trace_id`（`[A-Za-z0-9_.:-]`、1–64 字节；非法忽略并告警）；跨服消息节点日志 `[bridge] <message> (trace_id=<id>)`（缺省 `event_id`）。
+- 审计条目新增可选 `trace_id`（仅非空写入规范字段，历史日志哈希兼容；CSV 新列 `trace_id`；`audit verify` 覆盖）；远程动作 trace：跨服取载荷 trace（缺省 event_id），其余取 event_id；`audit export/tail` 显示。
+- 测试：当前 354（core 90、link 67、plugin 102、sdk 2、cli 93 = 34 单元 + 59 集成）；新增 `audit` trace 单元（1）、`link` normalize 单元（1）；更新 audit CLI e2e CSV 表头。
 - 仍未做（按需求文档）：见 HANDOFF §6 与 README/PLUGIN_DEV 的剩余列表。

@@ -809,8 +809,9 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         if let Some(handle) = link_handle.as_ref() {
             while let Some(action) = handle.try_recv_action() {
                 let ts_event = (now / 1000) as i64;
-                let (audit_action, audit_target, audit_event_id) = audit::describe_inbound(&action);
-                audit_log.record(
+                let (audit_action, audit_target, audit_event_id, audit_trace_id) =
+                    audit::describe_inbound(&action);
+                audit_log.record_traced(
                     "remote",
                     "module",
                     "atlas:module",
@@ -818,6 +819,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                     &audit_target,
                     "accepted",
                     &audit_event_id,
+                    &audit_trace_id,
                 );
                 match action {
                     InboundAction::ConsoleCommand { event_id, command } => {
@@ -1022,13 +1024,20 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                         );
                         handle.report_query_answer(answer);
                     }
-                    InboundAction::BridgeMessage { event_id, message } => {
+                    InboundAction::BridgeMessage {
+                        event_id,
+                        message,
+                        trace_id,
+                    } => {
                         // 跨服消息 → 本地事件（`atlas.bridge_message`，载荷 `text:<message>`），
-                        // 经事件总线分发给本地插件与 CLI 打印（FR-EVT-05 / event.bridge@1 原型）。
+                        // 经事件总线分发给本地插件与 CLI 打印（FR-EVT-05 / event.bridge@1 原型）；
+                        // FR-OPS-08：trace_id（缺省 event_id）写入节点日志与审计（审计已在受理处记录）。
                         let event =
                             Event::new(events::BRIDGE_MESSAGE, EventPayload::Text(message.clone()));
                         let _ = controller.runtime_mut().bus.dispatch(&event);
-                        node_log.write_line(ts_event, &format!("[bridge] {message}"));
+                        let trace = trace_id.as_deref().unwrap_or(event_id.as_str());
+                        let line = audit::bridge_log_line(&message, Some(trace));
+                        node_log.write_line(ts_event, &line);
                         let _ = event_id;
                     }
                     InboundAction::PermApply { event_id, payload } => {

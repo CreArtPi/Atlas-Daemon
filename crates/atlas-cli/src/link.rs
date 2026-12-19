@@ -202,8 +202,13 @@ pub enum InboundAction {
         player: Option<String>,
         uuid: Option<String>,
     },
-    /// `event.bridge@v1`：跨服消息桥接（转为本地事件 `atlas.bridge_message` 供本地插件监听）。
-    BridgeMessage { event_id: String, message: String },
+    /// `event.bridge@v1`：跨服消息桥接（转为本地事件 `atlas.bridge_message` 供本地插件监听）；
+    /// 可选 `trace_id`（模块侧链路追踪标识，写入节点日志与审计）。
+    BridgeMessage {
+        event_id: String,
+        message: String,
+        trace_id: Option<String>,
+    },
 }
 
 /// 动作执行结果（主循环 → 链路线程 → `node.result@v1`）。
@@ -566,6 +571,21 @@ impl Drop for LinkHandle {
     }
 }
 
+/// 归一化链路追踪 ID（FR-OPS-08）：仅允许 `[A-Za-z0-9_.:-]`、1–64 字节；无效返回 `None`。
+pub(crate) fn normalize_trace_id(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    if !raw
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
 /// 启动链路线程，返回裁决桥接器与句柄。
 pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
     let (tx, rx) = mpsc::channel::<GateAsk>();
@@ -861,9 +881,28 @@ fn run_link_thread(
                         );
                         None
                     } else {
+                        let raw_trace = envelope
+                            .payload
+                            .get("trace_id")
+                            .and_then(Cbor::as_text)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty());
+                        let trace_id = match raw_trace {
+                            Some(raw) => match normalize_trace_id(Some(raw)) {
+                                Some(trace) => Some(trace),
+                                None => {
+                                    eprintln!(
+                                        "[link] event.bridge@v1 trace_id 无效（仅允许 [A-Za-z0-9_.:-]、1–64 字节），已忽略 trace_id（event {event_id}）"
+                                    );
+                                    None
+                                }
+                            },
+                            None => None,
+                        };
                         Some(InboundAction::BridgeMessage {
                             event_id: event_id.clone(),
                             message: message.to_owned(),
+                            trace_id,
                         })
                     }
                 }
@@ -1919,5 +1958,22 @@ mod tests {
         assert_eq!(payload.get("log_dropped").and_then(Cbor::as_u64), Some(7));
         assert_eq!(payload.get("log_filtered").and_then(Cbor::as_u64), Some(2));
         assert_eq!(payload.get("log_errors").and_then(Cbor::as_u64), Some(1));
+    }
+
+    #[test]
+    fn normalize_trace_id_accepts_safe_ids_only() {
+        assert_eq!(
+            normalize_trace_id(Some("  trace-abc_1:x.y  ")),
+            Some("trace-abc_1:x.y".to_owned())
+        );
+        assert_eq!(normalize_trace_id(None), None);
+        assert_eq!(normalize_trace_id(Some("  ")), None);
+        assert_eq!(normalize_trace_id(Some("has space")), None);
+        assert_eq!(normalize_trace_id(Some("bad;id")), None);
+        assert_eq!(normalize_trace_id(Some(&"a".repeat(65))), None);
+        assert_eq!(
+            normalize_trace_id(Some(&"a".repeat(64))),
+            Some("a".repeat(64))
+        );
     }
 }
