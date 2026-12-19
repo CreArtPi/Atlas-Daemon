@@ -1053,7 +1053,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 - **磁盘配额与清理（FR-CAP-03）**：单插件数据目录 `data/<id>/` 受 `config.yml` 的 `plugin_data_quota_mb`（默认 16）限制，`file_write`/`store_set_json` 超限返回 `-5`；不自动删除插件数据（孤目录需显式 `atlas-cli storage prune --data-orphans`）；`.atlas/cache/` 受 `cache_quota_mb`/`cache_max_age_seconds` 清理（先年龄、后 mtime 最旧优先）；`atlas-cli storage stats` 可查看占用与配额；`repo/` 预留仓库元数据缓存并纳入同一配额。
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
 - **迁移预检（FR-EVO-03）**：`atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` 静态扫描插件目录（不加载插件/不启动服务端），报告未映射 host API、缺失依赖、旧 ABI、未签名与 Python 插件风险等级；发布前可作检查清单补充（不替代测试节点验证）。
-- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
+- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
 
 ---
 

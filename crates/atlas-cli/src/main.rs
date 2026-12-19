@@ -40,6 +40,7 @@
 //!
 //! 待实现：`preference` 子命令、配置对象/数组值 host API、模块其他下发动作（server/reload/query 等）。
 
+mod debug_http;
 mod link;
 mod log_report;
 mod migrate;
@@ -472,6 +473,29 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
     let mut cached_player_uuids: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     let mut last_usercache_refresh: Option<std::time::Instant> = None;
+    // 调试口（FR-XS-14）：默认关闭；显式配置并鉴权后仅绑定回环地址。
+    let debug_state = Arc::new(Mutex::new(debug_http::DebugState {
+        started_at_unix: unix_now(),
+        node_pid: std::process::id(),
+        version: ATLAS_VERSION.to_owned(),
+        ..debug_http::DebugState::default()
+    }));
+    let (debug_state, _debug_http) =
+        match debug_http::start_from_config(&controller.runtime().config, Arc::clone(&debug_state))
+        {
+            Ok(Some(handle)) => {
+                println!(
+                    "[MCDR] 调试口：http://{}（仅回环；需 Authorization: Bearer token）",
+                    handle.addr()
+                );
+                (Some(debug_state), Some(handle))
+            }
+            Ok(None) => (None, None),
+            Err(error) => {
+                eprintln!("atlas-cli run: {error}");
+                return 1;
+            }
+        };
     loop {
         let now = now_ms();
         if last_usercache_refresh
@@ -515,6 +539,39 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                 guard.plugins_loaded = plugins_loaded;
                 guard.plugins_installed = plugins_installed;
                 guard.version = ATLAS_VERSION.to_owned();
+            }
+        }
+        if let Some(shared) = &debug_state {
+            let (loaded, installed) = plugin_observer.with_host(|host| host.counts());
+            let loaded_ids = plugin_observer.with_host(|host| {
+                host.loaded_ids()
+                    .iter()
+                    .map(|id| (*id).to_owned())
+                    .collect::<Vec<String>>()
+            });
+            let failures = plugin_observer.with_host(|host| {
+                host.failures()
+                    .iter()
+                    .rev()
+                    .take(20)
+                    .map(|failure| debug_http::DebugFailure {
+                        plugin_id: failure.plugin_id.clone(),
+                        stage: failure.stage.to_owned(),
+                        message: failure.message.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if let Ok(mut guard) = shared.lock() {
+                guard.node_pid = std::process::id();
+                guard.server_running = controller.is_running();
+                guard.server_pid = controller.server_pid();
+                guard.players_online = controller.runtime().online_player_count();
+                guard.plugins_loaded = loaded;
+                guard.plugins_installed = installed;
+                guard.loaded_plugins = loaded_ids;
+                guard.failures = failures;
+                guard.version = ATLAS_VERSION.to_owned();
+                guard.last_tick_ms = now;
             }
         }
         let mut messages = controller.tick(gate.as_mut(), now);

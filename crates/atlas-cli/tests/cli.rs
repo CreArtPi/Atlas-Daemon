@@ -5698,3 +5698,110 @@ fn migrate_scan_report_strict_and_output_file() {
     assert_eq!(bad.status.code(), Some(2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_debug_http_loopback_auth_and_status() {
+    // 选一个临时回环端口（先绑定再释放；仅测试用）。
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dir = temp_dir("p21-debug-http");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "good",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &wat::parse_str(
+            "(module (memory (export \"memory\") 1) (func (export \"atlas_on_event\") (param i64 i64) (result i32) i32.const 0))",
+        )
+        .unwrap(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\ndebug_http_enabled: true\ndebug_http_bind: 127.0.0.1:{port}\ndebug_http_token: test-token\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+
+    let addr = format!("127.0.0.1:{port}");
+    // 无 token → 401；错误 token → 401。
+    let (status, _body) = debug_http_request(&addr, "GET", "/status", None);
+    assert_eq!(status, 401);
+    let (status, _body) = debug_http_request(&addr, "GET", "/status", Some("wrong"));
+    assert_eq!(status, 401);
+    // 正确 token → /status 含实时快照（服务端运行 + 插件已加载）；/plugins 含插件 ID。
+    let (status, body) = debug_http_request(&addr, "GET", "/status", Some("test-token"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"running\":true"), "{body}");
+    assert!(body.contains("\"loaded\":1"), "{body}");
+    assert!(body.contains("\"version\":"), "{body}");
+    let (status, body) = debug_http_request(&addr, "GET", "/plugins", Some("test-token"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"good\""), "{body}");
+    let (status, body) = debug_http_request(&addr, "GET", "/health", Some("test-token"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"status\":\"ok\""), "{body}");
+    // 只读：POST → 405；未知路径 → 404。
+    let (status, _) = debug_http_request(&addr, "POST", "/status", Some("test-token"));
+    assert_eq!(status, 405);
+    let (status, _) = debug_http_request(&addr, "GET", "/nope", Some("test-token"));
+    assert_eq!(status, 404);
+
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains(&format!("[MCDR] 调试口：http://127.0.0.1:{port}")),
+        "stdout={stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn debug_http_request(addr: &str, method: &str, path: &str, token: Option<&str>) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect debug http");
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
