@@ -1052,6 +1052,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 - **Python 插件**：不支持（`atlas-python-compat` 骨架）。
 - **磁盘配额与清理（FR-CAP-03）**：单插件数据目录 `data/<id>/` 受 `config.yml` 的 `plugin_data_quota_mb`（默认 16）限制，`file_write`/`store_set_json` 超限返回 `-5`；不自动删除插件数据（孤目录需显式 `atlas-cli storage prune --data-orphans`）；`.atlas/cache/` 受 `cache_quota_mb`/`cache_max_age_seconds` 清理（先年龄、后 mtime 最旧优先）；`atlas-cli storage stats` 可查看占用与配额；`repo/` 预留仓库元数据缓存并纳入同一配额。
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
+- **升级路径（FR-EVO-01）**：`atlas-cli upgrade check|plan|backup|rollback` 提供升级前自检（配置 schema/插件兼容性/协议版本）、可脚本化流程与失败回滚；不自动升级进程；发布新版本插件前可先用 `upgrade check` 与 `migrate scan` 验证兼容性。
 - **审计日志（FR-SEC-01）**：节点在 `logs/audit.log` 记录控制台命令与模块下发远程动作（JSONL + SHA-256 哈希链；`atlas-cli audit verify|export|tail`）；插件权限违规/失败当前记入失败记录与指标，尚未写入审计。
 - **指标导出（FR-OPS-06）**：`run` 可选启用 Prometheus `GET /metrics`（`metrics_enabled`/`metrics_bind`/`metrics_token`），包含插件回调耗时、trap/重建/失败计数；与日志上报独立；默认关闭。
 - **迁移预检（FR-EVO-03）**：`atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` 静态扫描插件目录（不加载插件/不启动服务端），报告未映射 host API、缺失依赖、旧 ABI、未签名与 Python 插件风险等级；发布前可作检查清单补充（不替代测试节点验证）。

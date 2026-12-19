@@ -50,6 +50,7 @@ mod node_log;
 mod player_observe;
 mod signal;
 mod storage;
+mod upgrade;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -82,7 +83,7 @@ use crate::player_observe::{find_by_name, find_by_uuid, read_usercache};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  atlas-cli migrate config [--dir PATH] [--dry-run]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli --version"
+        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  atlas-cli migrate config [--dir PATH] [--dry-run]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli upgrade check|plan|backup|rollback [--dir PATH] [--output DIR] [--backup DIR] [--with-plugins] [--target-protocol MAJOR.MINOR] [--strict]\n  atlas-cli --version"
     );
     std::process::exit(2);
 }
@@ -199,6 +200,7 @@ fn main() {
         Some("storage") => cmd_storage(&args),
         Some("migrate") => cmd_migrate(&args),
         Some("audit") => cmd_audit(&args),
+        Some("upgrade") => cmd_upgrade(&args),
         _ => usage(),
     };
     std::process::exit(code);
@@ -2092,6 +2094,107 @@ fn cmd_migrate(args: &[String]) -> i32 {
 
 /// `atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]`
 /// （FR-SEC-01：哈希链审计日志的查看/校验/导出；只读，不修改日志）。
+
+/// `atlas-cli upgrade check|plan|backup|rollback`（FR-EVO-01：升级前自检、可脚本化流程与失败回滚；
+/// 不自动升级/替换 `atlas-cli` 进程）。
+fn cmd_upgrade(args: &[String]) -> i32 {
+    let sub = args.get(1).map(String::as_str).unwrap_or("check");
+    let workdir = std::path::PathBuf::from(dir_arg(args));
+    let config = std::fs::read_to_string(workdir.join("config.yml"))
+        .ok()
+        .and_then(|text| atlas_core::config::Config::parse(&text).ok())
+        .unwrap_or_default();
+    match sub {
+        "check" => {
+            let target = match flag_arg(args, "--target-protocol") {
+                Some(text) => {
+                    match atlas_link::handshake::ProtocolVersion::parse(&text) {
+                        Some(version) => Some(version),
+                        None => {
+                            eprintln!("atlas-cli upgrade check: 无效的 --target-protocol `{text}`（例：1.0）");
+                            return 2;
+                        }
+                    }
+                }
+                None => None,
+            };
+            let strict = args.iter().any(|arg| arg == "--strict");
+            let report = upgrade::check(&workdir, &config, target);
+            print!("{}", upgrade::render_check(&report));
+            if report.passed(strict) {
+                0
+            } else {
+                if report.blocks() == 0 {
+                    eprintln!("atlas-cli upgrade check: --strict：存在 warn 项，自检未通过");
+                } else {
+                    eprintln!("atlas-cli upgrade check: 存在阻塞项，自检未通过");
+                }
+                1
+            }
+        }
+        "plan" => {
+            print!("{}", upgrade::plan(&workdir));
+            0
+        }
+        "backup" => {
+            let Some(output) = flag_arg(args, "--output") else {
+                eprintln!("atlas-cli upgrade backup: 缺少 --output DIR");
+                return 2;
+            };
+            let with_plugins = args.iter().any(|arg| arg == "--with-plugins");
+            match upgrade::backup(
+                &workdir,
+                std::path::Path::new(&output),
+                with_plugins,
+                ATLAS_VERSION,
+            ) {
+                Ok(manifest) => {
+                    println!(
+                        "backup: {}（{} 项：{}；atlas {}{}）",
+                        output,
+                        manifest.files.len(),
+                        manifest.files.join(", "),
+                        manifest.atlas_version,
+                        if manifest.with_plugins {
+                            "；含 plugins"
+                        } else {
+                            ""
+                        }
+                    );
+                    0
+                }
+                Err(error) => {
+                    eprintln!("atlas-cli upgrade backup: {error}");
+                    1
+                }
+            }
+        }
+        "rollback" => {
+            let Some(backup) = flag_arg(args, "--backup") else {
+                eprintln!("atlas-cli upgrade rollback: 缺少 --backup DIR");
+                return 2;
+            };
+            let with_plugins = args.iter().any(|arg| arg == "--with-plugins");
+            match upgrade::rollback(&workdir, std::path::Path::new(&backup), with_plugins) {
+                Ok(restored) => {
+                    println!("rollback: 已恢复 {}", restored.join(", "));
+                    0
+                }
+                Err(error) => {
+                    eprintln!("atlas-cli upgrade rollback: {error}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!(
+                "atlas-cli upgrade: 未知子命令 `{other}`（用法：check|plan|backup|rollback）"
+            );
+            2
+        }
+    }
+}
+
 fn cmd_audit(args: &[String]) -> i32 {
     let sub = args.get(1).map(String::as_str).unwrap_or("tail");
     let workdir = std::path::PathBuf::from(dir_arg(args));

@@ -696,7 +696,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 348 个）
+# 工作区测试（当前 352 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1001,3 +1001,18 @@ cargo test -p atlas-cli --test cli
 - 新增核心模块 `atlas_core::migration`（`CURRENT_CONFIG_SCHEMA`、`migrate_config_file`、`migrate_node_files`、`inspect_node_files`、可注入迁移链与失败步骤的 `migrate_config_file_with`）；后续新版本在 `default_migrations()` 追加 `from→to` 步骤即可。
 - 备份不自动清理（保留用于回滚/审计）；`permission.yml` 不在本迁移范围（MCDR 兼容格式保持原位）。
 - 测试：`migration.rs` 单元（3：旧配置迁移+备份+保留键+二次 no-op、未来版本拒绝且不改文件、失败迁移保留原文件并清理备份/临时文件）；CLI e2e `migrate_config_legacy_dry_run_apply_and_auto_on_run`（dry-run 不改文件 → 应用 + 备份 → 再次 dry-run 无需迁移 → 未来版本拒绝 → `run` 自动迁移旧配置）。
+
+### 11.29 P25 批次新增：升级路径与升级前自检（FR-EVO-01，不自动升级进程）
+
+- 原则：`atlas-cli` **不自动升级/替换自身进程**，也不自动重启节点；`upgrade` 只提供脚本化自检、备份、流程说明与回滚。
+- `atlas-cli upgrade check [--dir PATH] [--target-protocol MAJOR.MINOR] [--strict]`：
+  - `config_schema`：`config.yml`/`.atlas/node.yml` 待迁移 → `warn`（首次加载自动迁移并备份）；解析失败/未来版本 → `block`；
+  - `plugins`：复用 FR-EVO-03 静态扫描；存在 high 风险 → `block`（列出插件）；仅 medium → `warn`；否则 `ok`；
+  - `protocol`：当前节点协议 `1.0`（支持列表来自 `atlas-link::handshake::SUPPORTED_VERSIONS`）/ 帧版本 `v1`；`--target-protocol` 主版本不符或不在支持列表 → `block`，仅次版本差异 → `warn`；
+  - `node_layout`：缺少 `config.yml` / `permission.yml` → `block`；
+  - 退出码：存在 `block` → 1；`--strict` 时存在 `warn` 也 → 1；否则 0。
+- `atlas-cli upgrade plan [--dir PATH]`：打印升级步骤（备份 → 自检 → 停节点 → 人工/脚本替换可执行文件 → 启动 → 升级后验证）、回滚步骤与**迁移期产生文件清理清单**（`config.yml.bak.*`/`node.yml.bak.*`、`plugins.before-rollback.*`、`.atlas/cache/*`、审计日志保留建议等）。
+- `atlas-cli upgrade backup --dir PATH --output DIR [--with-plugins]`：备份 `config.yml`、`permission.yml`、`.atlas/node.yml`（存在才备份；可选 `plugins/`）并写 `backup.json`（`created_at`/`atlas_version`/`source_workdir`/`files`/`with_plugins`）；目标目录必须不存在或为空。
+- `atlas-cli upgrade rollback --dir PATH --backup DIR [--with-plugins]`：按清单原子恢复配置（临时文件 + rename；恢复前校验备份文件齐全）；`--with-plugins` 时先把当前 `plugins/` 重命名为 `plugins.before-rollback.<ts>`（不删除），再复制备份的 `plugins/`；备份未含 plugins 时明确报错。
+- 限制：`upgrade` 不下载/校验新版本二进制、不替换进程、不自动重启；`rollback` 仅恢复备份中的配置/插件，不处理 `.atlas/` 其他状态（outbox/keys 等不备份，避免误覆盖身份）；FR-EVO-04（回滚到 MCDR 2.16.x 的完整兼容清单）仍为独立项。
+- 测试：`upgrade.rs` 单元（3：自检等级/未来版本与协议不兼容、备份回滚含插件与清单校验、计划步骤与清理清单）；CLI e2e `upgrade_check_backup_plan_and_rollback`。

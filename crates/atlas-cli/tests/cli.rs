@@ -6198,3 +6198,171 @@ fn migrate_config_legacy_dry_run_apply_and_auto_on_run() {
     assert!(after_run.contains("schema_version: 1"), "{after_run}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn upgrade_check_backup_plan_and_rollback() {
+    let dir = temp_dir("p25-upgrade");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let server_command = write_fake_server(&dir);
+    let legacy_config = format!(
+        "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nplugin_directories:\n  - plugins\n"
+    );
+    fs::write(dir.join("config.yml"), &legacy_config).unwrap();
+    write_dev_plugin_with_permissions(
+        &dir,
+        "good",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &wat::parse_str(
+            "(module (memory (export \"memory\") 1) (func (export \"atlas_on_event\") (param i64 i64) (result i32) i32.const 0))",
+        )
+        .unwrap(),
+    );
+
+    // check：旧 schema 待迁移（warn）+ 未签名插件（warn）→ 无 block，默认退出 0；--strict 退出 1。
+    let check = Command::new(bin())
+        .args(["upgrade", "check", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "out={check_out}\nerr={}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(check_out.contains("Atlas 升级前自检报告"), "{check_out}");
+    assert!(check_out.contains("[warn] config_schema"), "{check_out}");
+    assert!(check_out.contains("[ok] protocol"), "{check_out}");
+    let strict = Command::new(bin())
+        .args(["upgrade", "check", "--dir"])
+        .arg(&dir)
+        .args(["--strict"])
+        .output()
+        .unwrap();
+    assert_eq!(strict.status.code(), Some(1));
+    // 目标协议不兼容 → block。
+    let bad_proto = Command::new(bin())
+        .args(["upgrade", "check", "--dir"])
+        .arg(&dir)
+        .args(["--target-protocol", "2.0"])
+        .output()
+        .unwrap();
+    let bad_proto_out = String::from_utf8_lossy(&bad_proto.stdout);
+    assert_eq!(bad_proto.status.code(), Some(1));
+    assert!(
+        bad_proto_out.contains("[block] protocol"),
+        "{bad_proto_out}"
+    );
+
+    // plan：脚本化步骤 + 回滚 + 清理清单。
+    let plan = Command::new(bin())
+        .args(["upgrade", "plan", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let plan_out = String::from_utf8_lossy(&plan.stdout);
+    assert!(plan.status.success());
+    for needle in [
+        "upgrade backup",
+        "upgrade check",
+        "upgrade rollback",
+        "迁移期产生文件清理清单",
+    ] {
+        assert!(plan_out.contains(needle), "missing {needle}\n{plan_out}");
+    }
+
+    // backup：配置备份 + backup.json。
+    let backup_dir = temp_dir("p25-upgrade-backup");
+    let backup = Command::new(bin())
+        .args(["upgrade", "backup", "--dir"])
+        .arg(&dir)
+        .args(["--output"])
+        .arg(&backup_dir)
+        .output()
+        .unwrap();
+    let backup_out = String::from_utf8_lossy(&backup.stdout);
+    assert!(
+        backup.status.success(),
+        "out={backup_out}\nerr={}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+    assert!(backup_out.contains("backup:"), "{backup_out}");
+    assert!(backup_dir.join("config.yml").is_file());
+    assert!(backup_dir.join("permission.yml").is_file());
+    assert!(backup_dir.join("backup.json").is_file());
+    // 再次备份到非空目录 → 失败。
+    let backup2 = Command::new(bin())
+        .args(["upgrade", "backup", "--dir"])
+        .arg(&dir)
+        .args(["--output"])
+        .arg(&backup_dir)
+        .output()
+        .unwrap();
+    assert_eq!(backup2.status.code(), Some(1));
+
+    // 修改现场 → rollback 恢复配置。
+    fs::write(
+        dir.join("config.yml"),
+        "schema_version: 1\nhandler: vanilla\nserver_start_command: changed\n",
+    )
+    .unwrap();
+    let rollback = Command::new(bin())
+        .args(["upgrade", "rollback", "--dir"])
+        .arg(&dir)
+        .args(["--backup"])
+        .arg(&backup_dir)
+        .output()
+        .unwrap();
+    assert!(
+        rollback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    let rollback_out = String::from_utf8_lossy(&rollback.stdout);
+    assert!(
+        rollback_out.contains("rollback: 已恢复 config.yml"),
+        "{rollback_out}"
+    );
+    let restored = fs::read_to_string(dir.join("config.yml")).unwrap();
+    assert!(restored.contains(&server_command), "{restored}");
+    assert!(!restored.contains("changed"), "{restored}");
+
+    // 高风险的未映射导入插件 → block。
+    let bad_dir = dir.join("plugins").join("bad");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::write(
+        bad_dir.join("manifest.yml"),
+        "id: bad\nversion: 1.0.0\nentry: plugin.wasm\npermissions: [event.listen]\ndependencies: []\n",
+    )
+    .unwrap();
+    fs::write(
+        bad_dir.join("plugin.wasm"),
+        wat::parse_str(
+            r#"(module
+  (import "atlas" "future_api" (func $future (result i32)))
+  (memory (export "memory") 1)
+  (func (export "atlas_on_event") (param i64 i64) (result i32) i32.const 0))"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let blocked = Command::new(bin())
+        .args(["upgrade", "check", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let blocked_out = String::from_utf8_lossy(&blocked.stdout);
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(blocked_out.contains("[block] plugins"), "{blocked_out}");
+    assert!(blocked_out.contains("bad"), "{blocked_out}");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&backup_dir);
+}
