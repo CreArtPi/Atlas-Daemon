@@ -45,6 +45,7 @@ mod log_report;
 mod node_log;
 mod player_observe;
 mod signal;
+mod storage;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -77,7 +78,7 @@ use crate::player_observe::{find_by_name, find_by_uuid, read_usercache};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli --version"
+        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli --version"
     );
     std::process::exit(2);
 }
@@ -191,6 +192,7 @@ fn main() {
         Some("run") => cmd_run(&dir_arg(&args), &args),
         Some("cmd") => cmd_builtin(&args),
         Some("plugin") => cmd_plugin(&args),
+        Some("storage") => cmd_storage(&args),
         _ => usage(),
     };
     std::process::exit(code);
@@ -259,8 +261,15 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
 
     // 插件宿主（wasmtime 执行器：真实执行 WASM 插件）；启动时加载所有未禁用插件，
     // 并把全部内置事件经事件总线转发给已加载插件（owner = atlas.plugins，优先级 2000）。
+    let data_quota = match data_quota_from_config(&runtime.config) {
+        Ok(quota) => quota,
+        Err(error) => {
+            eprintln!("atlas-cli run: {error}");
+            return 1;
+        }
+    };
     let wasm_runtime = match WasmRuntime::new(WasmRuntimeConfig::default()) {
-        Ok(runtime) => runtime,
+        Ok(runtime) => runtime.with_data_quota_bytes(data_quota),
         Err(error) => {
             eprintln!("atlas-cli run: 初始化 WASM 运行时失败：{error}");
             return 1;
@@ -277,6 +286,10 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         };
     for warning in &signature_warnings {
         eprintln!("atlas-cli run: 警告：{warning}");
+    }
+    if let Err(error) = cleanup_cache_on_start(&runtime.config, &signature_workdir, "run") {
+        eprintln!("atlas-cli run: {error}");
+        return 1;
     }
     let mut plugin_host = SharedPluginHost::new(
         PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
@@ -1425,8 +1438,15 @@ fn cmd_builtin(args: &[String]) -> i32 {
         None => CommandSource::Console,
     };
     let commands = BuiltinCommands::new();
+    let data_quota = match data_quota_from_config(&runtime.config) {
+        Ok(quota) => quota,
+        Err(error) => {
+            eprintln!("atlas-cli cmd: {error}");
+            return 1;
+        }
+    };
     let wasm_runtime = match WasmRuntime::new(WasmRuntimeConfig::default()) {
-        Ok(runtime) => runtime,
+        Ok(runtime) => runtime.with_data_quota_bytes(data_quota),
         Err(error) => {
             eprintln!("atlas-cli cmd: 初始化 WASM 运行时失败：{error}");
             return 1;
@@ -1443,6 +1463,10 @@ fn cmd_builtin(args: &[String]) -> i32 {
         };
     for warning in &signature_warnings {
         eprintln!("atlas-cli cmd: 警告：{warning}");
+    }
+    if let Err(error) = cleanup_cache_on_start(&runtime.config, &signature_workdir, "cmd") {
+        eprintln!("atlas-cli cmd: {error}");
+        return 1;
     }
     let mut plugin_host = PluginHost::new(plugin_dirs(&runtime), Box::new(wasm_runtime))
         .with_signature_policy(signature_policy, trust_store)
@@ -1630,6 +1654,129 @@ fn signature_options(
         .filter_map(|report| report.warning)
         .collect();
     Ok((policy, store, warnings))
+}
+
+/// 读取配置中的单插件数据目录配额（`plugin_data_quota_mb`，默认 16；0=禁用）。
+fn data_quota_from_config(config: &atlas_core::config::Config) -> Result<Option<u64>, String> {
+    storage::config_quota_mb(config, "plugin_data_quota_mb", 16)
+}
+
+/// 启动时清理缓存（`cache_cleanup_on_start` 默认 true；`cache_quota_mb` 默认 32；`cache_max_age_seconds` 默认 7 天）。
+fn cleanup_cache_on_start(
+    config: &atlas_core::config::Config,
+    workdir: &std::path::Path,
+    label: &str,
+) -> Result<(), String> {
+    if !storage::config_bool(config, "cache_cleanup_on_start", true)? {
+        return Ok(());
+    }
+    let quota = storage::config_quota_mb(config, "cache_quota_mb", 32)?;
+    let max_age = storage::config_u64(config, "cache_max_age_seconds", 7 * 24 * 3600)?;
+    let report = storage::prune_cache(
+        &workdir.join(".atlas").join("cache"),
+        quota,
+        max_age,
+        storage::unix_now(),
+    );
+    if report.removed_files > 0 {
+        eprintln!(
+            "atlas-cli {label}: 缓存清理：删除 {} 个文件（{} 字节），保留 {} 个文件（{} 字节）",
+            report.removed_files, report.removed_bytes, report.kept_files, report.kept_bytes
+        );
+    }
+    Ok(())
+}
+
+/// `atlas-cli storage stats|prune [--dir PATH] [--data-orphans]`（FR-CAP-03）。
+fn cmd_storage(args: &[String]) -> i32 {
+    let workdir = std::path::PathBuf::from(dir_arg(args));
+    let config = std::fs::read_to_string(workdir.join("config.yml"))
+        .ok()
+        .and_then(|text| atlas_core::config::Config::parse(&text).ok())
+        .unwrap_or_default();
+    let sub = args.get(1).map(String::as_str).unwrap_or("stats");
+    let data_root = workdir.join("data");
+    let cache_dir = workdir.join(".atlas").join("cache");
+    let data_quota = match data_quota_from_config(&config) {
+        Ok(quota) => quota,
+        Err(error) => {
+            eprintln!("atlas-cli storage: {error}");
+            return 2;
+        }
+    };
+    let cache_quota = match storage::config_quota_mb(&config, "cache_quota_mb", 32) {
+        Ok(quota) => quota,
+        Err(error) => {
+            eprintln!("atlas-cli storage: {error}");
+            return 2;
+        }
+    };
+    let cache_max_age = match storage::config_u64(&config, "cache_max_age_seconds", 7 * 24 * 3600) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("atlas-cli storage: {error}");
+            return 2;
+        }
+    };
+    match sub {
+        "stats" => {
+            let dirs = storage::data_dirs(&data_root);
+            let total_files: u64 = dirs.iter().map(|(_, usage)| usage.files).sum();
+            let total_bytes: u64 = dirs.iter().map(|(_, usage)| usage.bytes).sum();
+            println!("data dir: {}", data_root.display());
+            for (id, usage) in &dirs {
+                println!("  {}: {} files, {} bytes", id, usage.files, usage.bytes);
+            }
+            println!(
+                "  total: {} files, {} bytes (plugin_data_quota: {})",
+                total_files,
+                total_bytes,
+                match data_quota {
+                    Some(bytes) => format!("{} bytes/plugin", bytes),
+                    None => "disabled".to_owned(),
+                }
+            );
+            let cache_usage = storage::dir_usage(&cache_dir);
+            println!("cache dir: {}", cache_dir.display());
+            println!(
+                "  {} files, {} bytes (cache_quota: {}, cache_max_age_seconds: {})",
+                cache_usage.files,
+                cache_usage.bytes,
+                match cache_quota {
+                    Some(bytes) => format!("{bytes} bytes"),
+                    None => "disabled".to_owned(),
+                },
+                cache_max_age
+            );
+            0
+        }
+        "prune" => {
+            let report =
+                storage::prune_cache(&cache_dir, cache_quota, cache_max_age, storage::unix_now());
+            println!(
+                "cache: removed {} files ({} bytes), kept {} files ({} bytes)",
+                report.removed_files, report.removed_bytes, report.kept_files, report.kept_bytes
+            );
+            if args.iter().any(|arg| arg == "--data-orphans") {
+                let installed = storage::installed_plugin_ids(&workdir.join("plugins"));
+                let removed = storage::prune_orphan_data(&data_root, &installed);
+                let bytes: u64 = removed.iter().map(|(_, bytes)| *bytes).sum();
+                for (id, bytes) in &removed {
+                    println!("  removed orphan data: {id} ({bytes} bytes)");
+                }
+                println!(
+                    "data orphans: removed {} dirs ({} bytes)",
+                    removed.len(),
+                    bytes
+                );
+            }
+            0
+        }
+        other => {
+            eprintln!("atlas-cli storage: 未知子命令 `{other}`（用法：storage stats|prune [--dir PATH] [--data-orphans]）");
+            2
+        }
+    }
 }
 
 fn signature_label(verdict: &atlas_plugin::signature::SignatureVerdict) -> &'static str {

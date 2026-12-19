@@ -52,6 +52,8 @@
 //!   （需 `task.spawn`）；`server_write(ptr, len) -> i32`（需 `server.write`）；`permission_set(name, level) -> i32`
 //!   （需 `permission.write`）；`config_get_json` / `config_set_json` / `config_remove`（对象/数组 JSON 与删除）；
 //!   `event_cancel() -> i32`（需 `event.listen`，仅事件回调内，阻止后续插件收到该事件）；
+//! - P19 新增（FR-CAP-03）：`WasmRuntime::with_data_quota_bytes` 为单插件数据目录设置总配额
+//!   （`plugin_data_quota_mb`；`file_write`/`store_set_json` 写前检查，超限返回 `-5`；0/未设为禁用）；
 //! - P16 新增（详见 USAGE §5.3.2/§11.20）：系统信息 `sysinfo(out_ptr, out_len) -> i32`（需 `system.read`；
 //!   由宿主 `sysinfo` 0.31 采集：host/os/kernel/distribution、cpu（cores/global_usage_percent/brand，采样约 100ms）、
 //!   memory/swap、uptime_seconds、load_average、processes、node（pid/os/arch/version）；返回 JSON（≤64 KiB）；
@@ -243,6 +245,8 @@ struct WasmState {
     data_path: Option<PathBuf>,
     /// 本插件沙箱文件根目录（`<data_dir>/<plugin_id>/files/`）；未启用数据目录时为 `None`。
     files_root: Option<PathBuf>,
+    /// 单插件数据目录总配额（字节；FR-CAP-03）；`None` 表示不额外限制。
+    data_quota_bytes: Option<u64>,
     /// 本次回调中因未声明权限被拒绝的 host API 调用 `(capability, api)`。
     violations: Vec<(&'static str, &'static str)>,
     /// 权限快照（`atlas.permission_level` 查询用；宿主在权限变化后同步）。
@@ -2441,6 +2445,20 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
                 if total > MAX_STORE_TOTAL_BYTES {
                     return -5;
                 }
+                // FR-CAP-03：单插件数据目录总配额（store.json + files/ 合计）。
+                if let Some(quota) = caller.data().data_quota_bytes {
+                    let old_size = std::fs::metadata(&path)
+                        .map(|meta| meta.len() as usize)
+                        .unwrap_or(0);
+                    let used = path
+                        .parent()
+                        .map(|dir| sandbox_usage(dir).1)
+                        .unwrap_or(old_size);
+                    let new_total = used.saturating_sub(old_size) + total;
+                    if new_total as u64 > quota {
+                        return -5;
+                    }
+                }
                 let saved = save_store(&path, &entries);
                 caller.as_context_mut().set_epoch_deadline(deadline);
                 if saved.is_err() {
@@ -2735,6 +2753,17 @@ fn build_linker(engine: &Engine) -> Result<Linker<WasmState>, PluginError> {
                     || (bytes - existing_size.min(bytes) + data.len()) > MAX_FILES_TOTAL_BYTES
                 {
                     return -5;
+                }
+                // FR-CAP-03：单插件数据目录总配额（store.json + files/ 合计）。
+                if let Some(quota) = caller.data().data_quota_bytes {
+                    let used = root
+                        .parent()
+                        .map(|dir| sandbox_usage(dir).1)
+                        .unwrap_or(bytes);
+                    let new_total = used.saturating_sub(existing_size) + data.len();
+                    if new_total as u64 > quota {
+                        return -5;
+                    }
                 }
                 if let Some(parent) = target.parent() {
                     if std::fs::create_dir_all(parent).is_err() {
@@ -3531,6 +3560,8 @@ pub struct WasmRuntime {
     data_dir: Option<PathBuf>,
     http_allowed_hosts: Vec<String>,
     file_allowed_roots: Vec<PathBuf>,
+    /// 单插件数据目录总配额（FR-CAP-03；`None` = 不限制）。
+    data_quota_bytes: Option<u64>,
     permission_file: Option<PermissionFile>,
     runtime_snapshot: RuntimeSnapshot,
     stats: WasmRuntimeStats,
@@ -3583,11 +3614,26 @@ impl WasmRuntime {
             data_dir: None,
             http_allowed_hosts: Vec::new(),
             file_allowed_roots: Vec::new(),
+            data_quota_bytes: None,
             permission_file: None,
             runtime_snapshot: RuntimeSnapshot::default(),
             stats: WasmRuntimeStats::default(),
             _ticker: ticker,
         })
+    }
+
+    /// 设置单插件数据目录总配额（字节；FR-CAP-03；`None`/0 = 不限制）。
+    pub fn with_data_quota_bytes(mut self, quota: Option<u64>) -> Self {
+        self.data_quota_bytes = quota.filter(|value| *value > 0);
+        self
+    }
+
+    /// 设置单插件数据目录总配额（对后续加载/重建实例生效）。
+    pub fn set_data_quota_bytes(&mut self, quota: Option<u64>) {
+        self.data_quota_bytes = quota.filter(|value| *value > 0);
+        for instance in self.instances.values_mut() {
+            instance.store.data_mut().data_quota_bytes = self.data_quota_bytes;
+        }
     }
 
     /// 本插件的配置文件路径（`<config_dir>/<plugin_id>/config.yml`）。
@@ -3772,6 +3818,7 @@ impl WasmRuntime {
             config_path: self.config_path_for(plugin_id),
             data_path: self.data_path_for(plugin_id),
             files_root: self.files_root_for(plugin_id),
+            data_quota_bytes: self.data_quota_bytes,
             http_allowed_hosts: self.http_allowed_hosts.clone(),
             file_allowed_roots: self.file_allowed_roots.clone(),
             violations: Vec::new(),

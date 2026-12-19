@@ -1050,8 +1050,9 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 - **失败策略**：连续事件失败计数（默认 3）自动禁用；时间窗/退避默认关闭（`window_ms`/`backoff_ms`=0）；无自动恢复；命令/任务/裁决失败不自动禁用；失败记录持久化已支持（≤200 条，无时间戳/查询 API，`historical_failure_count` 区分历史）。
 - **签名**：信任根/吊销列表支持本地文件或 URL 拉取缓存（TTL、失效回退）；`signed_at`/`expires_at` 校验与策略 `off/warn/enforce` 生效；仍无证书链、独立时间戳服务、独立签名密钥库与轮换；默认策略 `warn` 待定稿；`.atlas` 包格式/签名字段为原型。
 - **Python 插件**：不支持（`atlas-python-compat` 骨架）。
+- **磁盘配额与清理（FR-CAP-03）**：单插件数据目录 `data/<id>/` 受 `config.yml` 的 `plugin_data_quota_mb`（默认 16）限制，`file_write`/`store_set_json` 超限返回 `-5`；不自动删除插件数据（孤目录需显式 `atlas-cli storage prune --data-orphans`）；`.atlas/cache/` 受 `cache_quota_mb`/`cache_max_age_seconds` 清理（先年龄、后 mtime 最旧优先）；`atlas-cli storage stats` 可查看占用与配额；`repo/` 预留仓库元数据缓存并纳入同一配额。
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
-- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
+- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
 
 ---
 
@@ -1148,6 +1149,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 | `crates/atlas-plugin/tests/p16_features.rs` | P16 集成测试（2 个）：系统信息 JSON 字段、缺权限拒绝 |
 | `crates/atlas-plugin/tests/p17_features.rs` | P17 集成测试（3 个）：manifest 配额生效/往返、句柄与 fuel 超限记录、超上限与非法声明拒绝 |
 | `crates/atlas-plugin/tests/fixtures/{p17_limits,p17_loop}.wat` | P17 夹具：命令插件、死循环事件插件 |
+| `crates/atlas-plugin/tests/p19_features.rs` | P19 集成测试（1 个）：单插件数据目录配额（文件/KV 写入与删除释放） |
 | `examples/plugin-template/` | Rust SDK 最小插件模板（wasm32 构建；事件/命令/配置示例） |
 | `crates/atlas-plugin/tests/fixtures/{p13_lib,p13_lib_v2,p13_client}.wat` | P13 库插件夹具（仅 RPC 的库、v2、调用方） |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |

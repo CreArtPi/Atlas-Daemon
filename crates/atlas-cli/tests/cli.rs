@@ -5300,3 +5300,252 @@ fn run_signature_config_policy_and_trust_file() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn storage_stats_and_prune_quota_and_orphans() {
+    let dir = temp_dir("p19-storage");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // 配置：缓存配额 1 MiB；数据配额 1 MiB；关闭启动清理以便断言 prune。
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nplugin_data_quota_mb: 1\ncache_quota_mb: 1\ncache_max_age_seconds: 604800\ncache_cleanup_on_start: false\n"
+        ),
+    )
+    .unwrap();
+    // 缓存 3×400 KiB + repo 100 KiB = 1.3 MiB > 1 MiB。
+    let cache = dir.join(".atlas").join("cache");
+    fs::create_dir_all(cache.join("repo")).unwrap();
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        fs::write(cache.join(name), vec![0u8; 400 * 1024]).unwrap();
+    }
+    fs::write(cache.join("repo").join("meta.bin"), vec![0u8; 100 * 1024]).unwrap();
+    // 数据目录：keep（有插件）+ orphan（无插件）。
+    let data = dir.join("data");
+    fs::create_dir_all(data.join("keep")).unwrap();
+    fs::create_dir_all(data.join("orphan")).unwrap();
+    fs::write(data.join("keep").join("store.json"), b"{}").unwrap();
+    fs::write(data.join("orphan").join("big.bin"), vec![0u8; 2048]).unwrap();
+    let plugin_dir = dir.join("plugins").join("keep");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("manifest.yml"),
+        "id: keep\nversion: 1.0.0\nentry: plugin.wasm\npermissions: []\ndependencies: []\n",
+    )
+    .unwrap();
+
+    // stats：报告目录/占用/配额。
+    let stats = Command::new(bin())
+        .args(["storage", "stats", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        stats.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stats.stderr)
+    );
+    let stats_out = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats_out.contains("data dir:"), "{stats_out}");
+    assert!(stats_out.contains("keep: 1 files, 2 bytes"), "{stats_out}");
+    assert!(
+        stats_out.contains("orphan: 1 files, 2048 bytes"),
+        "{stats_out}"
+    );
+    assert!(
+        stats_out.contains("plugin_data_quota: 1048576 bytes/plugin"),
+        "{stats_out}"
+    );
+    assert!(stats_out.contains("cache dir:"), "{stats_out}");
+    assert!(
+        stats_out.contains("cache_quota: 1048576 bytes"),
+        "{stats_out}"
+    );
+
+    // prune（默认只清缓存）：删除最旧文件直到 ≤ 1 MiB；repo/meta 也可能被清。
+    let prune = Command::new(bin())
+        .args(["storage", "prune", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prune.stderr)
+    );
+    let prune_out = String::from_utf8_lossy(&prune.stdout);
+    assert!(prune_out.contains("cache: removed"), "{prune_out}");
+    let mut cache_bytes = 0u64;
+    for entry in walk_files(&cache) {
+        cache_bytes += fs::metadata(&entry).unwrap().len();
+    }
+    assert!(cache_bytes <= 1024 * 1024, "cache_bytes={cache_bytes}");
+    assert!(
+        data.join("orphan").exists(),
+        "orphan must not be removed without flag"
+    );
+
+    // prune --data-orphans：删除 orphan、保留 keep。
+    let prune2 = Command::new(bin())
+        .args(["storage", "prune", "--dir"])
+        .arg(&dir)
+        .args(["--data-orphans"])
+        .output()
+        .unwrap();
+    assert!(
+        prune2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prune2.stderr)
+    );
+    let prune2_out = String::from_utf8_lossy(&prune2.stdout);
+    assert!(prune2_out.contains("orphan"), "{prune2_out}");
+    assert!(!data.join("orphan").exists());
+    assert!(data.join("keep").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(walk_files(&path));
+            } else if path.is_file() {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn run_plugin_data_quota_from_config() {
+    let dir = temp_dir("p19-quota-run");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // 600,000 字节数据写两次：单插件数据配额 1 MiB → 第二次 -5。
+    let big = "x".repeat(600_000);
+    let wat = format!(
+        r#"(module
+  (import "atlas" "register_command_with_prefix"
+    (func $register (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "reply" (func $reply (param i32 i32) (result i32)))
+  (import "atlas" "file_write" (func $file_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 16)
+  (data (i32.const 0) "!!")
+  (data (i32.const 4) "write")
+  (data (i32.const 16) "write big")
+  (data (i32.const 48) "a.bin")
+  (data (i32.const 56) "b.bin")
+  (data (i32.const 64) "w1-ok")
+  (data (i32.const 72) "w1-fail")
+  (data (i32.const 80) "w2-ok")
+  (data (i32.const 88) "w2-fail")
+  (data (i32.const 1024) "{big}")
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 2
+    i32.const 4
+    i32.const 5
+    i32.const 16
+    i32.const 9
+    i32.const 0
+    call $register
+    drop
+    i32.const 0)
+  (func (export "atlas_on_command") (param i64 i64 i32 i64) (result i32)
+    i32.const 48
+    i32.const 5
+    i32.const 1024
+    i32.const 600000
+    call $file_write
+    i32.const 0
+    i32.eq
+    if
+      i32.const 64
+      i32.const 5
+      call $reply
+      drop
+    else
+      i32.const 72
+      i32.const 7
+      call $reply
+      drop
+    end
+    i32.const 56
+    i32.const 5
+    i32.const 1024
+    i32.const 600000
+    call $file_write
+    i32.const 0
+    i32.eq
+    if
+      i32.const 80
+      i32.const 5
+      call $reply
+      drop
+    else
+      i32.const 88
+      i32.const 7
+      call $reply
+      drop
+    end
+    i32.const 0))"#,
+        big = big
+    );
+    write_dev_plugin_with_permissions(
+        &dir,
+        "quota",
+        "1.0.0",
+        &[],
+        &["command.register", "files.write"],
+        &wat::parse_str(wat).unwrap(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nplugin_data_quota_mb: 1\ncache_cleanup_on_start: false\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!write\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(900));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("[MCDR] w1-ok"), "stdout={stdout}");
+    assert!(stdout.contains("[MCDR] w2-fail"), "stdout={stdout}");
+    let files = dir.join("data").join("quota").join("files");
+    assert_eq!(fs::metadata(files.join("a.bin")).unwrap().len(), 600_000);
+    assert!(!files.join("b.bin").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
