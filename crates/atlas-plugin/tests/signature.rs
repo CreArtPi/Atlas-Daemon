@@ -630,8 +630,9 @@ fn spawn_http_server(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(&body);
+                    let mut response = head.into_bytes();
+                    response.extend_from_slice(&body);
+                    let _ = stream.write_all(&response);
                     let _ = stream.flush();
                 }
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
@@ -639,6 +640,26 @@ fn spawn_http_server(
         }
     });
     (format!("http://{addr}"), hits, stop, handle)
+}
+
+fn fetch_for_test(
+    url: &str,
+    cache_dir: &std::path::Path,
+    prefix: &str,
+    ttl: u64,
+    now: u64,
+) -> (TrustStore, atlas_plugin::signature::TrustLoadReport) {
+    let mut last = None;
+    for _ in 0..6 {
+        match load_source(url, Some(cache_dir), prefix, ttl, now) {
+            Ok(result) => return result,
+            Err(error) => {
+                last = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+    panic!("load_source failed after retries: {last:?}");
 }
 
 #[test]
@@ -651,7 +672,7 @@ fn trust_source_url_fetch_cache_ttl_and_stale_fallback() {
     let cache_dir = temp_dir("trust-cache");
     let now = 1_000u64;
 
-    let (store, report) = load_source(&url, Some(&cache_dir), "trust", 60, now).expect("fetch");
+    let (store, report) = fetch_for_test(&url, &cache_dir, "trust", 60, now);
     assert_eq!(report.kind, TrustSourceKind::Fetched);
     assert!(store.is_trusted(&pk));
     let cache_path = report.cache_path.clone().expect("cache path written");
@@ -694,8 +715,7 @@ fn revocation_source_stale_cache_fallback_and_missing_cache_error() {
         spawn_http_server(vec![format!("revoked {}\n", public_key_hex(&pk))]);
     let url = format!("{base}/revocation.txt");
     let cache_dir = temp_dir("revocation-cache");
-    let (store, report) =
-        load_source(&url, Some(&cache_dir), "revocation", 10, 1_000).expect("fetch");
+    let (store, report) = fetch_for_test(&url, &cache_dir, "revocation", 10, 1_000);
     assert_eq!(report.kind, TrustSourceKind::Fetched);
     assert!(store.is_revoked(&pk));
 

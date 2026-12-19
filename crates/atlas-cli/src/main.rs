@@ -42,6 +42,7 @@
 
 mod link;
 mod log_report;
+mod migrate;
 mod node_log;
 mod player_observe;
 mod signal;
@@ -78,7 +79,7 @@ use crate::player_observe::{find_by_name, find_by_uuid, read_usercache};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli --version"
+        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  atlas-cli --version"
     );
     std::process::exit(2);
 }
@@ -193,6 +194,7 @@ fn main() {
         Some("cmd") => cmd_builtin(&args),
         Some("plugin") => cmd_plugin(&args),
         Some("storage") => cmd_storage(&args),
+        Some("migrate") => cmd_migrate(&args),
         _ => usage(),
     };
     std::process::exit(code);
@@ -1777,6 +1779,48 @@ fn cmd_storage(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// `atlas-cli migrate scan|precheck [--dir PATH] [--plugins PATH] [--output FILE] [--strict]`
+/// （FR-EVO-03：静态迁移预检；不加载插件、不启动服务端）。
+fn cmd_migrate(args: &[String]) -> i32 {
+    let sub = args.get(1).map(String::as_str).unwrap_or("scan");
+    if !matches!(sub, "scan" | "precheck") {
+        eprintln!(
+            "atlas-cli migrate: 未知子命令 `{sub}`（用法：migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]）"
+        );
+        return 2;
+    }
+    let workdir = std::path::PathBuf::from(dir_arg(args));
+    let plugins_dir = flag_arg(args, "--plugins")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| workdir.join("plugins"));
+    let config = std::fs::read_to_string(workdir.join("config.yml"))
+        .ok()
+        .and_then(|text| atlas_core::config::Config::parse(&text).ok())
+        .unwrap_or_default();
+    let policy = migrate::signature_policy_from_config(&config);
+    let report = migrate::scan_plugins(&plugins_dir, policy);
+    let text = migrate::render_report(&report);
+    if let Some(output) = flag_arg(args, "--output") {
+        let output_path = std::path::PathBuf::from(&output);
+        if let Err(error) = std::fs::write(&output_path, &text) {
+            eprintln!(
+                "atlas-cli migrate: 写入报告 {} 失败：{error}",
+                output_path.display()
+            );
+            return 2;
+        }
+        print!("{text}");
+        println!("report: {}", output_path.display());
+    } else {
+        print!("{text}");
+    }
+    if args.iter().any(|arg| arg == "--strict") && migrate::strict_failed(&report) {
+        eprintln!("atlas-cli migrate: --strict：存在 high 风险项，迁移预检未通过");
+        return 1;
+    }
+    0
 }
 
 fn signature_label(verdict: &atlas_plugin::signature::SignatureVerdict) -> &'static str {

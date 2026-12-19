@@ -5549,3 +5549,152 @@ fn run_plugin_data_quota_from_config() {
     assert!(!files.join("b.bin").exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn migrate_scan_report_strict_and_output_file() {
+    let dir = temp_dir("p20-migrate");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let listener_wat = r#"(module
+  (memory (export "memory") 1)
+  (func (export "atlas_on_event") (param i64 i64) (result i32) i32.const 0))"#;
+    let write_plugin = |name: &str, manifest: &str, wasm: &[u8]| {
+        let plugin_dir = dir.join("plugins").join(name);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(plugin_dir.join("manifest.yml"), manifest).unwrap();
+        fs::write(plugin_dir.join("plugin.wasm"), wasm).unwrap();
+    };
+    write_plugin(
+        "good",
+        "id: good\nversion: 1.0.0\nentry: plugin.wasm\npermissions: [event.listen]\ndependencies: []\n",
+        &wat::parse_str(listener_wat).unwrap(),
+    );
+    write_plugin(
+        "missing_dep",
+        "id: missing_dep\nversion: 1.0.0\nentry: plugin.wasm\npermissions: [event.listen]\ndependencies:\n  - \"base@^1.0.0\"\n",
+        &wat::parse_str(listener_wat).unwrap(),
+    );
+    let unmapped_wat = r#"(module
+  (import "atlas" "future_api" (func $future (result i32)))
+  (memory (export "memory") 1)
+  (func (export "atlas_on_event") (param i64 i64) (result i32) i32.const 0))"#;
+    write_plugin(
+        "unmapped",
+        "id: unmapped\nversion: 1.0.0\nentry: plugin.wasm\npermissions: [event.listen]\ndependencies: []\n",
+        &wat::parse_str(unmapped_wat).unwrap(),
+    );
+    let legacy_wat = r#"(module
+  (import "atlas" "register_command" (func $register (param i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "reply" (func $reply (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "legacy")
+  (data (i32.const 16) "legacy demo")
+  (data (i32.const 32) "ok")
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 6
+    i32.const 16
+    i32.const 11
+    i32.const 0
+    call $register
+    drop
+    i32.const 0)
+  (func (export "atlas_on_command") (param i64 i64 i32 i64) (result i32)
+    i32.const 32
+    i32.const 2
+    call $reply
+    drop
+    i32.const 0))"#;
+    write_plugin(
+        "legacy",
+        "id: legacy\nversion: 1.0.0\nentry: plugin.wasm\npermissions: [command.register]\ndependencies: []\n",
+        &wat::parse_str(legacy_wat).unwrap(),
+    );
+    // Python 单文件插件：MCDR API 未映射。
+    fs::write(
+        dir.join("plugins").join("py_old.py"),
+        "from mcdreforged.api.all import *\n\n@event_listener('mcdr.general_info')\ndef on_info(server, info):\n    server.tell(info.player, 'hi')\n\n@command('!!old')\ndef on_command(source, context):\n    source.reply('ok')\n",
+    )
+    .unwrap();
+
+    let report_path = dir.join("migration-report.txt");
+    let scan = Command::new(bin())
+        .args(["migrate", "scan", "--dir"])
+        .arg(&dir)
+        .arg("--output")
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&scan.stdout);
+    let stderr = String::from_utf8_lossy(&scan.stderr);
+    assert_eq!(
+        scan.status.code(),
+        Some(0),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stdout.contains("Atlas 迁移预检报告（FR-EVO-03"), "{stdout}");
+    assert!(
+        stdout.contains("静态扫描，不加载插件、不启动服务端"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[high] missing_dep (native, v1.0.0)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("缺失依赖：base@^1.0.0"), "{stdout}");
+    assert!(
+        stdout.contains("[high] unmapped (native, v1.0.0)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("未映射 API：`atlas.future_api`"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[medium] legacy (native, v1.0.0)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("旧 ABI `atlas.register_command`"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[high] py_old (python)"), "{stdout}");
+    assert!(stdout.contains("MCDR Python API 导入"), "{stdout}");
+    assert!(stdout.contains("未映射 API：`event_listener`"), "{stdout}");
+    // 开发目录未签名：warn 策略下记 medium（不是 high），无其他发现。
+    assert!(
+        stdout.contains("[medium] good (native, v1.0.0)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("[high] good "), "{stdout}");
+    assert!(stdout.contains("总体风险：high"), "{stdout}");
+    let written = fs::read_to_string(&report_path).expect("report written");
+    assert!(
+        written.contains("Atlas 迁移预检报告（FR-EVO-03"),
+        "{written}"
+    );
+    assert!(written.contains("汇总：high="), "{written}");
+    assert!(stdout.contains("report: "), "{stdout}");
+
+    // --strict：存在 high → 退出 1。
+    let strict = Command::new(bin())
+        .args(["migrate", "scan", "--dir"])
+        .arg(&dir)
+        .args(["--strict"])
+        .output()
+        .unwrap();
+    assert_eq!(strict.status.code(), Some(1));
+    // 不支持子命令 → 2。
+    let bad = Command::new(bin())
+        .args(["migrate", "other", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    let _ = fs::remove_dir_all(&dir);
+}

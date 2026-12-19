@@ -687,7 +687,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 329 个）
+# 工作区测试（当前 332 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -915,6 +915,15 @@ cargo test -p atlas-cli --test cli
 - 合并：`trust_file` 与 `revocation_file` 合并为一个 `TrustStore`；校验时吊销优先于信任；来源报告含 `File`/`Fetched`/`Cached`/`StaleFallback` 与告警。
 - 缺失项（按需求文档仍待续）：在线证书链、独立时间戳服务、密钥库与轮换（属 FR-XS-24/后续安全增强）。
 - 测试：`signature.rs` 新增 3 个（URL 拉取/缓存/TTL/停服回退、吊销列表缓存回退与无缓存失败、信任+吊销合并）；CLI e2e `run_signature_config_policy_and_trust_file`（`config.yml` 的 `signature_policy`/`trust_file` 生效）。
+
+### 11.24 P20 批次新增：迁移预检工具（FR-EVO-03，只读静态扫描）
+
+- 命令：`atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]`（`precheck` 为别名）；默认扫描 `<dir>/plugins`（`--plugins` 可覆盖）。
+- **不加载插件、不执行插件代码、不启动被托管服务端**；只读取 manifest、`.atlas` 载荷、WASM 导入表与 Python 源码。
+- 原生插件检查：缺失依赖/依赖版本不符（对照扫描到的插件 manifest）、WASM 导入中的未映射/未知 host API（`atlas.*` 对照 54 个已知导入；非 `atlas` 模块导入也报未映射）、旧 ABI（`register_command`/`set_command_args`）、未签名（按 `config.yml` 的 `signature_policy`，默认 `warn`）、`.disabled` 禁用态、manifest/载荷错误。
+- Python 插件检查：`.py` 单文件/目录插件/`.mcdr`/`.pyz`；识别 `mcdreforged`/`mcdr` 导入与常用 MCDR API（`event_listener`/`command`/`tell`/`RText`/`SimpleCommandBuilder` 等）并标记为未映射（Python 兼容运行时未实现，FR-HOST-02/FR-PLG-12）；`requirements.txt` 记依赖未验证；`PLUGIN_METADATA` 记不可映射。
+- 报告：逐插件列出 `[low]/[medium]/[high]` 与发现项，末尾汇总 high/medium/low 与总体风险；`--output FILE` 写报告；`--strict` 在存在 high 时退出 1（默认退出 0；未知子命令退出 2）。
+- 范围：预检仅静态扫描；升级前配置 schema 与协议版本自检、失败回滚分别属 FR-EVO-01/02；不自动修改插件或配置。
 
 ### 11.23 P19 批次新增：磁盘配额与清理（FR-CAP-03，向后兼容）
 
