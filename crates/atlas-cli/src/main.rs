@@ -43,6 +43,7 @@
 mod debug_http;
 mod link;
 mod log_report;
+mod metrics;
 mod migrate;
 mod node_log;
 mod player_observe;
@@ -496,6 +497,35 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                 return 1;
             }
         };
+    // 指标导出（FR-OPS-06）：默认关闭；显式配置；Prometheus 文本；独立于日志上报。
+    let metrics_state = Arc::new(Mutex::new(metrics::MetricsState {
+        started_at_unix: unix_now(),
+        node_pid: std::process::id(),
+        version: ATLAS_VERSION.to_owned(),
+        ..metrics::MetricsState::default()
+    }));
+    let (metrics_state, _metrics_handle) = match metrics::start_from_config(
+        &controller.runtime().config,
+        Arc::clone(&metrics_state),
+    ) {
+        Ok(Some(handle)) => {
+            println!(
+                "[MCDR] 指标导出：http://{}/metrics（Prometheus 文本格式）",
+                handle.addr()
+            );
+            (Some(metrics_state), Some(handle))
+        }
+        Ok(None) => (None, None),
+        Err(error) => {
+            eprintln!("atlas-cli run: {error}");
+            return 1;
+        }
+    };
+    let mut log_window: std::collections::VecDeque<(u64, u64, u64)> =
+        std::collections::VecDeque::new();
+    let mut log_lines_total = 0u64;
+    let mut log_bytes_total = 0u64;
+    let metrics_started_sec = unix_now();
     loop {
         let now = now_ms();
         if last_usercache_refresh
@@ -654,10 +684,67 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             let mut guard = log_collector.lock().unwrap();
             std::mem::take(&mut *guard)
         };
+        let draft_lines = drafts.len() as u64;
+        let draft_bytes: u64 = drafts.iter().map(|draft| draft.raw_line.len() as u64).sum();
         for draft in drafts {
             node_log.write_line((now / 1000) as i64, &draft.raw_line);
             if let Some(handle) = link_handle.as_ref() {
                 handle.report_log(draft);
+            }
+        }
+        log_lines_total = log_lines_total.saturating_add(draft_lines);
+        log_bytes_total = log_bytes_total.saturating_add(draft_bytes);
+        if let Some(shared) = &metrics_state {
+            let sec = now / 1000;
+            if draft_lines > 0 || draft_bytes > 0 {
+                match log_window.back_mut() {
+                    Some(entry) if entry.0 == sec => {
+                        entry.1 = entry.1.saturating_add(draft_lines);
+                        entry.2 = entry.2.saturating_add(draft_bytes);
+                    }
+                    _ => log_window.push_back((sec, draft_lines, draft_bytes)),
+                }
+            }
+            while let Some(front) = log_window.front() {
+                if front.0 + 5 < sec {
+                    log_window.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let window_lines: u64 = log_window.iter().map(|entry| entry.1).sum();
+            let window_bytes: u64 = log_window.iter().map(|entry| entry.2).sum();
+            let span = sec
+                .saturating_sub(metrics_started_sec)
+                .saturating_add(1)
+                .clamp(1, 5) as f64;
+            let (plugins_loaded, plugins_installed) =
+                plugin_observer.with_host(|host| host.counts());
+            let plugin_stats = plugin_observer.with_host(|host| host.runtime_stats());
+            let plugin_failures = plugin_observer.with_host(|host| host.failures().len());
+            let event_latency = controller.runtime().bus.dispatch_latency_summary();
+            let queue_log_report = log_collector.lock().map(|guard| guard.len()).unwrap_or(0);
+            let link = link_handle
+                .as_ref()
+                .map(|handle| handle.metrics())
+                .unwrap_or_default();
+            if let Ok(mut guard) = shared.lock() {
+                guard.node_pid = std::process::id();
+                guard.version = ATLAS_VERSION.to_owned();
+                guard.server_running = controller.is_running();
+                guard.server_pid = controller.server_pid();
+                guard.players_online = controller.runtime().online_player_count();
+                guard.plugins_loaded = plugins_loaded;
+                guard.plugins_installed = plugins_installed;
+                guard.plugin_failures = plugin_failures;
+                guard.plugin_stats = plugin_stats;
+                guard.event_latency = event_latency;
+                guard.log_lines_total = log_lines_total;
+                guard.log_bytes_total = log_bytes_total;
+                guard.log_lines_per_second = window_lines as f64 / span;
+                guard.log_bytes_per_second = window_bytes as f64 / span;
+                guard.queue_log_report = queue_log_report;
+                guard.link = link;
             }
         }
         // 插件事件回调失败/自动禁用：增量打印（加载类失败已随命令消息输出）。

@@ -284,6 +284,19 @@ pub struct EventBus {
     fallback_listeners: Vec<ListenerEntry>,
     next_id: u64,
     errors: Vec<ListenerError>,
+    dispatch_count: u64,
+    dispatch_sum_us: u64,
+    dispatch_latency_us: Vec<u64>,
+}
+
+/// 事件分发延迟摘要（FR-OPS-06 指标导出用；微秒）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventLatencySummary {
+    pub count: u64,
+    pub sum_us: u64,
+    pub p50_us: u64,
+    pub p90_us: u64,
+    pub p99_us: u64,
 }
 
 /// 是否为自定义事件（非内置事件、非 Atlas 自有事件）。
@@ -402,6 +415,7 @@ impl EventBus {
     /// 阻塞型事件与非阻塞型事件共用本入口：同步实现下阻塞型事件天然等待全部回调完成。
     /// 监听器 panic 会被隔离、记录到错误列表，不中断后续监听器。
     pub fn dispatch(&mut self, event: &Event) -> DispatchReport {
+        let started = std::time::Instant::now();
         let mut report = DispatchReport::default();
         let mut local_errors = Vec::new();
         {
@@ -416,6 +430,8 @@ impl EventBus {
                 &[]
             };
             if named.is_empty() && fallbacks.is_empty() {
+                let elapsed = started.elapsed().as_micros() as u64;
+                self.record_dispatch_latency(elapsed);
                 return report;
             }
             let mut ordered: Vec<&ListenerEntry> = named.iter().chain(fallbacks.iter()).collect();
@@ -440,7 +456,39 @@ impl EventBus {
             }
         }
         self.errors.extend(local_errors);
+        let elapsed = started.elapsed().as_micros() as u64;
+        self.record_dispatch_latency(elapsed);
         report
+    }
+
+    fn record_dispatch_latency(&mut self, micros: u64) {
+        self.dispatch_count += 1;
+        self.dispatch_sum_us += micros;
+        const MAX_SAMPLES: usize = 2048;
+        if self.dispatch_latency_us.len() >= MAX_SAMPLES {
+            self.dispatch_latency_us.remove(0);
+        }
+        self.dispatch_latency_us.push(micros);
+    }
+
+    /// 事件分发延迟摘要（最近 ≤2048 个样本的 p50/p90/p99 + 累计计数/总和；FR-OPS-06）。
+    pub fn dispatch_latency_summary(&self) -> EventLatencySummary {
+        let mut samples = self.dispatch_latency_us.clone();
+        samples.sort_unstable();
+        let quantile = |q: f64| -> u64 {
+            if samples.is_empty() {
+                return 0;
+            }
+            let index = ((samples.len() - 1) as f64 * q).round() as usize;
+            samples[index.min(samples.len() - 1)]
+        };
+        EventLatencySummary {
+            count: self.dispatch_count,
+            sum_us: self.dispatch_sum_us,
+            p50_us: quantile(0.50),
+            p90_us: quantile(0.90),
+            p99_us: quantile(0.99),
+        }
     }
 
     /// 阻塞型事件派发入口（语义与 `dispatch` 相同，显式标注用途）。
@@ -454,5 +502,37 @@ impl EventBus {
 
     pub fn take_errors(&mut self) -> Vec<ListenerError> {
         std::mem::take(&mut self.errors)
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_latency_summary_counts_and_quantiles() {
+        let mut bus = EventBus::new();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        bus.register(
+            "mcdr.general_info",
+            None,
+            Some("test"),
+            std::sync::Arc::new(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+        )
+        .expect("register");
+        let event = Event::new("mcdr.general_info", EventPayload::None);
+        bus.dispatch(&event);
+        bus.dispatch(&event);
+        // 无监听器的事件也计入分发次数（延迟极小）。
+        bus.dispatch(&Event::new("mcdr.server_started", EventPayload::None));
+        let summary = bus.dispatch_latency_summary();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(summary.count, 3, "{summary:?}");
+        assert!(summary.p50_us <= summary.p90_us, "{summary:?}");
+        assert!(summary.p90_us <= summary.p99_us, "{summary:?}");
+        assert!(summary.sum_us >= summary.p99_us, "{summary:?}");
     }
 }

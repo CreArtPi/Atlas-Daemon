@@ -486,6 +486,20 @@ fn allow_text(allow: bool) -> &'static str {
     }
 }
 
+/// 链路线程对外指标（FR-OPS-06 指标导出用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkMetrics {
+    pub connected: bool,
+    pub state: String,
+    pub connect_attempts: u64,
+    pub reconnect_attempts: u64,
+    pub outbox_len: usize,
+    pub log_sent: u64,
+    pub log_dropped: u64,
+    pub log_filtered: u64,
+    pub log_errors: u64,
+}
+
 /// 链路线程句柄；`shutdown` 置停止位并等待线程退出。
 pub struct LinkHandle {
     stop: Arc<AtomicBool>,
@@ -496,6 +510,7 @@ pub struct LinkHandle {
     answer_tx: Sender<QueryAnswer>,
     perm_tx: Sender<PermReport>,
     action_rx: Receiver<InboundAction>,
+    metrics: Arc<Mutex<LinkMetrics>>,
 }
 
 impl LinkHandle {
@@ -522,6 +537,14 @@ impl LinkHandle {
     /// 提交一次权限回报（`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`，P0）。
     pub fn report_perm(&self, report: PermReport) {
         let _ = self.perm_tx.send(report);
+    }
+
+    /// 链路指标快照（连接状态、重连次数、outbox 深度、日志上报计数）。
+    pub fn metrics(&self) -> LinkMetrics {
+        self.metrics
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// 取出一条模块下发的受控动作/查询，由主循环执行；无则 `None`。
@@ -556,6 +579,8 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
     let ready = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_thread = Arc::clone(&stop);
     let ready_thread = Arc::clone(&ready);
+    let link_metrics = Arc::new(Mutex::new(LinkMetrics::default()));
+    let metrics_thread = Arc::clone(&link_metrics);
     let default_allow = options.default_allow;
     let gate_timeout_ms = options.gate_timeout_ms;
     let join = thread::spawn(move || {
@@ -570,6 +595,7 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
             action_tx,
             stop_thread,
             ready_thread,
+            metrics_thread,
         )
     });
     let gate = LinkGate {
@@ -590,6 +616,7 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
             answer_tx,
             perm_tx,
             action_rx,
+            metrics: link_metrics,
         },
     )
 }
@@ -616,6 +643,7 @@ fn run_link_thread(
     action_tx: Sender<InboundAction>,
     stop: Arc<AtomicBool>,
     ready: Arc<(Mutex<bool>, Condvar)>,
+    metrics: Arc<Mutex<LinkMetrics>>,
 ) {
     // 能力清单：仅上报节点实际具备且启用的能力（AC-XS-14）；`log.report@1` 随日志上报开关。
     let mut capabilities = vec![
@@ -919,6 +947,19 @@ fn run_link_thread(
 
         // 节点状态变更（`node.status@v1`，P0）：上线/降级/离线；字段取自主循环刷新的快照。
         let state = effective_link_state(&client);
+        if let Ok(mut guard) = metrics.lock() {
+            *guard = LinkMetrics {
+                connected: client.is_connected(),
+                state: state.as_str().to_owned(),
+                connect_attempts: client.stats().connect_attempts,
+                reconnect_attempts: client.stats().reconnect_attempts,
+                outbox_len: client.outbox().len(),
+                log_sent,
+                log_dropped: log_queue.dropped(),
+                log_filtered: log_queue.filtered(),
+                log_errors,
+            };
+        }
         if let Some(changed) = status_transition(previous_status, state) {
             let snapshot = options
                 .status_snapshot

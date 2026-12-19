@@ -138,7 +138,7 @@ use crate::command_args;
 use crate::host::{
     CancelledTask, CapabilityViolation, CommandArgsUpdate, CommandRegistration,
     CustomEventRegistration, EmittedEvent, PluginLogLine, PluginRuntime, RuntimeSnapshot,
-    ScheduledTask, SubscriptionUpdate,
+    RuntimeStats, ScheduledTask, SubscriptionUpdate,
 };
 use crate::manifest::{PluginError, PluginLimits, PluginManifest};
 
@@ -164,6 +164,10 @@ pub struct WasmRuntimeStats {
     pub commands_failed: u64,
     pub traps: u64,
     pub rebuilds: u64,
+    /// 事件回调累计耗时（微秒；FR-OPS-06）。
+    pub event_time_us: u64,
+    /// 命令回调累计耗时（微秒；FR-OPS-06）。
+    pub command_time_us: u64,
 }
 
 /// WASM 执行器配额配置（占位默认值，待 FR-PLG-15 定稿；均可在配置/插件 manifest 中收紧）。
@@ -3946,6 +3950,22 @@ impl WasmRuntime {
 }
 
 impl PluginRuntime for WasmRuntime {
+    fn runtime_stats(&self) -> RuntimeStats {
+        let stats = &self.stats;
+        RuntimeStats {
+            loads: stats.loads,
+            unloads: stats.unloads,
+            events_ok: stats.events_ok,
+            events_failed: stats.events_failed,
+            commands_ok: stats.commands_ok,
+            commands_failed: stats.commands_failed,
+            traps: stats.traps,
+            rebuilds: stats.rebuilds,
+            event_time_us: stats.event_time_us,
+            command_time_us: stats.command_time_us,
+        }
+    }
+
     fn load(&mut self, manifest: &PluginManifest, component: &[u8]) -> Result<(), PluginError> {
         let plugin_id = manifest.id.clone();
         if self.instances.contains_key(&plugin_id) {
@@ -4040,6 +4060,7 @@ impl PluginRuntime for WasmRuntime {
                 .unwrap_or(0);
         }
         let config = instance.config.clone();
+        let callback_started = std::time::Instant::now();
         let armed = arm(&mut instance.store, &config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
             Ok(()) => match on_event.call(&mut instance.store, (0, 1)) {
@@ -4051,6 +4072,7 @@ impl PluginRuntime for WasmRuntime {
             },
             Err(error) => Err((None, error.to_string())),
         };
+        self.stats.event_time_us += callback_started.elapsed().as_micros() as u64;
         // 收集本次回调产生的全部副作用（日志/注册/违规/服务端写入/定时任务/取消/事件修改等）。
         let cancelled = instance.store.data().event_cancelled;
         let modified = instance.store.data().event_payload_modified;
@@ -4539,6 +4561,7 @@ impl PluginRuntime for WasmRuntime {
             state.replies.clear();
         }
         let config = instance.config.clone();
+        let callback_started = std::time::Instant::now();
         let armed = arm(&mut instance.store, &config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
             Ok(()) => {
@@ -4552,6 +4575,7 @@ impl PluginRuntime for WasmRuntime {
             }
             Err(error) => Err((None, error.to_string())),
         };
+        self.stats.command_time_us += callback_started.elapsed().as_micros() as u64;
         let replies = std::mem::take(&mut instance.store.data_mut().replies);
         let effects = collect_side_effects(&mut instance.store);
         self.apply_side_effects(plugin_id, effects);

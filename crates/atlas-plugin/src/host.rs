@@ -31,8 +31,29 @@ use crate::signature::{self, SignaturePolicy, TrustStore};
 
 /// 插件执行器接口（WASM 宿主、Python 兼容层或测试替身；宿主不关心实现形态，FR-HOST-01）。
 ///
+/// 执行器运行统计（FR-OPS-06 指标导出用；不含宿主内部细节）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeStats {
+    pub loads: u64,
+    pub unloads: u64,
+    pub events_ok: u64,
+    pub events_failed: u64,
+    pub commands_ok: u64,
+    pub commands_failed: u64,
+    pub traps: u64,
+    pub rebuilds: u64,
+    /// 事件回调累计耗时（微秒）。
+    pub event_time_us: u64,
+    /// 命令回调累计耗时（微秒）。
+    pub command_time_us: u64,
+}
+
 /// 要求 `Send`：宿主可经 `SharedPluginHost`（互斥锁）在控制循环与事件总线监听器之间共享。
 pub trait PluginRuntime: Send {
+    /// 运行统计快照（FR-OPS-06 指标导出用）；默认全零。
+    fn runtime_stats(&self) -> RuntimeStats {
+        RuntimeStats::default()
+    }
     /// 加载一个插件实例（manifest + 组件字节）。
     fn load(&mut self, manifest: &PluginManifest, component: &[u8]) -> Result<(), PluginError>;
     /// 卸载一个插件实例。
@@ -2825,6 +2846,11 @@ impl PluginHost {
             }
         }
         lines
+    }
+
+    /// 执行器运行统计快照（trap 次数、回调次数与累计耗时等；FR-OPS-06）。
+    pub fn runtime_stats(&self) -> RuntimeStats {
+        self.runtime.runtime_stats()
     }
 
     /// (已加载数量, 已安装数量)。

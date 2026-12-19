@@ -5805,3 +5805,123 @@ fn debug_http_request(addr: &str, method: &str, path: &str, token: Option<&str>)
         .unwrap_or_default();
     (status, body)
 }
+
+#[test]
+fn run_metrics_prometheus_endpoint() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dir = temp_dir("p22-metrics");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    // 简单命令插件：`!!ping` → `pong`，用于产生命令耗时与计数。
+    write_dev_plugin_with_permissions(
+        &dir,
+        "metrics_plugin",
+        "1.0.0",
+        &[],
+        &["command.register", "event.listen"],
+        &wat::parse_str(
+            r#"(module
+  (import "atlas" "register_command_with_prefix"
+    (func $register (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "reply" (func $reply (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "!!")
+  (data (i32.const 4) "ping")
+  (data (i32.const 12) "ping")
+  (data (i32.const 32) "pong")
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 2
+    i32.const 4
+    i32.const 4
+    i32.const 12
+    i32.const 4
+    i32.const 0
+    call $register
+    drop
+    i32.const 0)
+  (func (export "atlas_on_event") (param i64 i64) (result i32) i32.const 0)
+  (func (export "atlas_on_command") (param i64 i64 i32 i64) (result i32)
+    i32.const 32
+    i32.const 4
+    call $reply
+    drop
+    i32.const 0))"#,
+        )
+        .unwrap(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nmetrics_enabled: true\nmetrics_bind: 127.0.0.1:{port}\nmetrics_token: metrics-secret\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!ping\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(600));
+
+    let addr = format!("127.0.0.1:{port}");
+    let (status, _) = debug_http_request(&addr, "GET", "/metrics", None);
+    assert_eq!(status, 401);
+    let (status, body) = debug_http_request(&addr, "GET", "/metrics", Some("metrics-secret"));
+    assert_eq!(status, 200, "{body}");
+    for needle in [
+        "atlas_queue_depth{queue=\"log_report\"}",
+        "atlas_queue_depth{queue=\"link_outbox\"}",
+        "atlas_event_dispatch_latency_seconds{quantile=\"0.5\"}",
+        "atlas_event_dispatch_latency_seconds{quantile=\"0.9\"}",
+        "atlas_event_dispatch_latency_seconds{quantile=\"0.99\"}",
+        "atlas_plugin_event_duration_seconds_sum",
+        "atlas_plugin_command_duration_seconds_sum",
+        "atlas_plugin_command_duration_seconds_count 1",
+        "atlas_plugin_traps_total 0",
+        "atlas_log_lines_total",
+        "atlas_log_lines_per_second",
+        "atlas_link_connected 0",
+        "atlas_link_state{state=\"offline\"} 1",
+        "atlas_link_reconnect_attempts_total",
+        "atlas_plugins_loaded 1",
+    ] {
+        assert!(body.contains(needle), "missing {needle}\n{body}");
+    }
+    let (status, _) = debug_http_request(&addr, "POST", "/metrics", Some("metrics-secret"));
+    assert_eq!(status, 405);
+    let (status, _) = debug_http_request(&addr, "GET", "/nope", Some("metrics-secret"));
+    assert_eq!(status, 404);
+
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "[MCDR] 指标导出：http://127.0.0.1:{port}/metrics（Prometheus 文本格式）"
+        )),
+        "stdout={stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
