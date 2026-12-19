@@ -40,6 +40,7 @@
 //!
 //! 待实现：`preference` 子命令、配置对象/数组值 host API、模块其他下发动作（server/reload/query 等）。
 
+mod audit;
 mod debug_http;
 mod link;
 mod log_report;
@@ -81,7 +82,7 @@ use crate::player_observe::{find_by_name, find_by_uuid, read_usercache};
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  atlas-cli --version"
+        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli --version"
     );
     std::process::exit(2);
 }
@@ -197,6 +198,7 @@ fn main() {
         Some("plugin") => cmd_plugin(&args),
         Some("storage") => cmd_storage(&args),
         Some("migrate") => cmd_migrate(&args),
+        Some("audit") => cmd_audit(&args),
         _ => usage(),
     };
     std::process::exit(code);
@@ -521,6 +523,10 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             return 1;
         }
     };
+    let mut audit_log = audit::AuditLog::open(
+        &controller.runtime().layout.workdir().to_path_buf(),
+        &controller.runtime().config,
+    );
     let mut log_window: std::collections::VecDeque<(u64, u64, u64)> =
         std::collections::VecDeque::new();
     let mut log_lines_total = 0u64;
@@ -608,7 +614,23 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         if !console_closed {
             loop {
                 match console.try_recv() {
-                    Ok(line) => messages.extend(controller.poll_console(&line, gate.as_mut(), now)),
+                    Ok(line) => {
+                        let cmd_messages = controller.poll_console(&line, gate.as_mut(), now);
+                        if !line.trim().is_empty() {
+                            let result = audit::console_result(&cmd_messages);
+                            let target: String = line.trim().chars().take(256).collect();
+                            audit_log.record(
+                                "console",
+                                "console",
+                                "console",
+                                "console.command",
+                                &target,
+                                result,
+                                "",
+                            );
+                        }
+                        messages.extend(cmd_messages);
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         console_closed = true;
@@ -785,6 +807,16 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         if let Some(handle) = link_handle.as_ref() {
             while let Some(action) = handle.try_recv_action() {
                 let ts_event = (now / 1000) as i64;
+                let (audit_action, audit_target, audit_event_id) = audit::describe_inbound(&action);
+                audit_log.record(
+                    "remote",
+                    "module",
+                    "atlas:module",
+                    audit_action,
+                    &audit_target,
+                    "accepted",
+                    &audit_event_id,
+                );
                 match action {
                     InboundAction::ConsoleCommand { event_id, command } => {
                         if command.is_empty()
@@ -1668,6 +1700,25 @@ fn cmd_builtin(args: &[String]) -> i32 {
             event.payload.len()
         );
     }
+    {
+        let audit_result = match &outcome {
+            CommandOutcome::Handled { ok: true, .. } => "ok",
+            CommandOutcome::Handled { ok: false, .. } => "error",
+            CommandOutcome::NotBuiltin => "error",
+        };
+        let mut audit_log =
+            audit::AuditLog::open(&runtime.layout.workdir().to_path_buf(), &runtime.config);
+        let target: String = line.trim().chars().take(256).collect();
+        audit_log.record(
+            "console",
+            "console",
+            "console",
+            "console.command",
+            &target,
+            audit_result,
+            "",
+        );
+    }
     match outcome {
         CommandOutcome::NotBuiltin => {
             eprintln!(
@@ -1965,6 +2016,95 @@ fn cmd_migrate(args: &[String]) -> i32 {
         return 1;
     }
     0
+}
+
+/// `atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]`
+/// （FR-SEC-01：哈希链审计日志的查看/校验/导出；只读，不修改日志）。
+fn cmd_audit(args: &[String]) -> i32 {
+    let sub = args.get(1).map(String::as_str).unwrap_or("tail");
+    let workdir = std::path::PathBuf::from(dir_arg(args));
+    match sub {
+        "tail" => {
+            let count = flag_arg(args, "--n")
+                .and_then(|text| text.parse::<usize>().ok())
+                .unwrap_or(20);
+            let (entries, errors) = audit::read_entries(&workdir, None, None);
+            for error in errors {
+                eprintln!("atlas-cli audit: {error}");
+            }
+            let start = entries.len().saturating_sub(count);
+            for entry in &entries[start..] {
+                println!(
+                    "seq={} ts={} source={} actor={} principal={} action={} target={} result={} event_id={} hash={}…",
+                    entry.seq,
+                    entry.ts,
+                    entry.source,
+                    entry.actor,
+                    entry.principal,
+                    entry.action,
+                    entry.target,
+                    entry.result,
+                    entry.event_id,
+                    &entry.hash[..16.min(entry.hash.len())]
+                );
+            }
+            println!("entries={}", entries.len());
+            0
+        }
+        "verify" => {
+            let logs_dir = workdir.join("logs");
+            let report = audit::verify(&logs_dir);
+            if report.ok {
+                println!(
+                    "audit verify: ok（entries={}, segments={}）",
+                    report.entries, report.segments
+                );
+                0
+            } else {
+                eprintln!(
+                    "audit verify: FAILED（entries={}, segments={}）",
+                    report.entries, report.segments
+                );
+                for error in &report.errors {
+                    eprintln!("  - {error}");
+                }
+                1
+            }
+        }
+        "export" => {
+            let since = flag_arg(args, "--since").and_then(|text| text.parse::<u64>().ok());
+            let until = flag_arg(args, "--until").and_then(|text| text.parse::<u64>().ok());
+            let format = flag_arg(args, "--format").unwrap_or_else(|| "jsonl".to_owned());
+            let (entries, errors) = audit::read_entries(&workdir, since, until);
+            for error in errors {
+                eprintln!("atlas-cli audit: {error}");
+            }
+            let rendered = match audit::render_export(&entries, &format) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("atlas-cli audit: {error}");
+                    return 2;
+                }
+            };
+            if let Some(output) = flag_arg(args, "--output") {
+                let path = std::path::PathBuf::from(&output);
+                if let Err(error) = std::fs::write(&path, &rendered) {
+                    eprintln!("atlas-cli audit: 写入 {} 失败：{error}", path.display());
+                    return 2;
+                }
+                println!("exported: {} entries -> {}", entries.len(), path.display());
+            } else {
+                print!("{rendered}");
+            }
+            0
+        }
+        other => {
+            eprintln!(
+                "atlas-cli audit: 未知子命令 `{other}`（用法：audit tail|verify|export [--dir PATH]）"
+            );
+            2
+        }
+    }
 }
 
 fn signature_label(verdict: &atlas_plugin::signature::SignatureVerdict) -> &'static str {

@@ -7,6 +7,7 @@ edition.workspace = true
 atlas-core = { path = "../atlas-core" }
 atlas-link = { path = "../atlas-link" }
 atlas-plugin = { path = "../atlas-plugin" }
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

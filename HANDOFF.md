@@ -8,9 +8,10 @@
 - 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P15 批次 + **P16 系统信息（`sysinfo`）**（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **340 通过 / 0 失败**（core 87、link 67、plugin 102、plugin-sdk 2、cli 82 = 26 单元 + 56 集成）。
+- 测试：`cargo test --workspace` → **344 通过 / 0 失败**（core 87、link 67、plugin 102、plugin-sdk 2、cli 86 = 29 单元 + 57 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P23 审计日志（FR-SEC-01）**（USAGE §3.1 / §11.27）：`logs/audit.log` JSONL + SHA-256 哈希链；字段 ts/source/actor/principal/action/target/result/event_id/seq/prev_hash/hash；`run` 审计控制台命令与远程动作（受理 accepted；actor=module、principal=atlas:module）、`cmd` 审计一次性命令；写入失败仅告警不阻塞；轮转（`audit_max_file_bytes`）+ 保留期（`audit_retention_days`）+ 锚点；`atlas-cli audit tail|verify|export`；测试 `audit.rs` 单元（3）、CLI e2e `run_audit_log_verify_export_and_tamper`。
 - **P22 指标导出（FR-OPS-06）**（USAGE §3.1 / §11.26）：`metrics_enabled`/`metrics_bind`/`metrics_token`/`metrics_token_file`；Prometheus `GET /metrics`（默认关闭；非回环需 token）；队列深度、事件延迟 p50/p90/p99、插件回调耗时、trap/重建/失败、日志吞吐、链路状态/重连/outbox；与日志上报独立；测试 `metrics.rs` 单元（2）、`event.rs` 延迟单元（1）、`p22_features.rs`（1）、CLI e2e `run_metrics_prometheus_endpoint`。
 - **P21 节点调试口（FR-XS-14）**（USAGE §3.1 / §11.25）：`debug_http_enabled`/`debug_http_bind`/`debug_http_token`/`debug_http_token_file`；仅回环绑定、显式 token、常量时间比较；只读 `GET /health` `/status` `/plugins` `/failures`；主循环刷新快照；无 HTML/CORS/写操作；测试 `debug_http.rs` 单元（2）、CLI e2e `run_debug_http_loopback_auth_and_status`。
 - **P20 迁移预检（FR-EVO-03）**（USAGE §11.24、PLUGIN_DEV §13）：`atlas-cli migrate scan [--dir] [--plugins] [--output] [--strict]`；静态扫描原生/Python 插件，报告缺失依赖、未映射 `atlas.*` 导入（54 项已知表）、旧 ABI、未签名、`.disabled` 与 Python MCDR API；不加载插件/不启动服务端；`--strict` high→退出 1；测试 `migrate.rs` 单元（2）、CLI e2e `migrate_scan_report_strict_and_output_file`。
@@ -56,7 +57,7 @@ docs/    USAGE.md（使用/ABI/迁移）、PLUGIN_DEV.md（插件开发）、atl
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 340 通过
+cargo test --workspace                      # 当前 344 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -92,13 +93,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-SEC-01 审计；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍缺：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 340，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 344，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -134,7 +135,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 6. 已知缺口 / 下一步优先级
 
 > P0 批次（时钟/server_write/permission_set/一次性定时任务/动态补全/事件取消与裁决/配置 JSON/失败持久化）已落地；以下为剩余项按优先级：
-0. **FR-PLG-15 manifest 配额**：已落地（P17）；**FR-PLG-16 签名信任根/吊销拉取缓存**：已落地（P18，见 USAGE §11.22 / PLUGIN_DEV §10.3）；**FR-CAP-03 磁盘配额与清理**：已落地（P19，见 USAGE §11.23 / PLUGIN_DEV §13）；**FR-EVO-03 迁移预检**：已落地（P20，见 USAGE §11.24 / PLUGIN_DEV §13）；**FR-XS-14 节点调试口**：已落地（P21，见 USAGE §11.25）；**FR-OPS-06 指标导出**：已落地（P22，见 USAGE §11.26）。
+0. **FR-PLG-15 manifest 配额**：已落地（P17）；**FR-PLG-16 签名信任根/吊销拉取缓存**：已落地（P18，见 USAGE §11.22 / PLUGIN_DEV §10.3）；**FR-CAP-03 磁盘配额与清理**：已落地（P19，见 USAGE §11.23 / PLUGIN_DEV §13）；**FR-EVO-03 迁移预检**：已落地（P20，见 USAGE §11.24 / PLUGIN_DEV §13）；**FR-XS-14 节点调试口**：已落地（P21，见 USAGE §11.25）；**FR-OPS-06 指标导出**：已落地（P22，见 USAGE §11.26）；**FR-SEC-01 审计日志**：已落地（P23，见 USAGE §11.27）。
 1. **异步事件监听器（FR-EVT-06）**：当前插件回调同步；后台 HTTP 仅 `http_request_async` 专用；通用异步监听器未实现。
 2. **玩家能力**：玩家观察（FR-EVT-07）已实现（在线列表/UUID/`player_info`）与权限查询（`permission_level`）；按需求文档不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 3. **模块侧能力/系统信息**：按架构 §4/§7，系统信息与文件管理由模块经主机通道/SSH 完成；节点宿主提供 `atlas.sysinfo` 仅供插件读取宿主视角（P16）。
@@ -166,6 +167,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P23 审计易错点：
+  - 哈希链：`hash = SHA-256(prev_hash + "\n" + canonical_fields_json)`（字段顺序 seq/ts/source/actor/principal/action/target/result/event_id/prev_hash）；校验必须用同一 canonical 序列化；`audit.log` 行尾追加 `"hash"` 字段。
+  - 轮转：`audit_max_file_bytes` 写前超限时把活动文件改名为 `audit-<首ts>-<末ts>.log`，链尾保持；`audit_retention_days` 只在启动时清理过期片段并写 `audit.anchor`（最后清理片段的 seq/hash）；活动文件不直接清理。
+  - 写入失败只计数+告警（首次/每 100 次），不阻塞主流程；`cmd` 也会写审计；远程动作载荷无模块用户 ID → `actor=module`/`principal=atlas:module`（占位，待 FR-PERM-03 身份接入）；远程动作记 `result=accepted`，失败详情看 `node.result@v1`。
+  - 控制台结果按输出文本启发式（含 失败/错误/未知/权限不足/无法/拒绝/未找到 → error）；`audit verify` 失败退出 1；`export --since/--until` 闭区间。
 - P22 指标导出易错点：
   - 默认关闭；`metrics_bind` 默认 `127.0.0.1:18766`；绑定非回环地址必须配 `metrics_token`/`metrics_token_file`；`metrics_token` 可选（回环可不配），配置后 `/metrics` 需 Bearer/X-Atlas-Token。
   - 指标由主循环每轮更新（事件延迟 `EventBus::dispatch_latency_summary` 排序最近 ≤2048 样本；插件耗时来自 `WasmRuntime` 的 `event_time_us`/`command_time_us`；日志吞吐为 5s 窗口；链路指标来自链路线程 `LinkMetrics`）。
@@ -270,18 +276,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（340）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（344）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 340 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 344 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
-## 10. 最近一次大改（P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+## 10. 最近一次大改（P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+
+**P23 审计日志（FR-SEC-01，本轮）**：`logs/audit.log` + SHA-256 链 + 锚点轮转/保留期；run 审计控制台与远程动作、cmd 审计命令；`atlas-cli audit tail|verify|export`；测试 +4（cli 86 = 29 单元 + 57 集成；合计 344）；文档更新 README/USAGE §3.1/§11.27/PLUGIN_DEV §13/HANDOFF。
 
 **P22 指标导出（FR-OPS-06，本轮）**：Prometheus `GET /metrics`（默认关闭；非回环需 token）；队列深度、事件延迟 p50/p90/p99、插件回调耗时、trap/重建/失败、日志吞吐、链路状态/重连/outbox；与日志上报独立；测试 +5（core 87、plugin 102、cli 82，合计 340）；文档更新 README/USAGE §3.1/§11.26/HANDOFF。
 
@@ -428,7 +436,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `EventPayload::Cbor(Vec<u8>)`；新增 `cbor_from_json`/`cbor_to_json`/`emit_event_cbor`（无新增权限；`emit_event_cbor` 复用 `event.listen`）。
 - CBOR 子集编解码迁至 `atlas-core::cbor`；`atlas-link::cbor` re-export 兼容。
 - 测试：317 总计含 P15 增量；新增 `p15_features.rs`（2）、CLI e2e `run_cbor_custom_event_payload`、夹具 `p15_cbor`/`p15_reader`。
-- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-SEC-01 审计；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 ---
 
@@ -437,7 +445,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 新增依赖：`sysinfo = 0.31.4`（`default-features = false, features = ["system"]`，离线缓存可用）。
 - 新增导入 `sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 18 项）；JSON：host/cpu/memory/uptime_seconds/load_average/processes/node；约 100ms 阻塞采样。
 - 测试：当前 317（core 86、link 67、plugin 94、sdk 2、cli 68）；新增 `p16_features.rs`（2）、CLI e2e `run_sysinfo_host_api`、夹具 `p16_sysinfo.wat`。
-- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-SEC-01 审计；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 ---
 
@@ -491,4 +499,14 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - FR-OPS-06：`metrics_enabled`（默认 false）、`metrics_bind`（默认 `127.0.0.1:18766`）、`metrics_token`/`metrics_token_file`；Prometheus 文本 `GET /metrics`；非回环必须 token。
 - 指标：队列深度、事件分发延迟 p50/p90/p99（`EventBus`）、插件回调和耗时（`WasmRuntime` → `PluginHost::runtime_stats`）、trap/重建/失败、日志吞吐（5s 窗口）、链路状态/连接与重连/outbox/日志上报计数；独立于 FR-XS-16 日志上报。
 - 测试：当前 340（core 87、link 67、plugin 102、sdk 2、cli 82 = 26 单元 + 56 集成）；新增 `metrics.rs` 单元（2）、`event.rs` 单元（1）、`p22_features.rs`（1）、CLI e2e `run_metrics_prometheus_endpoint`。
+- 仍未做（按需求文档）：见 HANDOFF §6 与 README/PLUGIN_DEV 的剩余列表。
+
+---
+
+## 附：P23 批次变更（2026-12-19 追加）
+
+- FR-SEC-01：`logs/audit.log`（JSONL + SHA-256 哈希链）；字段 ts/source/actor/principal/action/target/result/event_id/seq/prev_hash/hash；`audit_retention_days`（默认 30）、`audit_max_file_bytes`（默认 8 MiB）；轮转片段与 `audit.anchor`；写入失败仅告警不阻塞。
+- 记录：`run` 控制台命令与模块远程动作（`remote.*`；actor=module、principal=atlas:module、result=accepted）；`cmd` 一次性命令。
+- CLI：`atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]`。
+- 测试：当前 344（core 87、link 67、plugin 102、sdk 2、cli 86 = 29 单元 + 57 集成）；新增 `audit.rs` 单元（3）、CLI e2e `run_audit_log_verify_export_and_tamper`。
 - 仍未做（按需求文档）：见 HANDOFF §6 与 README/PLUGIN_DEV 的剩余列表。

@@ -5925,3 +5925,150 @@ fn run_metrics_prometheus_endpoint() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_audit_log_verify_export_and_tamper() {
+    let dir = temp_dir("p23-audit");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "ping",
+        "1.0.0",
+        &[],
+        &["command.register"],
+        &wat::parse_str(
+            r#"(module
+  (import "atlas" "register_command_with_prefix"
+    (func $register (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "atlas" "reply" (func $reply (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "!!")
+  (data (i32.const 4) "ping")
+  (data (i32.const 12) "ping")
+  (data (i32.const 32) "pong")
+  (func (export "atlas_on_load") (result i32)
+    i32.const 0
+    i32.const 2
+    i32.const 4
+    i32.const 4
+    i32.const 12
+    i32.const 4
+    i32.const 0
+    call $register
+    drop
+    i32.const 0)
+  (func (export "atlas_on_command") (param i64 i64 i32 i64) (result i32)
+    i32.const 32
+    i32.const 4
+    call $reply
+    drop
+    i32.const 0))"#,
+        )
+        .unwrap(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\naudit_retention_days: 30\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin.write_all(b"!!atlas plugin list\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(500));
+    stdin.write_all(b"!!ping\n").unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    // 审计日志存在且包含控制台命令记录。
+    let audit_log = dir.join("logs").join("audit.log");
+    let text = fs::read_to_string(&audit_log).expect("audit.log written");
+    assert!(text.contains("\"action\":\"console.command\""), "{text}");
+    assert!(text.contains("!!atlas plugin list"), "{text}");
+    assert!(text.contains("\"source\":\"console\""), "{text}");
+    assert!(text.contains("\"prev_hash\":\"0000000000000000"), "{text}");
+
+    // verify：哈希链完整 → 退出 0。
+    let verify = Command::new(bin())
+        .args(["audit", "verify", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let verify_out = String::from_utf8_lossy(&verify.stdout);
+    let verify_err = String::from_utf8_lossy(&verify.stderr);
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "out={verify_out}\nerr={verify_err}"
+    );
+    assert!(verify_out.contains("audit verify: ok"), "{verify_out}");
+
+    // tail / export。
+    let tail = Command::new(bin())
+        .args(["audit", "tail", "--dir"])
+        .arg(&dir)
+        .args(["--n", "10"])
+        .output()
+        .unwrap();
+    let tail_out = String::from_utf8_lossy(&tail.stdout);
+    assert!(tail.status.success());
+    assert!(tail_out.contains("action=console.command"), "{tail_out}");
+    let csv_path = dir.join("audit.csv");
+    let export = Command::new(bin())
+        .args(["audit", "export", "--dir"])
+        .arg(&dir)
+        .args(["--format", "csv", "--output"])
+        .arg(&csv_path)
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let csv = fs::read_to_string(&csv_path).unwrap();
+    assert!(
+        csv.starts_with(
+            "seq,ts,source,actor,principal,action,target,result,event_id,prev_hash,hash"
+        ),
+        "{csv}"
+    );
+    assert!(csv.contains("console.command"), "{csv}");
+
+    // 篡改 → verify 失败并指出哈希不匹配。
+    let tampered = text.replacen("!!atlas plugin list", "!!atlas plugin unload", 1);
+    fs::write(&audit_log, tampered).unwrap();
+    let verify2 = Command::new(bin())
+        .args(["audit", "verify", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(verify2.status.code(), Some(1));
+    let verify2_err = String::from_utf8_lossy(&verify2.stderr);
+    assert!(verify2_err.contains("哈希不匹配"), "{verify2_err}");
+    let _ = fs::remove_dir_all(&dir);
+}

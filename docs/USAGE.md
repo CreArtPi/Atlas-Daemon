@@ -161,6 +161,8 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `metrics_enabled` | `false` | 是否启用 Prometheus 指标导出（FR-OPS-06；默认关闭；显式开启） |
 | `metrics_bind` | `127.0.0.1:18766` | 指标端点监听地址（推荐回环；绑定非回环地址时必须配置 token） |
 | `metrics_token` | 空 | 指标端点 Bearer token（配置后所有请求需 `Authorization: Bearer` 或 `X-Atlas-Token`；也支持 `metrics_token_file`） |
+| `audit_retention_days` | `30` | 审计日志保留期（天；0=不清理；启动时清理过期轮转片段并写锚点） |
+| `audit_max_file_bytes` | `8388608` | 单个审计活动文件上限（字节；0=不轮转；写前超限轮转为 `logs/audit-<首ts>-<末ts>.log`） |
 | `node_logs.max_file_mb` | `16` | 单活动文件上限；超过即同日轮转（`MCDR-<日期>[-N].log`） |
 
 容量清理后仍放不下、或写入失败（磁盘满/权限）：本行丢弃并**降级**——打印一次 `[node-log]` 告警、累计 `dropped_lines`/`write_errors`（退出时输出 `[node-log]` 统计），不阻塞主循环、不影响链路上报。当前只落运行日志；跨服追踪日志与审计日志尚未由节点产生。
@@ -679,7 +681,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-SEC-01 审计；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）或 `EventPayload::Cbor`（`cbor:<hex>`，P15）；插件可修改生效载荷（`event_set_payload`/`event_set_info_message`）并全局取消（`event_cancel`）；插件转发优先级 500（先于默认 1000 内置监听器）；已执行监听器/模块上报不回滚；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
@@ -693,7 +695,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 340 个）
+# 工作区测试（当前 344 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -967,3 +969,20 @@ cargo test -p atlas-cli --test cli
 - 与 FR-XS-16 的边界：指标导出不写 `log.entry@v1`、不占用日志上报队列/限速；日志上报仍走原有链路。
 - 抓取示例：`curl -H "Authorization: Bearer <token>" http://127.0.0.1:18766/metrics`。
 - 测试：`metrics.rs` 单元（2：配置校验/非回环 token、Prometheus 渲染与端点鉴权/405/404）；`event.rs` 单元（1：分发延迟摘要）；`p22_features.rs`（1：插件回调耗时/trap 统计）；CLI e2e `run_metrics_prometheus_endpoint`（run 启动后抓取并校验指标行与鉴权）。
+
+### 11.27 P23 批次新增：审计日志（FR-SEC-01，追加写 + 哈希链、可校验/导出）
+
+- 存储：`<node>/logs/audit.log`（JSONL，一行一条）；轮转片段 `logs/audit-<首ts>-<末ts>.log`；锚点 `logs/audit.anchor`（`{"last_seq","last_hash"}`）。
+- 条目字段：`seq`、`ts`（Unix 秒）、`source`（`console`/`remote`）、`actor`（原始操作者）、`principal`（映射后的权限主体）、`action`、`target`、`result`、`event_id`、`prev_hash`、`hash`。
+- 防篡改：`hash = SHA-256(prev_hash + "\n" + canonical_fields_json)`；`prev_hash` 链式连接上一条（首条为 `0`×64 或锚点 `last_hash`）；`audit verify` 校验哈希、`prev_hash` 连续性、`seq` 连续性；任意字段篡改/删行/断链均报错并退出 1。
+- 记录范围（当前原型）：
+  - 控制台输入（`run` 主循环的每一行非空控制台命令，`cmd` 的一次性命令）：`action=console.command`、`actor=console`、`principal=console`、`result` 由输出启发式判断（含失败/错误/未知/权限不足/无法/拒绝/未找到 → `error`，否则 `ok`）；
+  - 模块下发远程动作：`action=remote.console.command|remote.server.control|remote.reload|remote.query|remote.perm.apply|remote.player.observe|remote.bridge.message`、`source=remote`、`actor=module`、`principal=atlas:module`、`result=accepted`（受理即记；执行结果另经 `node.result@v1` 上报）；`event_id` 为下行事件 ID；
+- 保留期与轮转：`audit_retention_days`（默认 30；启动时清理过期轮转片段并更新锚点；0=不清理）；`audit_max_file_bytes`（默认 8 MiB；写前超限轮转，链跨片段保持连续；0=不轮转）。当前 **不清理活动文件**（活动文件随轮转进入片段后再按保留期清理）。
+- 写入失败：`try_append` 失败仅计数并告警（首次及每 100 次 stderr `[MCDR] 审计写入失败（累计 N 次，不阻塞主流程）`），不阻塞主循环。
+- CLI：
+  - `atlas-cli audit tail [--dir PATH] [--n N]`（最近 N 条摘要）；
+  - `atlas-cli audit verify [--dir PATH]`（通过退出 0；失败退出 1 并列出错误）；
+  - `atlas-cli audit export [--dir PATH] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]`（默认 JSONL 输出到 stdout；CSV 含表头）。
+- 已知限制：远程动作载荷当前不含模块用户 ID，`actor=module`/`principal=atlas:module` 为占位（FR-PERM-03 的 `atlas:<模块用户ID>` 待模块鉴权身份接入）；远程动作审计记录受理结果，失败详情以 `node.result@v1`/`node.error@v1` 为准；仅控制台与远程动作已接入审计（插件 host API 拒绝/权限违规仍走失败记录/指标，尚未写入审计）；`audit.anchor` 仅用于保留期清理后的链校验。
+- 测试：`audit.rs` 单元（3：链/篡改、轮转/锚点、导出与远程动作描述）；CLI e2e `run_audit_log_verify_export_and_tamper`（run 生成审计 → verify ok → tail/export CSV → 篡改后 verify 失败并报哈希不匹配）。
