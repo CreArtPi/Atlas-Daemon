@@ -278,6 +278,13 @@ config:                      # 可选：插件配置默认值（加载时合并�
   greeting: hello
   count: 7
   enabled: true
+limits:                      # 可选：沙箱配额声明（FR-PLG-15；只能收紧，超过宿主上限拒绝加载）
+  memory_bytes: 33554432
+  fuel_per_call: 10000000
+  epoch_deadline_ticks: 2
+  max_wasm_stack_bytes: 262144
+  max_handles: 32
+  max_instances: 1
 ```
 
 可声明权限（当前清单，原型草案，共 18 项）：`event.listen`、`command.register`、`config.read`、`config.write`、`storage.read`、`storage.write`、`files.read`、`files.write`、`files.external`、`http.request`、`rpc.call`、`rpc.export`、`system.read`、`permission.read`、`permission.write`、`server.write`、`task.spawn`、`gate.decide`。
@@ -285,6 +292,7 @@ config:                      # 可选：插件配置默认值（加载时合并�
 - 事件回调需要 `event.listen`；注册命令需要 `command.register`（未声明时的注册会被拒绝并记录 `stage="command"` 失败）；配置 API 未声明对应权限时调用返回 `-3` 并记录 `stage="permission"` 违规（不自动禁用）。
 - 依赖不变量：已加载插件的依赖必须已加载且版本满足；`unload`/`disable` 遇已加载依赖者拒绝；缺失/版本不符/循环依赖明确报错。
 - `config`：可选的插件配置默认值映射（标量/嵌套映射；不能为 null）；加载插件时合并进 `config/<plugin_id>/config.yml`（只补缺失键，已有值保留并写回），随后 `atlas_on_load` 即可读到；未启用配置存储时跳过。
+- `limits`：可选的沙箱配额声明（FR-PLG-15）；字段均可省略，只能 **≤ 宿主上限**（默认：内存 64 MiB、fuel 50,000,000/次、epoch deadline 4、栈 512 KiB、句柄 64、并发实例 1）；超过上限/为 0/未知字段拒绝加载；未声明字段沿用宿主默认。
 - 文件须为 UTF-8（带 BOM 也可解析）。
 
 ### 5.3 写一个 WASM 插件（原型 ABI v1 + 命令扩展）
@@ -377,7 +385,7 @@ config:                      # 可选：插件配置默认值（加载时合并�
 - 命令权限：调用者等级 ≥ 注册时声明的 `level` 才执行；**控制台=owner(4)**，游戏内玩家按 `permission.yml`（`level` 等级与内置命令一致：`guest`/`user`/`helper`/`admin`/`owner`）。权限不足时回复 `[MCDR] 权限不足：命令 `<trigger>` 需要 <level> (<n>) 权限`（`<trigger>` 为完整触发词，如 `@@bar`）。插件命令不经过 `!!atlas` 根 admin 门：level 0–2 的插件命令低权限玩家可用。
 - **命令参数规格与补全**（`atlas.set_command_args_with_prefix(prefix, name, spec)`；旧 ABI `set_command_args(name, spec)` 默认前缀 `!!`）：在 `register_command*` 之后调用，声明形如 `<player> [count:1|2|3]` 的规格——`<name>` 必填、`[name]` 可选、`name:a|b|c` 为带补全候选（候选仅作建议，**不强制校验取值**；参数按空白分隔，不支持引号/转义）。宿主据此：按完整触发词校验归属/存在性；校验参数数量（过少/过多 → `参数错误：...；用法 `<trigger> <usage>``，不调用回调）；在 `!!help` 与 `plugin info` 显示完整触发词与用法（如 `@foo <who> [times]`、`!!give <player> [count]`）；`PluginControl::plugin_suggest(trigger, args_prefix)` 返回当前输入位置的候选；`BuiltinCommands::suggest_with_plugins`：输入 `!!` 补 `!!pb` 等完整触发词（含内置 `!!atlas`）、`@`/`@@` 补对应前缀触发词、`!!atlas ` 只补内置子命令不出现插件子命令、触发词后接空白/参数补参数候选；插件导出 `atlas_on_complete` 时优先用动态候选（为空/失败回退静态 spec；CLI 当前无交互式 Tab 补全，API 供宿主/前端/测试使用）。非法规格 ABI 返回 `-2`（插件侧可处理）；语法合法但命令未注册或不属于该插件时，宿主记录 `stage="command"` 失败并忽略该规格。
 - 回复行由内置命令层加 `[MCDR] ` 前缀输出/回给玩家（游戏内经 `tell`）。
-- 配额与故障（默认占位值，可通过 `WasmRuntimeConfig` 调整，CLI 目前用默认值）：内存 64 MiB、fuel 50,000,000/次、epoch tick 5 ms + deadline 4、栈 512 KiB、句柄 64；实例化阶段同额度。trap（`OutOfFuel`/`Interrupt`/`StackOverflow`/`UnreachableCodeReached` 等）或非零返回码 → 记录失败；**trap 后下一次回调前惰性重建实例**；**连续 3 次事件失败自动卸载（禁用）**（`FailurePolicy` 默认 3，`plugin load`/`reload` 可重试）。
+- 配额与故障：宿主默认（`WasmRuntimeConfig`；CLI 用默认值）内存 64 MiB、fuel 50,000,000/次、epoch tick 5 ms + deadline 4、栈 512 KiB、句柄 64、并发实例 1；插件可在 manifest `limits` 声明更低值（超过宿主上限拒绝加载；FR-PLG-15）；生效配额按插件保存；实例化阶段同额度。trap（`OutOfFuel`/`Interrupt`/`StackOverflow`/`UnreachableCodeReached` 等）或非零返回码 → 记录失败；**trap 后下一次回调前惰性重建实例**；**连续 3 次事件失败自动卸载（禁用）**（`FailurePolicy` 默认 3，`plugin load`/`reload` 可重试）。
 - Rust 特别注意：`panic!` 在 wasm32 上以 `unreachable` trap 结束（`UnreachableCodeReached`，含 backtrace），由宿主隔离；不要依赖 unwind。`std`（`format!`/`Vec` 等）可用；Rust cdylib 的 `(start)` 构造器由宿主在实例化阶段执行（已有 fuel 预算）。
 
 **最小 Rust 示例**（完整见 `spike/rust-plugin/plugin/src/lib.rs`）：
@@ -655,7 +663,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
-- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-09/AC-PLG-11 大 payload 共享内存边界（现用句柄）；FR-PLG-15 manifest 逐插件配额声明；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置。
+- **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-09/AC-PLG-11 大 payload 共享内存边界（现用句柄）；FR-PLG-15 manifest 逐插件配额声明；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）或 `EventPayload::Cbor`（`cbor:<hex>`，P15）；插件可修改生效载荷（`event_set_payload`/`event_set_info_message`）并全局取消（`event_cancel`）；插件转发优先级 500（先于默认 1000 内置监听器）；已执行监听器/模块上报不回滚；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
 - **游戏内回复**用 `tell`（非 MCDR 的 `tellraw`）；普通聊天不处理；跨服广播由模块从 `log.entry@v1` 提取（节点不预提取）；日志条目已可上报原型（见 §6）。
@@ -669,7 +677,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 317 个）
+# 工作区测试（当前 320 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -881,3 +889,11 @@ cargo test -p atlas-cli --test cli
 - 新增权限：`system.read`（`KNOWN_PERMISSIONS` 共 18 项；旧 manifest 无需改动）。
 - 新增导入：`sysinfo(out_ptr, out_len) -> i32`；返回 JSON：`host`（hostname/os/os_version/kernel/distribution）、`cpu`（cores/global_usage_percent/brand）、`memory`（total/used/available/swap 字节）、`uptime_seconds`、`load_average`（one/five/fifteen）、`processes`、`node`（pid/os/arch/version）。
 - 语义/限制：每次调用重新采集（CPU 占用约 100ms 二次采样，同步阻塞）；CPU 占用/内存/进程数为宿主机器整体值（非游戏服务端进程单独统计）；Windows 上 `load_average` 通常为 0；输出 ≤64 KiB；无缓存/无异步；不含磁盘/网络/GPU/逐进程明细；`run`/`cmd` 均可用。
+
+### 11.21 P17 批次新增：manifest 沙箱配额（FR-PLG-15，向后兼容）
+
+- manifest 新增可选 `limits` 映射：`memory_bytes`、`fuel_per_call`、`epoch_deadline_ticks`、`max_wasm_stack_bytes`、`max_handles`、`max_instances`（均可省略；正整数）。
+- 规则：只能低于或等于宿主上限（默认内存 64 MiB、fuel 50,000,000/次、epoch deadline 4、栈 512 KiB、句柄 64、并发实例 1）；超过宿主上限、为 0、未知字段 → 加载失败（`stage=load`/manifest 错误）；未声明字段沿用宿主默认。
+- 生效：`WasmRuntime` 按插件保存生效配额（`WasmRuntime::effective_config(id)`）；`StoreLimits`、fuel/epoch、回调句柄上限与栈均按生效值执行；`max_instances` 当前宿主上限为 1（单实例/插件）。
+- 超限：内存超限实例化失败/内存增长 trap；fuel/epoch 超限 trap 并记录（事件失败计入连续失败，达阈值自动禁用，重建/禁用按既有失败策略）；句柄不足在回调前拒绝并记录；命令失败不计入自动禁用连续计数。
+- 测试：`p17_features.rs`（3：生效配额与 to_yaml 往返、句柄/fuel trap 记录、超上限与非法 limits 拒绝）；夹具 `p17_limits.wat`/`p17_loop.wat`。

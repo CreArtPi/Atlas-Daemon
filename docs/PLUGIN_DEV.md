@@ -138,6 +138,10 @@ permissions:
   - config.read
   - config.write
 dependencies: []
+limits:              # 可选：沙箱配额（FR-PLG-15；只能低于/等于宿主上限）
+  memory_bytes: 33554432
+  fuel_per_call: 10000000
+  max_handles: 32
 ```
 
 ### 2.4 `src/lib.rs`
@@ -474,7 +478,24 @@ loads: 1
 - 已加载插件依赖不变量：已加载插件的依赖必须已加载且版本满足；`unload`/`disable` 遇到已加载依赖者会被拒绝；缺失/版本不符/循环依赖明确报错（`plugin list`/`load` 消息、`node.error@v1` 的 `NP.node.plugin_dependency_error`）。
 - 加载顺序按依赖拓扑；`reload <id>` 会重载目标 + 已加载的依赖闭包。
 
-### 4.3 `config` 默认值
+### 4.3 `limits` 沙箱配额（FR-PLG-15）
+
+```yaml
+limits:
+  memory_bytes: 33554432        # 线性内存上限（宿主默认 64 MiB）
+  fuel_per_call: 10000000       # 单次回调 fuel（宿主默认 50,000,000）
+  epoch_deadline_ticks: 2       # 墙钟看门狗 tick 数（宿主默认 4；tick=5ms）
+  max_wasm_stack_bytes: 262144  # 栈上限/调用深度（宿主默认 512 KiB；最小 32 KiB）
+  max_handles: 32               # 单次回调句柄上限（宿主默认 64；事件需 ≥2、命令需 ≥3）
+  max_instances: 1              # 并发实例数（当前宿主上限 1）
+```
+
+- 字段均可省略；只能 **≤ 宿主上限**，超过上限/为 0/未知字段 → 加载失败；未声明字段沿用宿主默认。
+- 生效配额按插件保存；`StoreLimits`、fuel/epoch、句柄检查、栈上限均按生效值执行；`max_instances` 当前固定 1。
+- 超限：内存增长失败/内存不足 trap；fuel/epoch 超限 trap 并记录（事件失败计入自动禁用计数）；句柄不足在回调前拒绝并记录失败。
+- 宿主默认可在嵌入场景用 `WasmRuntimeConfig` 收紧；插件不能放宽宿主上限。
+
+### 4.4 `config` 默认值
 
 ```yaml
 config:
@@ -846,6 +867,7 @@ let reply = format!("{}：你好，{target}", command.name);
 - **库插件（P13）**：插件至少导出 `atlas_on_event`/`atlas_on_command`/`atlas_on_rpc` 之一；库插件可只导出 `atlas_on_load` + `atlas_on_rpc`；参与 `dependencies` 加载；`reload_changed`/`reload`/`reloadall` 后 RPC 方法重新导出；无组件模型/共享内存。
 - **SDK 模板工程**：`examples/plugin-template/`（`Cargo.toml`、`manifest.yml`、`src/lib.rs`、`README.md`）；演示事件订阅、`!!hello` 命令、配置默认值与日志/回复；构建 `cargo build --release --target wasm32-unknown-unknown`；已用 `cargo check --manifest-path examples/plugin-template/Cargo.toml --target wasm32-unknown-unknown` 验证；修复 SDK `PermissionLevel::as_u8`。
 - **系统信息（P16）**：`sysinfo`（`system.read`；`sysinfo` 0.31.4 `system` 特性）返回 JSON：`host`（hostname/os/os_version/kernel/distribution）、`cpu`（cores/global_usage_percent/brand）、`memory`（total/used/available/swap 字节）、`uptime_seconds`、`load_average`（one/five/fifteen）、`processes`、`node`（pid/os/arch/version）；每次调用重新采集，CPU 占用约 100ms 二次采样（同步阻塞）；为宿主机器整体值（非服务端进程单独统计）；Windows `load_average` 通常为 0；无缓存/异步/磁盘/网络/GPU/逐进程明细；`run`/`cmd` 可用。
+- **manifest 配额（P17 / FR-PLG-15）**：`limits`（`memory_bytes`/`fuel_per_call`/`epoch_deadline_ticks`/`max_wasm_stack_bytes`/`max_handles`/`max_instances`）；只能收紧、不得超过宿主上限；生效配额按插件保存；超限 trap/记录/重建或禁用；`max_instances` 宿主上限 1。
 - **CBOR 结构化载荷（P15）**：`EventPayload::Cbor`；`cbor_from_json`/`cbor_to_json`（JSON 子集 ↔ CBOR；≤8192；`-2`/`-6`；字节串/非文本映射键不能转 JSON）；`emit_event_cbor`（`event.listen`；须先 `register_event`；CBOR 合法；≤8192；与文本自定义事件合计 ≤32/回调、≤64/轮）；字段 `kind=cbor`/`cbor.hex`/`cbor.byte_length`、payload 文本 `cbor:<hex>`；CLI 打印 `[event] name | cbor:<hex>`；SDK 同步 `EventPayload::Cbor` 与包装；CBOR 模块位于 `atlas-core::cbor`（`atlas-link::cbor` re-export 兼容）。
 - 夹具与测试（P11–P13）：`crates/atlas-plugin/tests/p11_features.rs`（2：异步回复事件、缺权限）；`p12_features.rs`（2：外部文件读写列删、越界与缺权限）；`p13_features.rs`（2：库插件依赖加载、热重载更新 RPC）；夹具 `p13_lib.wat`/`p13_lib_v2.wat`/`p13_client.wat`；CLI e2e `run_async_http_delivers_response_event`、`run_library_plugin_rpc_and_hot_reload`。
 
@@ -1026,7 +1048,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 - **签名**：本地静态信任根与吊销列表；无在线拉取/缓存、证书链/时间戳、独立签名密钥库与轮换；默认策略 `warn` 待定稿；`.atlas` 包格式/签名字段为原型。
 - **Python 插件**：不支持（`atlas-python-compat` 骨架）。
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
-- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-09/AC-PLG-11 大 payload 共享内存边界（现用句柄）；FR-PLG-15 manifest 逐插件配额声明；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置。**
+- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-PLG-09/AC-PLG-11 大 payload 共享内存边界（现用句柄）；FR-PLG-15 manifest 逐插件配额声明；FR-PLG-16 吊销列表/信任根刷新/签名过期细节；FR-CAP-03 插件数据与缓存配额；FR-SEC-01 审计；FR-OPS-06 指标导出；FR-XS-14 调试口；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
 
 ---
 
@@ -1121,6 +1143,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atl
 | `crates/atlas-plugin/tests/fixtures/{p15_cbor,p15_reader}.wat` | P15 夹具：CBOR 编解码+派发、CBOR 字段读取 |
 | `crates/atlas-plugin/tests/fixtures/p16_sysinfo.wat` | P16 夹具：`!!sysinfo` 调用 `atlas.sysinfo` 回复 JSON |
 | `crates/atlas-plugin/tests/p16_features.rs` | P16 集成测试（2 个）：系统信息 JSON 字段、缺权限拒绝 |
+| `crates/atlas-plugin/tests/p17_features.rs` | P17 集成测试（3 个）：manifest 配额生效/往返、句柄与 fuel 超限记录、超上限与非法声明拒绝 |
+| `crates/atlas-plugin/tests/fixtures/{p17_limits,p17_loop}.wat` | P17 夹具：命令插件、死循环事件插件 |
 | `examples/plugin-template/` | Rust SDK 最小插件模板（wasm32 构建；事件/命令/配置示例） |
 | `crates/atlas-plugin/tests/fixtures/{p13_lib,p13_lib_v2,p13_client}.wat` | P13 库插件夹具（仅 RPC 的库、v2、调用方） |
 | `examples/minimal-node/` | 最小可运行示例（WAT 插件 + 假服务端 + `walkthrough.py`；旧 ABI 插件命令为 `!!ping`/`!!adm`） |

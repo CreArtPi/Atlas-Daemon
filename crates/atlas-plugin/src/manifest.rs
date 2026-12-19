@@ -20,6 +20,9 @@
 //!   未登记权限在加载前被拒绝；
 //! - `dependencies`：`"<id>@<约束>"`（省略约束等价 `*`）；约束支持 `*`、`=x.y.z`/`==x.y.z`、
 //!   `>=`、`<=`、`>`、`<`、`^x.y.z`（Cargo 风格兼容约束）；也接受 `{id, requirement}` 映射形式；
+//! - `limits`：可选，插件声明的沙箱配额（FR-PLG-15；只能低于或等于宿主上限，未声明字段沿用宿主默认）：
+//!   `memory_bytes`、`fuel_per_call`、`epoch_deadline_ticks`、`max_wasm_stack_bytes`、`max_handles`、
+//!   `max_instances`（宿主当前单实例/插件，上限 1）；
 //! - 未知顶层字段被拒绝（避免拼写错误被静默忽略）。
 
 use std::fmt;
@@ -324,6 +327,38 @@ impl PluginDependency {
     }
 }
 
+/// 插件声明的沙箱配额（FR-PLG-15；只能收紧，不得超过宿主上限）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PluginLimits {
+    pub memory_bytes: Option<u64>,
+    pub fuel_per_call: Option<u64>,
+    pub epoch_deadline_ticks: Option<u64>,
+    pub max_wasm_stack_bytes: Option<u64>,
+    pub max_handles: Option<u64>,
+    pub max_instances: Option<u64>,
+}
+
+impl PluginLimits {
+    /// 是否声明了任何配额。
+    pub fn is_empty(&self) -> bool {
+        self.memory_bytes.is_none()
+            && self.fuel_per_call.is_none()
+            && self.epoch_deadline_ticks.is_none()
+            && self.max_wasm_stack_bytes.is_none()
+            && self.max_handles.is_none()
+            && self.max_instances.is_none()
+    }
+}
+
+const LIMIT_FIELDS: [&str; 6] = [
+    "memory_bytes",
+    "fuel_per_call",
+    "epoch_deadline_ticks",
+    "max_wasm_stack_bytes",
+    "max_handles",
+    "max_instances",
+];
+
 /// 原生插件 manifest。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifest {
@@ -336,15 +371,18 @@ pub struct PluginManifest {
     ///
     /// 加载插件时宿主将其合并进 `<config>/<plugin_id>/config.yml`（仅补缺失键，不覆盖已有值）。
     pub config_defaults_yaml: String,
+    /// 沙箱配额声明（FR-PLG-15；默认全部沿用宿主上限）。
+    pub limits: PluginLimits,
 }
 
-const ALLOWED_FIELDS: [&str; 6] = [
+const ALLOWED_FIELDS: [&str; 7] = [
     "id",
     "version",
     "entry",
     "permissions",
     "dependencies",
     "config",
+    "limits",
 ];
 
 impl PluginManifest {
@@ -362,6 +400,7 @@ impl PluginManifest {
             permissions,
             dependencies,
             config_defaults_yaml: String::new(),
+            limits: PluginLimits::default(),
         };
         manifest.validate()?;
         Ok(manifest)
@@ -370,6 +409,12 @@ impl PluginManifest {
     /// 设置 `config` 默认值（加载时合并进插件配置；仅补缺失键）。
     pub fn with_config_defaults(mut self, defaults: &Config) -> Self {
         self.config_defaults_yaml = defaults.to_yaml();
+        self
+    }
+
+    /// 设置沙箱配额声明（FR-PLG-15；加载时由执行器校验不得超过宿主上限）。
+    pub fn with_limits(mut self, limits: PluginLimits) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -422,6 +467,18 @@ impl PluginManifest {
             }
             seen_deps.push(&dependency.id);
         }
+        for (name, value) in [
+            ("memory_bytes", self.limits.memory_bytes),
+            ("fuel_per_call", self.limits.fuel_per_call),
+            ("epoch_deadline_ticks", self.limits.epoch_deadline_ticks),
+            ("max_wasm_stack_bytes", self.limits.max_wasm_stack_bytes),
+            ("max_handles", self.limits.max_handles),
+            ("max_instances", self.limits.max_instances),
+        ] {
+            if value == Some(0) {
+                return Err(PluginError::Manifest(format!("limits.{name} 必须为正整数")));
+            }
+        }
         Ok(())
     }
 
@@ -443,6 +500,7 @@ impl PluginManifest {
         let permissions = parse_permissions(config)?;
         let dependencies = parse_dependencies(config)?;
         let config_defaults_yaml = parse_config_defaults(config)?;
+        let limits = parse_limits(config)?;
         let manifest = Self {
             id,
             version,
@@ -450,6 +508,7 @@ impl PluginManifest {
             permissions,
             dependencies,
             config_defaults_yaml,
+            limits,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -480,6 +539,21 @@ impl PluginManifest {
             out.push_str("dependencies:\n");
             for dependency in &self.dependencies {
                 out.push_str(&format!("  - \"{}\"\n", dependency.describe()));
+            }
+        }
+        if !self.limits.is_empty() {
+            out.push_str("limits:\n");
+            for (key, value) in [
+                ("memory_bytes", self.limits.memory_bytes),
+                ("fuel_per_call", self.limits.fuel_per_call),
+                ("epoch_deadline_ticks", self.limits.epoch_deadline_ticks),
+                ("max_wasm_stack_bytes", self.limits.max_wasm_stack_bytes),
+                ("max_handles", self.limits.max_handles),
+                ("max_instances", self.limits.max_instances),
+            ] {
+                if let Some(value) = value {
+                    out.push_str(&format!("  {key}: {value}\n"));
+                }
             }
         }
         if !self.config_defaults_yaml.trim().is_empty() {
@@ -552,6 +626,43 @@ fn parse_permissions(config: &Config) -> Result<Vec<String>, PluginError> {
             "字段 `permissions` 必须是列表".to_owned(),
         )),
     }
+}
+
+fn parse_limits(config: &Config) -> Result<PluginLimits, PluginError> {
+    let Some(value) = config.get("limits") else {
+        return Ok(PluginLimits::default());
+    };
+    let ConfigValue::Map(entries) = value else {
+        return Err(PluginError::Manifest(
+            "字段 `limits` 必须是映射（配额名 → 正整数）".to_owned(),
+        ));
+    };
+    let mut limits = PluginLimits::default();
+    for (key, value) in entries {
+        if !LIMIT_FIELDS.contains(&key.as_str()) {
+            return Err(PluginError::Manifest(format!(
+                "未知的 limits 字段 `{key}`（允许：{}）",
+                LIMIT_FIELDS.join(", ")
+            )));
+        }
+        let Some(number) = value.as_i64() else {
+            return Err(PluginError::Manifest(format!("limits.{key} 必须是正整数")));
+        };
+        if number <= 0 {
+            return Err(PluginError::Manifest(format!("limits.{key} 必须为正整数")));
+        }
+        let number = Some(number as u64);
+        match key.as_str() {
+            "memory_bytes" => limits.memory_bytes = number,
+            "fuel_per_call" => limits.fuel_per_call = number,
+            "epoch_deadline_ticks" => limits.epoch_deadline_ticks = number,
+            "max_wasm_stack_bytes" => limits.max_wasm_stack_bytes = number,
+            "max_handles" => limits.max_handles = number,
+            "max_instances" => limits.max_instances = number,
+            _ => {}
+        }
+    }
+    Ok(limits)
 }
 
 fn parse_dependencies(config: &Config) -> Result<Vec<PluginDependency>, PluginError> {

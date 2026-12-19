@@ -138,7 +138,7 @@ use crate::host::{
     CustomEventRegistration, EmittedEvent, PluginLogLine, PluginRuntime, RuntimeSnapshot,
     ScheduledTask, SubscriptionUpdate,
 };
-use crate::manifest::{PluginError, PluginManifest};
+use crate::manifest::{PluginError, PluginLimits, PluginManifest};
 
 /// 插件日志级别（原型 ABI v1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +300,8 @@ struct WasmState {
 struct WasmInstance {
     module: Module,
     store: Store<WasmState>,
+    /// 该插件生效的配额（宿主上限经 manifest.limits 收紧后的结果；FR-PLG-15）。
+    config: WasmRuntimeConfig,
     on_event: Option<TypedFunc<(i64, i64), i32>>,
     on_load: Option<TypedFunc<(), i32>>,
     on_unload: Option<TypedFunc<(), i32>>,
@@ -3439,11 +3441,72 @@ struct AsyncHttpResult {
     result: Result<String, i32>,
 }
 
+/// 按 FR-PLG-15 计算插件生效配额：manifest 只能低于/等于宿主上限，超过即拒绝加载；
+/// 未声明字段沿用宿主默认；`max_instances` 当前宿主上限为 1（单实例/插件）。
+fn effective_config(
+    host: &WasmRuntimeConfig,
+    limits: &PluginLimits,
+) -> Result<WasmRuntimeConfig, PluginError> {
+    let mut config = host.clone();
+    fn lower(name: &str, declared: Option<u64>, cap: u64) -> Result<Option<u64>, PluginError> {
+        let Some(value) = declared else {
+            return Ok(None);
+        };
+        if value == 0 {
+            return Err(PluginError::Manifest(format!("limits.{name} 必须为正整数")));
+        }
+        if value > cap {
+            return Err(PluginError::Manifest(format!(
+                "limits.{name}={value} 超过宿主上限 {cap}"
+            )));
+        }
+        Ok(Some(value))
+    }
+    if let Some(value) = lower(
+        "memory_bytes",
+        limits.memory_bytes,
+        host.memory_limit_bytes as u64,
+    )? {
+        config.memory_limit_bytes = value as usize;
+    }
+    if let Some(value) = lower("fuel_per_call", limits.fuel_per_call, host.fuel_per_call)? {
+        config.fuel_per_call = value;
+    }
+    if let Some(value) = lower(
+        "epoch_deadline_ticks",
+        limits.epoch_deadline_ticks,
+        host.epoch_deadline_ticks,
+    )? {
+        config.epoch_deadline_ticks = value;
+    }
+    if let Some(value) = lower(
+        "max_wasm_stack_bytes",
+        limits.max_wasm_stack_bytes,
+        host.max_wasm_stack_bytes as u64,
+    )? {
+        config.max_wasm_stack_bytes = value as usize;
+    }
+    if let Some(value) = lower("max_handles", limits.max_handles, host.max_handles as u64)? {
+        config.max_handles = value as usize;
+    }
+    if let Some(value) = lower("max_instances", limits.max_instances, 1)? {
+        if value != 1 {
+            return Err(PluginError::Manifest(format!(
+                "limits.max_instances={value} 超过宿主上限 1"
+            )));
+        }
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 /// wasmtime 执行器：实现 [`PluginRuntime`]，按原型 ABI v1 加载/执行 WASM 插件。
 pub struct WasmRuntime {
     engine: Engine,
     linker: Linker<WasmState>,
     config: WasmRuntimeConfig,
+    /// 各插件生效配额（由宿主上限 + manifest.limits 计算；FR-PLG-15）。
+    effective_configs: BTreeMap<String, WasmRuntimeConfig>,
     instances: BTreeMap<String, WasmInstance>,
     logs: Vec<PluginLog>,
     pending_registrations: Vec<CommandRegistration>,
@@ -3495,6 +3558,7 @@ impl WasmRuntime {
             engine,
             linker,
             config,
+            effective_configs: BTreeMap::new(),
             instances: BTreeMap::new(),
             logs: Vec::new(),
             pending_registrations: Vec::new(),
@@ -3663,6 +3727,11 @@ impl WasmRuntime {
         &self.config
     }
 
+    /// 指定插件当前生效的配额（宿主上限经 manifest.limits 收紧；未加载返回 `None`）。
+    pub fn effective_config(&self, plugin_id: &str) -> Option<&WasmRuntimeConfig> {
+        self.effective_configs.get(plugin_id)
+    }
+
     pub fn stats(&self) -> &WasmRuntimeStats {
         &self.stats
     }
@@ -3685,9 +3754,14 @@ impl WasmRuntime {
         plugin_id: &str,
         permissions: &[String],
     ) -> Result<WasmInstance, PluginError> {
+        let config = self
+            .effective_configs
+            .get(plugin_id)
+            .cloned()
+            .unwrap_or_else(|| self.config.clone());
         let limits = StoreLimitsBuilder::new()
-            .memory_size(self.config.memory_limit_bytes)
-            .table_elements(self.config.table_elements)
+            .memory_size(config.memory_limit_bytes)
+            .table_elements(config.table_elements)
             .build();
         let state = WasmState {
             handles: Vec::new(),
@@ -3722,7 +3796,7 @@ impl WasmRuntime {
             async_http_requests: Vec::new(),
             event_time_ms: 0,
             runtime_snapshot: self.runtime_snapshot.clone(),
-            epoch_deadline_ticks: self.config.epoch_deadline_ticks,
+            epoch_deadline_ticks: config.epoch_deadline_ticks,
             limits,
         };
         let mut store = Store::new(&self.engine, state);
@@ -3730,9 +3804,9 @@ impl WasmRuntime {
         // 实例化阶段同样给配额预算：Rust cdylib 等模块可能在 start 函数/构造器里执行代码
         // （如 `__wasm_call_ctors`）；若 fuel 为 0 会在实例化时 `OutOfFuel` 而无法加载。
         store
-            .set_fuel(self.config.fuel_per_call)
+            .set_fuel(config.fuel_per_call)
             .map_err(|error| wasm_error("设置 fuel", error))?;
-        store.set_epoch_deadline(self.config.epoch_deadline_ticks);
+        store.set_epoch_deadline(config.epoch_deadline_ticks);
         let instance = self
             .linker
             .instantiate(&mut store, module)
@@ -3769,9 +3843,10 @@ impl WasmRuntime {
             on_gate,
             on_rpc,
             needs_rebuild: false,
+            config: config.clone(),
         };
         if let Some(on_load) = wasm_instance.on_load.as_ref() {
-            arm(&mut wasm_instance.store, &self.config)?;
+            arm(&mut wasm_instance.store, &config)?;
             match on_load.call(&mut wasm_instance.store, ()) {
                 Ok(0) => {}
                 Ok(code) => {
@@ -3839,6 +3914,8 @@ impl PluginRuntime for WasmRuntime {
         if let Some(defaults) = manifest.config_defaults() {
             self.apply_config_defaults(&plugin_id, &defaults)?;
         }
+        let effective = effective_config(&self.config, &manifest.limits)?;
+        self.effective_configs.insert(plugin_id.clone(), effective);
         let mut instance = self.instantiate(&module, &plugin_id, &permissions)?;
         // `atlas_on_load` 期间写入 Store 内的日志/注册/违规/服务端写入等并入运行时队列（供宿主取走）。
         self.drain_side_effects(&plugin_id, &mut instance.store);
@@ -3851,9 +3928,11 @@ impl PluginRuntime for WasmRuntime {
         let Some(mut instance) = self.instances.remove(plugin_id) else {
             return Err(PluginError::Io(format!("插件 `{plugin_id}` 未加载")));
         };
+        self.effective_configs.remove(plugin_id);
         self.stats.unloads += 1;
         let result = if let Some(on_unload) = instance.on_unload.as_ref() {
-            match arm(&mut instance.store, &self.config) {
+            let config = instance.config.clone();
+            match arm(&mut instance.store, &config) {
                 Ok(()) => on_unload
                     .call(&mut instance.store, ())
                     .map_err(|error| wasm_error("atlas_on_unload", error)),
@@ -3876,11 +3955,16 @@ impl PluginRuntime for WasmRuntime {
 
     fn on_event(&mut self, plugin_id: &str, event: &Event) -> Result<(), PluginError> {
         self.ensure_instance(plugin_id)?;
-        if self.config.max_handles < 2 {
+        let max_handles = self
+            .effective_configs
+            .get(plugin_id)
+            .map(|config| config.max_handles)
+            .unwrap_or(self.config.max_handles);
+        if max_handles < 2 {
             self.stats.events_failed += 1;
             return Err(PluginError::Io(format!(
                 "插件 `{plugin_id}` 句柄配额不足（事件回调需要 2 个句柄，上限 {}）",
-                self.config.max_handles
+                max_handles
             )));
         }
         let name = event.name.as_bytes().to_vec();
@@ -3908,7 +3992,8 @@ impl PluginRuntime for WasmRuntime {
                 .map(|duration| duration.as_millis() as i64)
                 .unwrap_or(0);
         }
-        let armed = arm(&mut instance.store, &self.config);
+        let config = instance.config.clone();
+        let armed = arm(&mut instance.store, &config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
             Ok(()) => match on_event.call(&mut instance.store, (0, 1)) {
                 Ok(code) => Ok(code),
@@ -4154,7 +4239,8 @@ impl PluginRuntime for WasmRuntime {
             state.handles.push(args_prefix.as_bytes().to_vec());
             state.replies.clear();
         }
-        let armed = arm(&mut instance.store, &self.config);
+        let config = instance.config.clone();
+        let armed = arm(&mut instance.store, &config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
             Ok(()) => match on_complete.call(&mut instance.store, (0, 1)) {
                 Ok(code) => Ok(code),
@@ -4213,7 +4299,8 @@ impl PluginRuntime for WasmRuntime {
             state.handles.push(payload.as_bytes().to_vec());
             state.replies.clear();
         }
-        let armed = arm(&mut instance.store, &self.config);
+        let config = instance.config.clone();
+        let armed = arm(&mut instance.store, &config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
             Ok(()) => match on_timer.call(&mut instance.store, (task_id, 0)) {
                 Ok(code) => Ok(code),
@@ -4271,7 +4358,8 @@ impl PluginRuntime for WasmRuntime {
             state.handles.push(context.as_bytes().to_vec());
             state.replies.clear();
         }
-        let armed = arm(&mut instance.store, &self.config);
+        let config = instance.config.clone();
+        let armed = arm(&mut instance.store, &config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
             Ok(()) => match on_gate.call(&mut instance.store, (0, 1)) {
                 Ok(code) => Ok(code),
@@ -4331,7 +4419,8 @@ impl PluginRuntime for WasmRuntime {
             state.handles.push(payload.as_bytes().to_vec());
             state.replies.clear();
         }
-        let armed = arm(&mut instance.store, &self.config);
+        let config = instance.config.clone();
+        let armed = arm(&mut instance.store, &config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
             Ok(()) => match on_rpc.call(&mut instance.store, (0, 1)) {
                 Ok(code) => Ok(code),
@@ -4373,11 +4462,16 @@ impl PluginRuntime for WasmRuntime {
         source: &str,
     ) -> Result<Vec<String>, PluginError> {
         self.ensure_instance(plugin_id)?;
-        if self.config.max_handles < 3 {
+        let max_handles = self
+            .effective_configs
+            .get(plugin_id)
+            .map(|config| config.max_handles)
+            .unwrap_or(self.config.max_handles);
+        if max_handles < 3 {
             self.stats.commands_failed += 1;
             return Err(PluginError::Io(format!(
                 "插件 `{plugin_id}` 句柄配额不足（命令回调需要 3 个句柄，上限 {}）",
-                self.config.max_handles
+                max_handles
             )));
         }
         let Some(instance) = self.instances.get_mut(plugin_id) else {
@@ -4397,7 +4491,8 @@ impl PluginRuntime for WasmRuntime {
             state.handles.push(source.as_bytes().to_vec());
             state.replies.clear();
         }
-        let armed = arm(&mut instance.store, &self.config);
+        let config = instance.config.clone();
+        let armed = arm(&mut instance.store, &config);
         let outcome: Result<i32, (Option<String>, String)> = match armed {
             Ok(()) => {
                 match on_command.call(&mut instance.store, (0, 1, i32::from(source_level), 2)) {
