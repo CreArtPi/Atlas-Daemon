@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 atlas-core = { path = "../atlas-core" }
+atlas-config = { path = "../atlas-config" }
 atlas-link = { path = "../atlas-link" }
 atlas-plugin = { path = "../atlas-plugin" }
 sha2 = "0.10"

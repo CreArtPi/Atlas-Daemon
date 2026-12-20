@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P37 批次 + 开发者模式边界 + 节点自监控 + 远程限流 + 自治模式 + server/ 布局 + 异步监听器 + 文件接口 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P38 批次 + 开发者模式边界 + 节点自监控 + 远程限流 + 自治模式 + server/ 布局 + 异步监听器 + 文件接口 + Configuration Hub Phase 1 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **402 通过 / 0 失败**（core 98、link 67、plugin 104、plugin-sdk 2、cli 131 = 57 单元 + 74 集成）。
+- 测试：`cargo test --workspace` → **448 通过 / 0 失败**（core 98、link 67、plugin 104、plugin-sdk 2、cli 133 = 57 单元 + 76 集成、atlas-config 44 = 38 单元 + 6 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P38 Configuration Hub Phase 1（Config Core + CLI）**：新增独立 crate `crates/atlas-config`（`ConfigService`、`ConfigId/ConfigEntry`、YAML/JSON/TOML/Properties Provider + Runtime/Custom 接口、Schema/校验、权限判定 Principal/grants/保护 ID/secret/RemoteConfigPolicy、revision/历史/备份/回滚、原子写/锁/外部修改、脱敏/审计 sink、`ConfigHubOptions`）；`atlas-cli config list|describe|get|set|patch|validate|diff|history|backup|rollback`（只调 ConfigService；`--dry-run`/`--expected-revision`/`--output json`；审计接 `AuditLog`）；`atlas.node`/`atlas.node_settings`/`atlas.runtime` 内置注册；`config.yml` 新增默认 `config_hub` 段（`schema_version` 保持 1）；`docs/CONFIG_HUB.md`；测试 +46（atlas-config 44 + CLI e2e 2；合计 448）。Phase 2–5（Minecraft 发现/Watcher/Reload/旧写路径收口、WASM Host API、远程协议、生态适配器）未实施。
 - **P37 受限目录文件接口（FR-XS-12 M1 + FR-XS-25 文件限流）**：新增 `crates/atlas-cli/src/file_interface.rs`（`FileInterfaceOptions`、`resolve_path` 白名单规范化、`classify_sensitivity`、`execute_read/write`、`UploadManager`、`describe_payload_target`）；`config.yml` `file_interface.*` 默认写入默认配置（`allowed_roots: []` 默认全部拒绝）；`LinkOptions.file_capabilities` + `node_capabilities()`：仅启用且白名单有效时上报 `file.read@1`/`file.write@1`/`file.upload@1`；`InboundAction::FileRead/FileWrite/FileUpload`（`file.read/write/upload@v1`）；`query.answer@v1`（`component=file`，`kind=file_list|file_read`）与 `node.result@v1`（`component=file`）回执；原子写（`.atlas-write-*` + `sync_all` + `rename`）与分片上传（`.atlas-upload-<id>.part` + 顺序校验 + `finish` 原子替换 + 超时/中止清理）；敏感分级（secret 拒绝 / sensitive 标记）；`remote_limits` 复用（文件请求超限 `NP.limit.*`、审计 denied、读回 query.answer 失败）；文件请求只记一条最终审计（`remote.file.read|write|upload`，`ok|error|denied`，不记 accepted）；`audit::describe_inbound` 增加文件动作；e2e 覆盖读/列目录/写/分片上传/越权/敏感/默认拒绝/限流/审计 verify；测试 +9（file_interface 单元 5 + CLI e2e 3 + link 能力单测 1；合计 402：core 98、link 67、plugin 104、sdk 2、cli 131 = 57 单元 + 74 集成）。
 - **P36 异步事件监听器（FR-EVT-06 事件层）**：`event.rs` 新增 `ListenerEntry.is_async`、`register_async`/`register_fallback_async`/`async_listener_count`、`async_errors` 共享错误；`dispatch` 对阻塞型事件自动等待、`dispatch_blocking` 强制等待（按优先级逐一 join；修改/取消可见；panic 隔离计入 failed）；非阻塞事件异步监听器 fire-and-forget（`async_pending`；panic 后台记录）；`DispatchReport` 新增 `async_started`/`async_awaited`/`async_pending`；`pending_errors()->Vec`、`take_errors` 合并异步错误；原生插件仍同步、阻塞型事件仍只走 gate；测试 `tests/event.rs` +5（core 98）；FR-XS-25 文件接口限流已随 P37 落地（见 P37 摘要/附录）。
 - **P35 服务端目录分离**：`<workdir>/server/` 为 Minecraft 服务端工作目录；`init` 创建（幂等/不覆盖/冲突报错/Unix 尽量 0755），只建目录不下载/不改 eula；新 `config.yml` 默认 `working_directory: server`（相对 `<workdir>`）+ 示例启动命令注释 `java -Xmx2G -jar server.jar nogui`（`server_start_command` 仍空）；`Layout::server_dir()`；`NodeError::Layout`；`fill_config_defaults` 保证旧配置缺失 `working_directory` 不被补成 `server`（`NodeRuntime::load` 与 `!!atlas reload config` 共用），空/缺失保持继承 cwd；`run`/`cmd` 共用 `NodeRuntime::server_process_config()`（相对 workdir、绝对不变）；`init` 输出加 `server:`；`server/` 不进插件扫描/data 配额/`storage prune --data-orphans`/upgrade 备份清理；`logs/`/`audit`/`plugins/`/`data/`/`.atlas/` 位置不变；`examples/minimal-node` 与 walkthrough 改用 `server/`。
@@ -71,7 +72,7 @@ docs/    FEATURE_GUIDE.md（全部功能使用指南）、USAGE.md（使用/ABI/
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 402 通过
+cargo test --workspace                      # 当前 448 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -113,7 +114,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 402，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 448，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -149,7 +150,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 6. 已知缺口 / 下一步优先级
 
 > P0 批次（时钟/server_write/permission_set/一次性定时任务/动态补全/事件取消与裁决/配置 JSON/失败持久化）已落地；以下为剩余项按优先级：
-0. **FR-PLG-15 manifest 配额**：已落地（P17）；**FR-PLG-16 签名信任根/吊销拉取缓存**：已落地（P18，见 USAGE §11.22 / PLUGIN_DEV §10.3）；**FR-CAP-03 磁盘配额与清理**：已落地（P19，见 USAGE §11.23 / PLUGIN_DEV §13）；**FR-EVO-03 迁移预检**：已落地（P20，见 USAGE §11.24 / PLUGIN_DEV §13）；**FR-XS-14 节点调试口**：已落地（P21，见 USAGE §11.25）；**FR-OPS-06 指标导出**：已落地（P22，见 USAGE §11.26）；**FR-SEC-01 审计日志**：已落地（P23，见 USAGE §11.27）；**FR-EVO-02 配置 schema 迁移**：已落地（P24，见 USAGE §11.28）；**FR-EVO-01 升级路径与自检**：已落地（P25，见 USAGE §11.29）；**FR-OPS-08 链路追踪标识**：已落地（P26，见 USAGE §11.30）；**FR-OPS-07 健康与就绪探针**：已落地（P27，见 USAGE §11.31）；**FR-EVO-05 原生插件 API 版本化**：已落地（P28，见 USAGE §11.32）。
+0. **Atlas Configuration Hub**：Phase 1（Config Core + CLI）已落地（P38，见 `docs/CONFIG_HUB.md`）；Phase 2–5 待实施：Minecraft 发现/组件 Schema/Watcher/Reload/Apply/旧写路径收口 → WASM Host API/API 1.1/新权限与 grants/事件 → 远程 `config.request/response`/Principal/Scope/幂等 → Mod/Plugin Provider/组件适配器/模板/多节点同步。**FR-PLG-15 manifest 配额**：已落地（P17）；**FR-PLG-16 签名信任根/吊销拉取缓存**：已落地（P18，见 USAGE §11.22 / PLUGIN_DEV §10.3）；**FR-CAP-03 磁盘配额与清理**：已落地（P19，见 USAGE §11.23 / PLUGIN_DEV §13）；**FR-EVO-03 迁移预检**：已落地（P20，见 USAGE §11.24 / PLUGIN_DEV §13）；**FR-XS-14 节点调试口**：已落地（P21，见 USAGE §11.25）；**FR-OPS-06 指标导出**：已落地（P22，见 USAGE §11.26）；**FR-SEC-01 审计日志**：已落地（P23，见 USAGE §11.27）；**FR-EVO-02 配置 schema 迁移**：已落地（P24，见 USAGE §11.28）；**FR-EVO-01 升级路径与自检**：已落地（P25，见 USAGE §11.29）；**FR-OPS-08 链路追踪标识**：已落地（P26，见 USAGE §11.30）；**FR-OPS-07 健康与就绪探针**：已落地（P27，见 USAGE §11.31）；**FR-EVO-05 原生插件 API 版本化**：已落地（P28，见 USAGE §11.32）。
 1. **异步事件监听器（FR-EVT-06）**：事件层已落地（P36：`EventBus::register_async`/`register_fallback_async`，阻塞型事件等待异步监听器、非阻塞 fire-and-forget、panic 隔离、`DispatchReport` 异步统计）；原生插件回调仍同步、阻塞型事件仍只走 gate；Python `async def` 映射依赖 FR-HOST-02/FR-PLG-12 运行时（未实现）。
 2. **玩家能力**：玩家观察（FR-EVT-07）已实现（在线列表/UUID/`player_info`）与权限查询（`permission_level`）；按需求文档不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 3. **模块侧能力/系统信息**：按架构 §4/§7，系统信息与文件管理由模块经主机通道/SSH 完成；节点宿主提供 `atlas.sysinfo` 仅供插件读取宿主视角（P16）。
@@ -163,6 +164,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 7. 文档与代码地图
 
 - 全部功能场景化总览：`docs/FEATURE_GUIDE.md`（使用指南，2026-12-20 新增）。
+- Configuration Hub：`docs/CONFIG_HUB.md`（Phase 1 已实现行为、Provider/Schema/权限/CLI/错误码、限制与 Phase 2–5 路线图）；Phase 0 设计：`docs/superpowers/specs/2026-12-20-atlas-configuration-hub-phase0-design.md`。
 - 用户使用/命令/ABI/迁移：`docs/USAGE.md`（§4 内置命令、§5 插件 ABI、§6 模块链路、§9 已知限制、§11 迁移说明）。
 - 插件开发：`docs/PLUGIN_DEV.md`（§8 命令匹配与帮助、附录 A WAT、附录 D 迁移）。
 - 总览/状态：`README.md`「命名约定 / 当前状态 / 尚未实现」。
@@ -182,6 +184,16 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P38 Configuration Hub 易错点：
+  - `ConfigService` 为同步 API；写互斥用**锁文件**（`create_new`，跨进程 + 同进程多线程），不要改成进程内 Mutex 泄漏或忽略文件锁；锁文件 30s 陈旧清理、等待超时 `max_lock_wait_ms`（`CONFIG_CONCURRENT_MODIFICATION`）。
+  - 写路径顺序：权限（含 secret/保护 ID）→ 可写/只读/未校验检查 → 锁 → 磁盘 hash 与 `expected_revision` 冲突检查 → Provider 最小编辑 → 重解析 + Schema 校验 → Diff → dry-run → 快照 → 提交前 hash 复核 → 原子写 → revision/state/history → 审计 → 事件；**写文件 ≠ 生效**（Phase 1 `applied=false`、`applied_revision` 不推进；pending 由 Schema `reload_strategy` 决定）。
+  - 外部修改：写前 hash 不符 → `CONFIG_EXTERNAL_MODIFICATION`（不覆盖）；`refresh` 或重开服务采纳（revision+1、快照/历史、`external_changed`）；**重开 CLI 时 revision 依赖 `.atlas/config-hub/state.json`**，不要只靠快照目录推断（否则 revision 重置为 1）。
+  - 注释/未知键保留：YAML/JSON/Properties 为最小编辑；`apply_document` 强制 Canonical（会丢注释并 `canonical_rewrite` 警告）；`PreserveOnly` 下无法保留结构 → `CONFIG_UNSUPPORTED_EDIT`；未知字段保留并 warning（`additional_properties=false` 才报错）。
+  - 未校验配置：`schema=None` → status `Unvalidated`、默认只读（`CONFIG_UNVERIFIED_WRITE`）；`config_hub.unvalidated_write=true` 只允许基础 set/delete/patch，`apply_document` 仍拒绝。
+  - 权限：旧 `config.read/write` 仅 `plugin.<自身 id>.config`；`config.minecraft.write` 不能写 `atlas.permission`/`atlas.node`；保护 ID 不可被 grants 覆盖；写**整个**含 secret 字段的文档/回滚需 `config.secret.write`；远程策略默认关闭且为硬边界。Phase 1 插件 manifest 仍只接受旧 18 项权限（新权限常量未接入 manifest，Phase 3）。
+  - 脱敏：history/diff/事件/审计一律 `[REDACTED]`（快照/手动备份是原始文件副本，位于 `.atlas/config-hub/`，不经 API 返回内容）；测试断言 secret 明文不出现在 history/audit。
+  - 过渡限制：Phase 1 期间 `NodeRuntime::load` 仍用旧 `fs::write` 补默认值；不要在同一 workdir 上让 `run` 与 `config` CLI 同时写 `config.yml`（Phase 2 收口）。
+  - `config` CLI：JSON 模式外部变更提示写 stderr（不能污染 stdout JSON）；`--output json` 输出 `{"ok":true,"result":...}`/`{"ok":false,"error":...}`；`validate` 非法退出 1。
 - P37 文件接口易错点：
   - 能力上报：只有 `file_interface.enabled && !allowed_roots.is_empty()`（且根目录存在为目录 canonicalize 成功）才在 Hello 上报 `file.read@1`/`file.write@1`/`file.upload@1`；默认 `allowed_roots: []` → 能力省略、请求回 `NP.file.disabled`；能力在握手时确定，改配置需重启。
   - 白名单：相对路径基于 `<workdir>`；先词法规范化（`.`/`..`，越根拒绝），再 canonicalize 最长已存在前缀（解析符号链接）并拼接后缀，最后必须落在规范化根内；符号链接逃逸与 `..` 逃逸都要拒绝（单测覆盖）；白名单空=全部拒绝；不存在的根被忽略并告警。
@@ -367,18 +379,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（402）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（448）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 402 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 448 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
 ## 10. 最近一次大改（P28/P27/P26/P25/P24/P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+
+**P38 Configuration Hub Phase 1（Config Core + CLI，本轮）**：新增 `atlas-config` crate（Provider/Schema/Registry/Service/权限判定/历史/备份/回滚/锁/原子写/脱敏/审计 sink）；新增 `atlas-cli config` 顶层命令（list/describe/get/set/patch/validate/diff/history/backup/rollback；JSON 输出/退出码）；`atlas.node`/`atlas.node_settings`/`atlas.runtime` 注册；`config.yml` 默认 `config_hub` 段；`docs/CONFIG_HUB.md`；测试 +46（atlas-config 44 + CLI e2e 2；合计 448）；Phase 2–5 待实施。
 
 **P37 受限目录文件接口（FR-XS-12 M1 + FR-XS-25 文件限流，本轮）**：`file_interface.*`（白名单/上限/上传并发/超时）；`file.read/write/upload@v1` + 能力上报（`file.read@1`/`file.write@1`/`file.upload@1`）；白名单规范化 + 敏感分级；原子写 + 分片上传；复用 `remote_limits`；最终审计 `ok|error|denied`；测试 +9（file_interface 5 + CLI e2e 3 + link 1；合计 402）；文档 README/USAGE §3.1/§6/§8/§9/§11.38/FEATURE_GUIDE §4.1/§9/§14/§15/PLUGIN_DEV/HANDOFF。
 
@@ -759,3 +773,14 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 边界：不提供删除/重命名/移动；模块侧权限组交集/用户身份在模块侧；节点崩溃可能残留隐藏临时文件；能力在 Hello 时确定（改配置需重启）；小文件上限受 1 MB 帧限制。
 - 测试：当前 402（core 98、link 67、plugin 104、sdk 2、cli 131 = 57 单元 + 74 集成）；新增 `file_interface` 单元 5、CLI e2e 3、link 能力单测 1。
 - 文档：README、USAGE §3.1/§6/§8/§9/§11.38、FEATURE_GUIDE §4.1/§9/§14/§15、PLUGIN_DEV §13、HANDOFF。
+
+---
+
+## 附：P38 批次变更（2026-12-20 追加）
+
+- 新增 crate `atlas-config`（Phase 1 Config Core）：`ConfigService` 同步 API；Provider（YAML 自研保留原文子集 + 最小编辑、JSON span 最小编辑、TOML `toml_edit`、Properties 自研、Runtime 只读、Custom 接口）；Schema（类型/约束/pattern 子集/enum/nullable/optional/default/default_source/read_only/secret/restart_required/reload_strategy/additional_properties）；Registry（`atlas.node`/`atlas.node_settings`/`atlas.runtime`）；权限判定（Principal、旧权限仅本插件、细粒度类别、保护 ID、secret、`ConfigGrant` 路径匹配、`RemoteConfigPolicy`）；revision/内容 hash/`state.json`；历史/快照/手动备份/回滚/diff；原子写（临时+fsync+rename+Unix 目录同步、磁盘空间检查、符号链接/越界拒绝）；跨进程锁文件；外部修改检测与 `refresh`；secret 脱敏；`ConfigAuditSink`/事件结构。
+- `atlas-cli config`：`list/describe/get/set/patch/validate/diff/history/backup/rollback`（`--dry-run`/`--expected-revision`/`--output json`/`--category`/`--path`/`--file`/`--from`/`--to`/`--limit`/`--revision`/`--raw`/`--json-value`）；只调 ConfigService；审计接 `AuditLog`；JSON 信封/退出码/外部变更 stderr 提示。
+- 配置：`DEFAULT_CONFIG_YAML` 新增 `config_hub` 段（`remote.enabled=false`、`unvalidated_write=false`、`require_backup=true` 等）；`schema_version` 保持 1；旧配置缺失按默认。
+- 文档：新增 `docs/CONFIG_HUB.md`；更新 README、USAGE §2.1/§3.1/§6/§8/§9/§11.39、FEATURE_GUIDE §4.1/§10.9/§14/§15、PLUGIN_DEV、HANDOFF。
+- 测试：当前 448（core 98、link 67、plugin 104、sdk 2、cli 133 = 57 单元 + 76 集成、atlas-config 44 = 38 单元 + 6 集成）；新增 CLI e2e 2；`walkthrough.py` OK。
+- 未实现/边界：Minecraft 发现与组件 Schema、Watcher/Reload/Apply、旧写路径收口（Phase 2）；WASM Host API/API 1.1/新权限与 grants/事件（Phase 3）；远程协议/Principal/Scope/幂等/限流（Phase 4）；Mod/Plugin Provider/模板/多节点同步（Phase 5）；`NodeRuntime::load` 尚未收口（过渡限制）。

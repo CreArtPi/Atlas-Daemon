@@ -45,7 +45,8 @@ D:\mc-atlas\                   # Atlas 节点根目录（config.yml 所在）
 │  ├─ node.yml         # 节点侧配置（schema_version、node_logs 等）
 │  ├─ keys\            # node.key（--link 首次生成 Ed25519 私钥）
 │  ├─ state\           # outbox.cbor 等持久状态
-│  └─ cache\           # 缓存
+│  ├─ cache\           # 缓存
+│  └─ config-hub\      # Configuration Hub 状态（P38）：state.json / backups / history / locks / manual-backups（节点账户可读；不参与配置发现）
 └─ server\             # 新增：Minecraft 服务端工作目录（用户自行放入服务端文件）
    ├─ server.jar       # 用户自行放置（Atlas 不下载/不安装/不解压）
    ├─ eula.txt
@@ -198,6 +199,16 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `file_interface.max_upload_bytes` | `67108864` | 分片上传总大小上限（字节；默认 64 MiB） |
 | `file_interface.max_concurrent` | `2` | 同时活跃分片上传会话上限（0=不限；超限 `NP.file.upload_limit`） |
 | `file_interface.upload_idle_timeout_seconds` | `600` | 上传会话空闲超时（秒；主循环清理临时文件） |
+| `config_hub.max_file_bytes` | `2097152` | Configuration Hub（P38）：单文件大小上限（字节；1024–16 MiB） |
+| `config_hub.max_depth` | `32` | 解析/值嵌套深度上限（1–128） |
+| `config_hub.history_keep` | `200` | 每配置历史记录保留条数 |
+| `config_hub.backup_keep` | `20` | 每配置 revision 快照/手动备份保留数 |
+| `config_hub.require_backup` | `true` | 新 revision 快照失败时是否阻止提交（false=警告并继续） |
+| `config_hub.unvalidated_write` | `false` | 无 Schema 配置是否允许基础写入（默认只读；整文档替换始终不允许） |
+| `config_hub.max_lock_wait_ms` | `2000` | 跨进程写锁等待超时（毫秒） |
+| `config_hub.audit_dry_run` | `true` | dry-run 是否写审计（`result=dry_run`） |
+| `config_hub.remote.enabled` / `allow_write` / `allow_secret` / `allow_protected` | `false` | 远程配置接口（Phase 4 接线；默认关闭；写/secret/保护 ID 需显式开启） |
+| `config_hub.remote.allowed_categories` / `allowed_ids` | `[]` | 远程可访问类别/ID 白名单（空=不额外限制） |
 | `autonomy.enabled` | `true` | 模块长期不可达时的自治模式（FR-XS-23）：心跳阈值感知 + 不可达超阈值进入自治；`false` 关闭本机制 |
 | `autonomy.offline_downgrade_seconds` | `300` | 模块不可达累计达到该秒数后进入自治模式（0=不进入；≤86400） |
 | `autonomy.heartbeat_interval_seconds` | `10` | 心跳间隔（秒；同时传给链路心跳状态机） |
@@ -731,6 +742,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **服务端目录**：`server/` 仅作为 `working_directory`（默认）与用户 Minecraft 服务端文件存放处；Atlas 不自动下载/安装/解压服务端、不修改 `eula.txt`；`server/` 不纳入插件扫描/插件数据配额/`storage prune --data-orphans`/升级清理；旧配置 `working_directory: ""`/缺失保持继承进程 cwd，不迁移到 `server/`。
 - **Python 插件兼容**未实现（`atlas-python-compat` 为骨架）：暂不支持 `.py` 插件、MCDR 插件 API 与 `mcdr` 模块；`plugins/` 中的 `.py` 文件被忽略。
 - **命令系统**：内置根为 `!!atlas`；旧根 `!!MCDR` 已停用且默认无兼容/迁移开关（`!!MCDR`/`!!mcdr`/`!!MCDRfoo` 均按未知命令，`!!MCDR*`/`!!mcdr*` 为保留命名空间）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、任意非空白/非控制字符；名称 `[a-z][a-z0-9_]*`），支持 `!!`、`@`、`@@` 等；`!!` 前缀下只保留 `!!atlas*`/`!!help`/旧根（其余内置顶层名不再保留）；`!!help` 列出全部插件命令的完整触发词但不按调用者权限过滤；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；命令意图行判定：行首 `!!`/`@`、匹配已注册非字母数字前缀或首个 token 命中已注册触发词，其余控制台输入转发服务端（未知的非 `!!`/`@` 前缀不保证给未知命令提示）。
+- **Configuration Hub（P38 Phase 1）**：`atlas-cli config list|describe|get|set|patch|validate|diff|history|backup|rollback` 统一配置管理（只调 `ConfigService`；`--dry-run`/`--expected-revision`/`--output json`）；内置 `atlas.node`（`config.yml`）/`atlas.node_settings`（`.atlas/node.yml`）/`atlas.runtime`（只读）；修改保留注释/未知键、Schema 校验、revision/冲突/外部修改检测、快照/历史/回滚、审计脱敏；详见 §11.39 与 `docs/CONFIG_HUB.md`；Minecraft 发现/`config discover/reload/apply` 与插件/远程接口属 Phase 2–4。
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`/`file.write`/`file.upload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
@@ -749,7 +761,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 402 个）
+# 工作区测试（当前 448 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1256,3 +1268,37 @@ cargo test -p atlas-cli --test cli
 - 审计（FR-XS-12 / AC-XS-07 / AC-XS-27）：文件请求每个只记一条最终审计，`action` 为 `remote.file.read`/`remote.file.write`/`remote.file.upload`，`target` 为 `op:path`（上传含 `upload_id`），`result` 为 `ok`/`error`/`denied`（越权、敏感、上传会话上限、限流拒绝均 `denied`），不记 `accepted`；`trace_id` 取 `event_id`；控制台/节点日志对拒绝输出 `[MCDR] 文件读取/写入/上传被拒绝：...（NP.file.*：...）`。
 - 限制（当前原型）：不提供删除/重命名/移动/目录创建操作（操作集合仅列目录、读取、写入、分片上传；写/上传会原子覆盖已有文件）；写入/上传不保留旧文件版本；节点崩溃可能残留隐藏临时文件（正常 finish/abort/超时清理）；不自动创建白名单根目录；模块授权交集与用户身份在模块侧，节点只强制白名单/敏感/限额/审计。
 - 测试：`file_interface` 单元 5 个（配置/能力/路径规范化 + 符号链接逃逸、读/列目录/限制/敏感、原子写/越权/敏感/大小、上传会话顺序/并发/超时/中止/敏感、审计目标格式）；`atlas-cli` e2e 3 个（读/列目录/写/分片上传/越权/敏感 + 审计 verify；文件限流复用 `remote_limits`；默认空白名单全部拒绝）；`atlas-link` 能力清单单测 1 个（仅配置后出现 file.*）。
+
+### 11.39 P38 批次新增：Atlas Configuration Hub Phase 1（Config Core + CLI）
+
+- 目标与范围：统一配置管理核心（Phase 1）。新增 `crates/atlas-config`（`ConfigService`、Provider、Schema、Registry、权限判定、历史/备份/回滚、原子写/锁/脱敏/审计 sink）；CLI 新增 `config` 顶层命令。完整设计/API/Provider/Schema/权限/限制见 `docs/CONFIG_HUB.md`；Phase 2–5（Minecraft 发现、WASM Host API、远程协议、生态适配器）见该文档路线图。
+- 已实现 CLI（只调用 `ConfigService`，不直接读写文件）：
+  ```powershell
+  atlas-cli config list [--category atlas] [--output json]
+  atlas-cli config describe atlas.node [--output json]
+  atlas-cli config get atlas.node --path handler
+  atlas-cli config set atlas.node log_report.max_queue 500 --expected-revision 1 --output json
+  atlas-cli config set atlas.node handler paper --dry-run --expected-revision 2
+  atlas-cli config patch atlas.node --file patch.json --expected-revision 2 --output json
+  atlas-cli config validate atlas.node [--file candidate.yml] [--output json]
+  atlas-cli config diff atlas.node [--from 1] [--to 3] [--output json]
+  atlas-cli config history atlas.node [--limit 20] [--output json]
+  atlas-cli config backup atlas.node [--output json]
+  atlas-cli config rollback atlas.node --revision 1 --expected-revision 3 --output json
+  ```
+  - 值解析：默认先 JSON（数字/布尔/null/数组/对象/带引号字符串），失败按字符串；`--raw` 强制字符串、`--json-value` 要求合法 JSON。
+  - `--output json`：成功 `{"ok":true,"result":...}`；错误 `{"ok":false,"error":{code,message,...}}`；`validate` 返回 `{"ok":<合法?>,"result":...}`；外部变更提示写 stderr。退出码 0/1（参数解析错误 2）。
+  - 修改响应字段：`persisted`、`dry_run`、`revision_before/revision`、`changed_paths`、`diff`（脱敏）、`warnings`、`persisted_state`、`applied`（Phase 1 恒 false）、`apply_state`（`pending_restart`/`pending_reload`/`not_applied`）、`pending`、`reload_strategy`、`restart_required`、`backup`、`validation`。**写文件 ≠ 运行时生效**；`applied_revision` 仅在 Phase 2 的显式 reload/apply/重启成功后推进。
+  - 默认配置 `config.yml` 新增 `config_hub` 段（见 §3.1 配置表）；`schema_version` 保持 1。`atlas.node` 的 Schema 保守将多数节点键标为 `server_restart`（变更后 `pending_restart`）。
+- 已实现格式保留 Provider：
+  - YAML：自研保留原文子集 CST + 最小编辑；支持块映射/序列、`- key: value` 序列映射、流式集合、引用/转义、块标量 `|`/`>`（读+保留）、注释/顺序/未知键；锚点/别名/标签/合并键/多文档/复杂键拒绝（`CONFIG_FORMAT_UNSUPPORTED`）。
+  - JSON：严格 JSON + 键顺序/缩进/空白最小编辑；对象增删改、数组替换/追加/删除；注释/尾逗号/重复键拒绝。
+  - TOML：`toml_edit`（注释/格式保留）；表/内联表/数组表按路径读写；无 null。
+  - Properties：注释/顺序/续行/转义/空白保留；扁平键（`view-distance` 即键名）；UTF-8/Latin-1；重复键 last-wins。
+  - Runtime：`atlas.runtime` 只读；Custom：接口/占位（Phase 5）。
+  - 默认 `PreserveOnly`；无法保留结构 → `CONFIG_UNSUPPORTED_EDIT`；整文档替换需显式 Canonical（`apply_document`；产生 `canonical_rewrite` 警告、注释丢失）。
+- 状态/安全：`.atlas/config-hub/`（state/backups/manual-backups/history/locks）；revision 跨 CLI 进程持久化；写锁（30s 陈旧锁清理、默认等待 2s）；写前 `expected_revision`+hash 冲突检测；外部修改拒绝覆盖（`refresh`/重开采纳并 revision+1；外部事件）；提交前 hash 复核；临时文件+fsync+rename+Unix 目录同步；写前磁盘空间检查；符号链接/父目录越界拒绝；`config_hub.require_backup` 控制快照失败是否阻止提交。
+- 权限（Phase 1 已实现判定；插件/远程接线 Phase 3/4）：旧 `config.read/write` 仅本插件配置；细粒度类别/保护 ID/secret/`config_grants`/远程策略常量与判定已实现，测试覆盖；**当前插件 manifest 仍只接受旧 18 项权限**（Phase 3 扩展），CLI 以本地 owner 运行。完整矩阵见 `docs/CONFIG_HUB.md`。
+- 脱敏：secret 字段在 `get`（无 `config.secret.read`）、history、diff、事件、审计中为 `"[REDACTED]"`；历史/审计不含 secret 明文；快照/手动备份为原始文件副本，位于 `.atlas/config-hub/`（仅节点账户，不经 API 返回内容）。
+- 已知限制（Phase 1）：仅内置 `atlas.node`/`atlas.node_settings`/`atlas.runtime`；无 Minecraft 发现/`config discover`、无 `config reload/apply`、无 Watcher 主循环、无插件/远程接口；`NodeRuntime::load` 仍按旧方式补齐默认值（Phase 2 收口前避免与 `config` CLI 同时写 `config.yml`，见 `docs/CONFIG_HUB.md` §5）。
+- 测试：`atlas-config` 44（Provider 26、Schema 4、Permissions 4、Service 集成 6、其它 4）；CLI e2e +2；全量 **448**；`walkthrough.py` OK。

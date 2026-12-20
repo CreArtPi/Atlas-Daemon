@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/atlas-core",
+    "crates/atlas-config",
     "crates/atlas-link",
     "crates/atlas-plugin",
     "crates/atlas-plugin-sdk",

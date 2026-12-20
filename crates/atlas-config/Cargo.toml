@@ -1,0 +1,10 @@
+[package]
+name = "atlas-config"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+atlas-core = { path = "../atlas-core" }
+sha2 = "0.10"
+sysinfo = { version = "0.31.4", default-features = false, features = ["system", "disk"] }
+toml_edit = "0.22"

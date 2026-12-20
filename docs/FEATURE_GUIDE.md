@@ -1,6 +1,6 @@
 # Atlas 功能使用指南（当前全部可用功能）
 
-> 适用范围：本仓库当前 `main`（2026-12-20，P0–P37 批次，`cargo test --workspace` **402 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P38 批次，`cargo test --workspace` **448 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
 > 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
 > 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
 
@@ -30,7 +30,7 @@
 
 ```powershell
 cargo build --workspace --offline
-cargo test --workspace --offline     # 当前 402 通过
+cargo test --workspace --offline     # 当前 448 通过
 python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 ```
 
@@ -261,6 +261,12 @@ atlas-cli upgrade backup --dir D:\mc-atlas --output D:\backups\before-upgrade --
 | `file_interface.max_upload_bytes` | `67108864` | 分片上传总大小上限（字节） |
 | `file_interface.max_concurrent` | `2` | 活跃上传会话上限（0=不限） |
 | `file_interface.upload_idle_timeout_seconds` | `600` | 上传会话空闲超时（秒） |
+| `config_hub.max_file_bytes` / `max_depth` | `2097152` / `32` | Configuration Hub（P38 Phase 1）：单文件大小/嵌套深度上限 |
+| `config_hub.history_keep` / `backup_keep` | `200` / `20` | 每配置历史记录/revision 快照保留条数 |
+| `config_hub.require_backup` | `true` | 快照失败是否阻止提交 |
+| `config_hub.unvalidated_write` | `false` | 无 Schema 配置是否允许基础写入（默认只读） |
+| `config_hub.max_lock_wait_ms` / `audit_dry_run` | `2000` / `true` | 写锁等待超时/dry-run 审计 |
+| `config_hub.remote.enabled` / `allow_write` / `allow_secret` / `allow_protected` | `false` | 远程配置接口（Phase 4 接线；默认关闭）；`allowed_categories`/`allowed_ids` 可限制 |
 | `autonomy.enabled` | `true` | 模块长期不可达时的自治模式（FR-XS-23）：心跳感知 + 超阈值进入自治；`false` 关闭 |
 | `autonomy.offline_downgrade_seconds` | `300` | 不可达累计达该秒数后进入自治（0=不进入） |
 | `autonomy.heartbeat_interval_seconds` | `10` | 心跳间隔（秒；传给链路心跳状态机） |
@@ -642,6 +648,15 @@ health_bind: 127.0.0.1:18767
 
 ---
 
+### 10.9 Configuration Hub（P38 Phase 1）
+
+- 目标：统一发现/注册/读取/修改/校验/历史/备份/回滚 Minecraft 生态配置；**所有调用方经 `ConfigService`**；Phase 1 已落地 Config Core 与 CLI（详见 `docs/CONFIG_HUB.md`）。
+- 已实现：`crates/atlas-config`（Provider：YAML/JSON/TOML/Properties + Runtime/Custom 接口；Schema；Registry；权限判定；单文件原子写/锁/revision/历史/备份/回滚/脱敏/审计）；`atlas-cli config list|describe|get|set|patch|validate|diff|history|backup|rollback`（`--dry-run`/`--expected-revision`/`--output json`）；内置 `atlas.node`/`atlas.node_settings`/`atlas.runtime`；`config.yml` 新增默认 `config_hub` 段；审计写 `logs/audit.log`。
+- 语义：写文件成功只表示 `persisted`；`applied` 与 `pending_restart`/`pending_reload` 由 Schema 策略决定；secret 字段在历史/diff/事件/审计中脱敏；外部修改不覆盖（`refresh`/重开采纳并 revision+1）。
+- CLI 示例：`atlas-cli config get atlas.node --path handler`；`atlas-cli config set atlas.node log_report.max_queue 500 --expected-revision 1 --output json`；`atlas-cli config rollback atlas.node --revision 1`。
+- 尚未实施：Minecraft 发现与组件适配、Watcher、Reload/Apply、旧写路径收口（Phase 2）；WASM Host API/新权限/事件（Phase 3）；远程 `config.request/response`/Principal/Scope/幂等（Phase 4）；Mod/Plugin Provider/模板/多节点同步（Phase 5）。详见 `docs/CONFIG_HUB.md` §6/§8。
+- 已知过渡限制：Phase 1 期间 `NodeRuntime::load` 仍按旧方式补齐默认值（非原子、丢注释），与 `config` CLI 同时写 `config.yml` 时可能互相覆盖；Phase 2 收口后消除。
+
 ## 11. 运维工具：存储清理、迁移预检、升级与回滚
 
 ### 11.1 存储查看与清理（FR-CAP-03）
@@ -736,6 +751,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 按需求文档，以下功能**当前不可用**或仅为原型：
 
 - **受限目录文件接口（P37）**：FR-XS-12 M1 读写/分片上传与敏感分级、FR-XS-25 文件限流已落地（`file.read/write/upload@v1`；白名单硬边界；原子写；`remote_limits` 复用；最终审计）；不提供删除/重命名/移动；模块侧权限组交集/用户身份仍在模块侧；节点崩溃可能残留隐藏临时文件；能力在 Hello 时确定（改配置需重启）。
+- **Configuration Hub（P38，Phase 1）**：Config Core + `atlas-cli config` 已落地（Provider/Schema/Registry/Service/历史/备份/回滚/权限判定/审计）；Minecraft 发现/组件 Schema/Watcher/Reload/Apply 与旧写路径收口（Phase 2）、WASM Host API/权限/事件（Phase 3）、远程协议/Principal/Scope/幂等（Phase 4）、Mod/Plugin Provider/模板/多节点同步（Phase 5）**尚未实现**；Phase 1 期间 `NodeRuntime::load` 尚未收口（见 §10.9 过渡限制）。
 - **异步事件监听器（P36）**：事件层 `EventBus` 异步监听器已实现（注册/阻塞型等待/非阻塞 fire-and-forget/panic 隔离/`DispatchReport` 异步统计）；Python `async def` 映射依赖未实现的 Python 运行时；原生插件回调仍同步；阻塞型事件仍只走 gate。
 - **FR-XS-25 文件接口限流（已随 P37 落地）**：远程指令限流 P33 + 文件接口复用 `remote_limits`（超限 `NP.limit.*` + 审计 `denied`，读回 `query.answer` 失败）；详见 §9 与 USAGE §11.38。
 - **服务端目录（P35）**：`server/` 只是默认 `working_directory` 与用户 Minecraft 文件存放处；Atlas 不自动下载/安装/解压服务端、不修改 `eula.txt`；`server/` 不纳入插件扫描/数据配额/清理/升级备份；旧配置空/缺失 `working_directory` 不迁移。
@@ -756,7 +772,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 ## 15. 验证与文档索引
 
-- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**402 通过**：core 98、link 67、plugin 104、plugin-sdk 2、cli 131 = 57 单元 + 74 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**448 通过**：core 98、link 67、plugin 104、plugin-sdk 2、cli 133 = 57 单元 + 76 集成、atlas-config 44 = 38 单元 + 6 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 - 本文与以下文档配合使用：
   - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
   - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。

@@ -19,6 +19,8 @@ use atlas_link::identity::Ed25519Verifier;
 use atlas_link::session::{ModuleConfig, ModuleHandshake};
 use atlas_link::ulid::UlidGenerator;
 
+use atlas_core::config::ConfigValue;
+
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_atlas-cli")
 }
@@ -7940,5 +7942,495 @@ fn run_file_interface_disabled_by_default_with_empty_whitelist() {
     assert_eq!(audit_result_counts(&dir, "remote.file.read", "denied"), 1);
     assert_eq!(audit_result_counts(&dir, "remote.file.write", "denied"), 1);
     assert_eq!(audit_result_counts(&dir, "remote.file.read", "ok"), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn run_config(dir: &PathBuf, args: &[&str]) -> std::process::Output {
+    Command::new(bin())
+        .arg("config")
+        .args(args)
+        .arg("--dir")
+        .arg(dir)
+        .output()
+        .expect("run atlas-cli config")
+}
+
+fn json_of(text: &str) -> ConfigValue {
+    atlas_config::json::parse_value(text.trim())
+        .unwrap_or_else(|error| panic!("invalid JSON output: {error}\n{text}"))
+}
+
+fn json_field<'a>(value: &'a ConfigValue, key: &str) -> Option<&'a ConfigValue> {
+    match value {
+        ConfigValue::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+#[test]
+fn config_cli_crud_validate_diff_history_backup_rollback() {
+    // Phase 1 CLI：只调用 ConfigService；注释/未知键保留、dry-run、校验、patch、diff、历史、备份、回滚、审计。
+    let dir = init_dir("config-hub-cli");
+    let config_path = dir.join("config.yml");
+    let mut original = fs::read_to_string(&config_path).unwrap();
+    original.push_str("\n# user comment should survive\ncustom_key: keep-me\n");
+    fs::write(&config_path, &original).unwrap();
+
+    // list
+    let out = run_config(&dir, &["list", "--output", "json"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let list = json_of(&String::from_utf8_lossy(&out.stdout));
+    let result = json_field(&list, "result").expect("result");
+    let ConfigValue::List(items) = result else {
+        panic!("result should be list: {list:?}");
+    };
+    let ids: Vec<&str> = items
+        .iter()
+        .filter_map(|item| json_field(item, "id").and_then(ConfigValue::as_str))
+        .collect();
+    assert!(ids.contains(&"atlas.node"), "{ids:?}");
+    assert!(ids.contains(&"atlas.node_settings"), "{ids:?}");
+    assert!(ids.contains(&"atlas.runtime"), "{ids:?}");
+    // category 过滤
+    let out = run_config(&dir, &["list", "--category", "atlas", "--output", "json"]);
+    assert!(out.status.success());
+
+    // get
+    let out = run_config(&dir, &["get", "atlas.node", "--path", "handler"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "vanilla");
+    let out = run_config(&dir, &["get", "atlas.node", "--output", "json"]);
+    let got = json_of(&String::from_utf8_lossy(&out.stdout));
+    let got_result = json_field(&got, "result").unwrap();
+    assert_eq!(
+        json_field(got_result, "revision").and_then(ConfigValue::as_i64),
+        Some(1)
+    );
+
+    // set（expected-revision=1；注释/未知键保留；pending restart；未 applied）
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "atlas.node",
+            "log_report.max_queue",
+            "500",
+            "--expected-revision",
+            "1",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let set = json_of(&String::from_utf8_lossy(&out.stdout));
+    let set_result = json_field(&set, "result").unwrap();
+    assert_eq!(
+        json_field(set_result, "persisted").and_then(ConfigValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        json_field(set_result, "revision").and_then(ConfigValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        json_field(set_result, "applied").and_then(ConfigValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        json_field(set_result, "pending").and_then(ConfigValue::as_str),
+        Some("restart")
+    );
+    assert_eq!(
+        json_field(set_result, "restart_required").and_then(ConfigValue::as_bool),
+        Some(true)
+    );
+    let text = fs::read_to_string(&config_path).unwrap();
+    assert!(text.contains("# user comment should survive"), "{text}");
+    assert!(text.contains("custom_key: keep-me"), "{text}");
+    assert!(text.contains("  max_queue: 500"), "{text}");
+    assert!(text.contains("# Atlas 节点默认配置"), "{text}");
+
+    // 校验失败：不写文件；错误码 CONFIG_VALIDATION_ERROR；exit 1
+    let before_invalid = fs::read_to_string(&config_path).unwrap();
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "atlas.node",
+            "log_report.enabled",
+            "not-a-bool",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let invalid = json_of(&String::from_utf8_lossy(&out.stdout));
+    let error = json_field(&invalid, "error").expect("error");
+    assert_eq!(
+        json_field(error, "code").and_then(ConfigValue::as_str),
+        Some("CONFIG_VALIDATION_ERROR")
+    );
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), before_invalid);
+
+    // dry-run：不改文件/不改 revision
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "atlas.node",
+            "handler",
+            "paper",
+            "--dry-run",
+            "--expected-revision",
+            "2",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dry = json_of(&String::from_utf8_lossy(&out.stdout));
+    let dry_result = json_field(&dry, "result").unwrap();
+    assert_eq!(
+        json_field(dry_result, "dry_run").and_then(ConfigValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        json_field(dry_result, "persisted").and_then(ConfigValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), before_invalid);
+
+    // patch（多键，单 revision）
+    let patch_path = dir.join("patch.json");
+    fs::write(
+        &patch_path,
+        "{\"handler\":\"paper\",\"log_report.enabled\":false}",
+    )
+    .unwrap();
+    let out = run_config(
+        &dir,
+        &[
+            "patch",
+            "atlas.node",
+            "--file",
+            patch_path.to_str().unwrap(),
+            "--expected-revision",
+            "2",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let patched = json_of(&String::from_utf8_lossy(&out.stdout));
+    let patch_result = json_field(&patched, "result").unwrap();
+    assert_eq!(
+        json_field(patch_result, "revision").and_then(ConfigValue::as_i64),
+        Some(3)
+    );
+    let changed = json_field(patch_result, "changed_paths")
+        .and_then(ConfigValue::as_list)
+        .unwrap();
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    let text = fs::read_to_string(&config_path).unwrap();
+    assert!(text.contains("handler: paper"), "{text}");
+    assert!(text.contains("  enabled: false"), "{text}");
+    assert!(text.contains("# user comment should survive"), "{text}");
+
+    // history
+    let out = run_config(&dir, &["history", "atlas.node", "--output", "json"]);
+    assert!(out.status.success());
+    let history = json_of(&String::from_utf8_lossy(&out.stdout));
+    let ConfigValue::List(records) = json_field(&history, "result").unwrap() else {
+        panic!("history result should be list");
+    };
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(records
+        .iter()
+        .any(|record| json_field(record, "result").and_then(ConfigValue::as_str) == Some("set")));
+    assert!(records
+        .iter()
+        .any(|record| json_field(record, "result").and_then(ConfigValue::as_str) == Some("patch")));
+
+    // diff rev1 → rev3
+    let out = run_config(
+        &dir,
+        &[
+            "diff",
+            "atlas.node",
+            "--from",
+            "1",
+            "--to",
+            "3",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let diff = json_of(&String::from_utf8_lossy(&out.stdout));
+    let diff_result = json_field(&diff, "result").unwrap();
+    let changed_paths: Vec<&str> = json_field(diff_result, "changed_paths")
+        .and_then(ConfigValue::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(ConfigValue::as_str)
+        .collect();
+    for expected in ["handler", "log_report.enabled", "log_report.max_queue"] {
+        assert!(changed_paths.contains(&expected), "{changed_paths:?}");
+    }
+
+    // backup
+    let out = run_config(&dir, &["backup", "atlas.node", "--output", "json"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let backup = json_of(&String::from_utf8_lossy(&out.stdout));
+    let backup_result = json_field(&backup, "result").unwrap();
+    let backup_id = json_field(backup_result, "backup_id")
+        .and_then(ConfigValue::as_str)
+        .unwrap();
+    assert!(backup_id.starts_with("manual-"), "{backup_id}");
+    let rel = json_field(backup_result, "relative_path")
+        .and_then(ConfigValue::as_str)
+        .unwrap();
+    assert!(
+        dir.join(".atlas").join("config-hub").join(rel).is_file(),
+        "{rel}"
+    );
+
+    // rollback 到 revision 1（expected 3）
+    let out = run_config(
+        &dir,
+        &[
+            "rollback",
+            "atlas.node",
+            "--revision",
+            "1",
+            "--expected-revision",
+            "3",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rollback = json_of(&String::from_utf8_lossy(&out.stdout));
+    let rollback_result = json_field(&rollback, "result").unwrap();
+    assert_eq!(
+        json_field(rollback_result, "revision").and_then(ConfigValue::as_i64),
+        Some(4)
+    );
+    let text = fs::read_to_string(&config_path).unwrap();
+    assert!(text.contains("handler: vanilla"), "{text}");
+    assert!(text.contains("# user comment should survive"), "{text}");
+    assert!(text.contains("custom_key: keep-me"), "{text}");
+
+    // 重新打开（新进程）：revision 4 已持久化；审计链可校验且含 config.* 动作
+    let out = run_config(&dir, &["get", "atlas.node", "--output", "json"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        json_field(json_field(&got, "result").unwrap(), "revision").and_then(ConfigValue::as_i64),
+        Some(4)
+    );
+    let out = run_config(&dir, &["history", "atlas.node", "--output", "json"]);
+    let history = json_of(&String::from_utf8_lossy(&out.stdout));
+    let ConfigValue::List(records) = json_field(&history, "result").unwrap() else {
+        panic!();
+    };
+    assert_eq!(records.len(), 3, "set/patch/rollback：{records:?}");
+    let last = records.last().unwrap();
+    assert!(json_field(last, "rollback_of").is_some(), "{last:?}");
+    let audit_text = fs::read_to_string(dir.join("logs").join("audit.log")).unwrap_or_default();
+    assert!(
+        audit_text.contains("\"action\":\"config.set\""),
+        "{audit_text}"
+    );
+    assert!(
+        audit_text.contains("\"action\":\"config.patch\""),
+        "{audit_text}"
+    );
+    assert!(
+        audit_text.contains("\"action\":\"config.rollback\""),
+        "{audit_text}"
+    );
+    assert!(
+        audit_text.contains("\"action\":\"config.backup\""),
+        "{audit_text}"
+    );
+    let verify = Command::new(bin())
+        .args(["audit", "verify", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "audit verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_cli_errors_and_external_modification() {
+    let dir = init_dir("config-hub-cli-errors");
+    // 未知配置 ID
+    let out = run_config(&dir, &["get", "minecraft.unknown", "--output", "json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        json_field(json_field(&err, "error").unwrap(), "code").and_then(ConfigValue::as_str),
+        Some("CONFIG_NOT_REGISTERED")
+    );
+    // 不存在的路径
+    let out = run_config(
+        &dir,
+        &[
+            "get",
+            "atlas.node",
+            "--path",
+            "no.such.key",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    // 运行时配置只读
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "atlas.runtime",
+            "api_version",
+            "9",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        json_field(json_field(&err, "error").unwrap(), "code").and_then(ConfigValue::as_str),
+        Some("CONFIG_FIELD_READ_ONLY")
+    );
+    // 不存在的 rollback revision
+    let out = run_config(
+        &dir,
+        &[
+            "rollback",
+            "atlas.node",
+            "--revision",
+            "99",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        json_field(json_field(&err, "error").unwrap(), "code").and_then(ConfigValue::as_str),
+        Some("CONFIG_ROLLBACK_FAILED")
+    );
+    // 非法候选文件：validate exit 1
+    let candidate = dir.join("invalid.yml");
+    fs::write(&candidate, "a: [unclosed\n").unwrap();
+    let out = run_config(
+        &dir,
+        &[
+            "validate",
+            "atlas.node",
+            "--file",
+            candidate.to_str().unwrap(),
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    // 外部修改：CLI 重新打开会采纳外部变更（revision+1），不覆盖外部内容
+    let config_path = dir.join("config.yml");
+    let original = fs::read_to_string(&config_path).unwrap();
+    fs::write(&config_path, format!("{original}# external edit\n")).unwrap();
+    let out = run_config(&dir, &["get", "atlas.node", "--output", "json"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = json_of(&String::from_utf8_lossy(&out.stdout));
+    let got_result = json_field(&got, "result").unwrap();
+    assert_eq!(
+        json_field(got_result, "revision").and_then(ConfigValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        json_field(got_result, "applied_revision").and_then(ConfigValue::as_i64),
+        None
+    );
+    assert!(fs::read_to_string(&config_path)
+        .unwrap()
+        .contains("# external edit"));
+    // 用旧 revision 写入 → 冲突并拒绝
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "atlas.node",
+            "handler",
+            "paper",
+            "--expected-revision",
+            "1",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        json_field(json_field(&err, "error").unwrap(), "code").and_then(ConfigValue::as_str),
+        Some("CONFIG_REVISION_CONFLICT")
+    );
+    assert!(fs::read_to_string(&config_path)
+        .unwrap()
+        .contains("# external edit"));
+    // patch 文件非法 / 参数用法错误
+    let bad_patch = dir.join("bad-patch.json");
+    fs::write(&bad_patch, "[]").unwrap();
+    let out = run_config(
+        &dir,
+        &["patch", "atlas.node", "--file", bad_patch.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(1));
     let _ = fs::remove_dir_all(&dir);
 }

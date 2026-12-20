@@ -83,6 +83,23 @@ file_interface:
   max_upload_bytes: 67108864 # 分片上传总大小上限（字节；默认 64 MiB）
   max_concurrent: 2          # 同时活跃分片上传会话上限（0 = 不限）
   upload_idle_timeout_seconds: 600
+# Configuration Hub（Phase 1；`config_hub.*` 可选，缺失按默认值；远程配置默认关闭，最小权限）。
+# 详见 docs/CONFIG_HUB.md / docs/USAGE.md。
+config_hub:
+  max_file_bytes: 2097152
+  history_keep: 200
+  backup_keep: 20
+  require_backup: true
+  unvalidated_write: false
+  max_lock_wait_ms: 2000
+  audit_dry_run: true
+  remote:
+    enabled: false
+    allow_write: false
+    allow_secret: false
+    allow_protected: false
+    allowed_categories: []
+    allowed_ids: []
 # 模块长期不可达时的自治模式（FR-XS-23）：心跳阈值 + 不可达超过阈值后进入自治模式（0=不进入）。
 autonomy:
   enabled: true

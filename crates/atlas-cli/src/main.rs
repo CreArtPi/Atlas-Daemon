@@ -42,6 +42,7 @@
 
 mod audit;
 mod autonomy;
+mod config_cli;
 mod debug_http;
 mod developer;
 mod file_interface;
@@ -89,7 +90,7 @@ use crate::player_observe::{find_by_name, find_by_uuid, read_usercache};
 
 fn usage(developer: bool) -> ! {
     let mut text = String::from(
-        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate config [--dir PATH] [--dry-run]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli upgrade check|plan|backup|rollback [--dir PATH] [--output DIR] [--backup DIR] [--with-plugins] [--target-protocol MAJOR.MINOR] [--strict]\n",
+        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli config list|describe|get|set|patch|validate|diff|history|backup|rollback [--dir PATH] [--output json]\n  atlas-cli migrate config [--dir PATH] [--dry-run]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli upgrade check|plan|backup|rollback [--dir PATH] [--output DIR] [--backup DIR] [--with-plugins] [--target-protocol MAJOR.MINOR] [--strict]\n",
     );
     if developer {
         text.push_str("  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  （开发者模式已启用；调试口通过 config.yml 的 debug_http_* 配置）\n");
@@ -216,6 +217,7 @@ fn main() {
         Some("migrate") => cmd_migrate(&args),
         Some("audit") => cmd_audit(&args),
         Some("upgrade") => cmd_upgrade(&args),
+        Some("config") => config_cli::cmd_config(&args),
         _ => usage(developer::is_enabled(
             developer::read_config(&dir_arg(&args)).as_ref(),
         )),
