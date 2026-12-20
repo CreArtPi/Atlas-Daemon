@@ -50,6 +50,7 @@ mod metrics;
 mod migrate;
 mod node_log;
 mod player_observe;
+mod remote_limits;
 mod self_monitor;
 mod signal;
 mod storage;
@@ -577,6 +578,9 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
     let self_monitor_options =
         self_monitor::SelfMonitorOptions::from_config(&controller.runtime().config);
     let mut self_monitor_last_sample: Option<std::time::Instant> = Some(std::time::Instant::now());
+    // 远程指令滥用防护（FR-XS-25）：按来源（当前统一 `module`）的速率 + 并发上限；超限拒绝并写审计。
+    let mut remote_limiter =
+        remote_limits::RemoteLimiter::from_config(&controller.runtime().config);
     let mut log_window: std::collections::VecDeque<(u64, u64, u64)> =
         std::collections::VecDeque::new();
     let mut log_lines_total = 0u64;
@@ -900,6 +904,37 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                 let ts_event = (now / 1000) as i64;
                 let (audit_action, audit_target, audit_event_id, audit_trace_id) =
                     audit::describe_inbound(&action);
+                // FR-XS-25：按来源维度做速率（令牌桶）与并发上限判定；超限拒绝、写审计、回 node.result 失败。
+                let pending_including_current = (handle.pending_actions() as u64).saturating_add(1);
+                if let Err(reason) = remote_limiter.admit("module", now, pending_including_current)
+                {
+                    let (error_code, label) = (reason.error_code(), reason.label());
+                    let note = format!(
+                        "[MCDR] 远程指令被拒绝：{audit_action}（{label}；source=module；error_code={error_code}）"
+                    );
+                    println!("{note}");
+                    node_log.write_line(ts_event, &note);
+                    handle.report_log(LogDraft::from_node_message(&note, &handler_name, ts_event));
+                    audit_log.record_traced(
+                        "remote",
+                        "module",
+                        "atlas:module",
+                        audit_action,
+                        &audit_target,
+                        "denied",
+                        &audit_event_id,
+                        &audit_trace_id,
+                    );
+                    handle.report_result(ResultReport {
+                        component: "limit".to_owned(),
+                        related_event_id: audit_event_id.clone(),
+                        ok: false,
+                        summary: format!("远程指令被拒绝：{label}"),
+                        failure_reason: Some(format!("{label}（source=module；{error_code}）")),
+                        error_code: Some(error_code.to_owned()),
+                    });
+                    continue;
+                }
                 audit_log.record_traced(
                     "remote",
                     "module",

@@ -172,6 +172,10 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `self_monitor.handles` | `4096` | 进程句柄/文件描述符数阈值（`handle_count` 超过告警；0=关闭） |
 | `self_monitor.disk_mb` | `2048` | 节点自有目录（`logs/`+`data/`+`.atlas/`）占用阈值（MiB；`disk_used_bytes` 超过告警；0=关闭） |
 | `self_monitor.queue_depth` | `800` | 队列深度阈值：`log_report_queue_depth` 与 `link_outbox_depth` 各自超过即告警（0=关闭） |
+| `remote_limits.enabled` | `true` | 远程指令滥用防护（FR-XS-25）：按来源的速率限制与并发上限；`false` 关闭全部限制 |
+| `remote_limits.rate_per_second` | `20` | 每来源每秒令牌数（令牌桶；0=关闭速率限制） |
+| `remote_limits.burst` | `40` | 每来源令牌桶容量（突发上限；0=关闭速率限制） |
+| `remote_limits.max_concurrent` | `32` | 每来源并发上限：当前动作 + 队列中待执行动作数（0=关闭并发限制） |
 | `schema_version` | `1` | 配置 schema 版本（顶层键；`config.yml` 与 `.atlas/node.yml`；缺失=0 旧配置；加载时自动迁移并备份；高于当前版本拒绝） |
 | `node_logs.max_file_mb` | `16` | 单活动文件上限；超过即同日轮转（`MCDR-<日期>[-N].log`） |
 
@@ -608,6 +612,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
   - 注意：内置 `mcdr.*` 总线事件**不会**作为外发事件上报（M0 数据项限制；跨服/玩家事件由模块从日志条目提取，见下）。
 - **节点状态变更（`node.status@v1`，P0，原型）**：链路线程在状态变化时上报（`[link] node status -> online|degraded|offline`，stderr）；`source.component=node`；`idempotency_key=node.status:<event_id>`；载荷：`state`、`summary`、`node_pid`、`server_running`、`server_pid`（运行中时）、`players_online`（来自 `vanilla` 日志 joined/left）、`plugins_loaded`、`plugins_installed`、`version`。首次观察到 `online` 才上报（启动时尚未连上的初始离线不报）；`online` 后失联/降级分别上报 `offline`/`degraded`；重连后再次 `online`。状态字段的周期刷新由 10 s 心跳帧携带的状态载荷承担（见上）；`offline` 通知在断线时入 outbox，重连后按序补发（可能先看到 `offline` 再看到 `online`）。
 - **节点资源快照（`node.resources@v1`，P2，FR-CAP-04）**：仅在自监控超阈值时上报；`severity=info`、`droppability="P2"`、`source.component=node`、`idempotency_key=node.resources:<event_id>`；载荷：`summary`、`sampled_at`（Unix 秒）、`exceeded`（超阈值的资源字段名数组）、`node_pid`、`memory_rss_bytes`、`handle_count`、`disk_used_bytes`（平台不可采集时省略）、`log_report_queue_depth`、`link_outbox_depth`；字段沿用 FR-MGR-02 资源占用字段，不另立字段集；未建立会话时入 outbox 可续传（P2 可丢弃）。
+- **滥用防护（FR-XS-25）**：模块下行的全部远程动作在受理前经 `remote_limits` 判定（来源维度当前统一为 `module`）：先并发上限（当前动作 + 队列中待执行动作 > `max_concurrent` → `NP.limit.concurrency_exceeded`），再令牌桶速率限制（每来源 `burst` 容量、`rate_per_second` 补充；不足 1 令牌 → `NP.limit.rate_limited`）。超限**不执行**：审计 `result="denied"`、控制台/节点日志 `[MCDR] 远程指令被拒绝：<action>（速率超限|并发超限；source=module；error_code=NP.limit.*）`、回 `node.result@v1` 失败（`source.component=limit`、`related_event_id`=下行事件 ID、`error_code` 为上述之一）；未超限照常记 `accepted` 并执行。
 - **模块下发的受控动作（原型）**：
   - `console.command@v1`（载荷 `{"command": "<服务端控制台命令>"}`；空/含换行/超 1024 字节被忽略并写 stderr 警告）→ 原样写入运行中服务端 stdin（不经过 `!!atlas` 解析、不产生 `mcdr.user_info`），打印 `[MCDR] 模块下发控制台命令：...`；
   - `console.server@v1`（载荷 `{"action": "start|stop|stop_exit|exit|restart|kill"}`）→ 执行 `!!atlas server <action>`（仍经 `mcdr.server_start_pre`/`server_stop`/`mcdr.mcdr_stop` gate 裁决）；
@@ -708,7 +713,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 371 个）
+# 工作区测试（当前 376 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1104,3 +1109,19 @@ cargo test -p atlas-cli --test cli
   - `--link` 时上报 `node.resources@v1`（**P2** 通知/指标快照，可丢弃；`idempotency_key=node.resources:<event_id>`；`source.component=node`；载荷含资源字段 + `exceeded` + `summary` + `sampled_at` + `node_pid`）；未建会话时入 outbox；`--link` 之外只写日志。
 - 边界：自监控不新增能力标识（`node.resources@v1` 属架构 §7.1「硬件与资源指标快照」P2 数据项）；不参与权限/安全判定；不写审计（仅日志 + 模块上报）；`plugins/`、`config/` 不计入 `disk_used_bytes`；资源采样失败只跳过对应项，不影响主循环。
 - 测试：`self_monitor.rs` 单元（3：配置默认/覆盖/非法回退、各阈值与 0 关闭/等值不告警/缺失跳过、OS 采样与磁盘占用计算）；`link.rs` 单元 `node_resources_envelope_is_p2_with_mgr02_fields`（P2、字段与缺省省略）；CLI e2e `run_self_monitor_logs_and_reports_resources_when_exceeded`（interval=1s、低阈值触发：控制台/`logs/MCDR.log` + mock 模块收到 `node.resources@v1` P2 与字段）；既有链路测试的外发事件允许列表加入 `node.resources@v1`。
+
+### 11.35 P33 批次新增：远程指令滥用防护（FR-XS-25，按来源限速 + 并发上限 + 拒绝审计）
+
+- 背景：远程指令（模块下行 `console.command@v1`/`console.server@v1`/`console.reload@v1`/`query.request@v1`/`player.observe@v1`/`event.bridge@v1`/`perm.apply@v1`）此前无速率/并发上限；FR-XS-25 要求按来源维度限速与并发上限，超限拒绝并写审计。
+- 配置（`config.yml` 的 `remote_limits.*`；`init` 默认模板含默认值）：
+  - `enabled`（默认 `true`；`false` 关闭全部限制）；
+  - `rate_per_second`（默认 `20`）、`burst`（默认 `40`）：每来源令牌桶（按毫秒差补令牌，cap=burst）；每条受理动作消耗 1 令牌；`rate_per_second=0` 或 `burst=0` 关闭速率限制；
+  - `max_concurrent`（默认 `32`）：每来源并发上限 = 当前动作 + 队列中待执行动作；`0` 关闭并发限制；当前主循环同步执行动作，故该上限同时约束排队积压。
+- 来源维度：限流器按 `source` 键独立计数（`BTreeMap<String, Bucket>`）；当前链路下行来源统一为 `module`（与审计 `actor=module`/`principal=atlas:module` 占位一致），模块用户身份接入后可传 `atlas:<模块用户ID>`；未来模块文件接口复用同一限流器。
+- 判定顺序与超限行为（主循环受理前）：
+  1. 并发检查（`current + queued > max_concurrent`）→ 拒绝 `NP.limit.concurrency_exceeded`；
+  2. 速率检查（令牌不足 1）→ 拒绝 `NP.limit.rate_limited`；
+  3. 拒绝（**不执行动作**）：不记 `accepted`，记审计 `result="denied"`（action/target/event_id/trace_id 同正常记录）；控制台与 `logs/MCDR.log` 输出 `[MCDR] 远程指令被拒绝：<action>（<速率超限|并发超限>；source=module；error_code=NP.limit.*）`；回 `node.result@v1` 失败（`source.component=limit`、`related_event_id`=下行事件 ID、`result=failed`、`failure_reason`、`error_code`）；
+  4. 通过：消耗令牌、正常记 `accepted` 并执行；既有的参数校验/未知动作等失败路径不变。
+- 边界与限制：节点当前未实现模块侧文件接口（`file.read@1`/`file.write@1`/`file.upload@1` 属 M1），故仅远程下行动作接入；插件 `atlas.file_*` 继续受 `files.*` 权限、`file_allowed_roots` 与 `plugin_data_quota_mb` 约束；限流状态在内存（重启清零）；不持久化；被拒绝的 query/player/perm/bridge 统一以 `node.result@v1` 失败回报（不再发 `query.answer@v1`/`perm.*`）。
+- 测试：`remote_limits.rs` 单元（3：配置默认/覆盖/零值、令牌桶突发/补充/来源隔离、并发上限与关闭项）；CLI e2e `run_remote_rate_limit_rejects_and_audits`（burst=2 → 2 受理 + 2 `NP.limit.rate_limited`；审计 accepted×2/denied×2）、`run_remote_concurrency_limit_rejects_and_audits`（max_concurrent=2 → 2 受理 + 2 `NP.limit.concurrency_exceeded`；审计 accepted×2/denied×2）。

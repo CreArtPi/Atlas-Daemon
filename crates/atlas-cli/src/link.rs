@@ -42,7 +42,7 @@
 //! 私钥静态加密与备份/轮换流程仍待 FR-XS-24 定稿（当前仅依赖文件权限）。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -537,6 +537,7 @@ pub struct LinkHandle {
     perm_tx: Sender<PermReport>,
     resource_tx: Sender<ResourceReport>,
     action_rx: Receiver<InboundAction>,
+    pending_actions: Arc<AtomicUsize>,
     metrics: Arc<Mutex<LinkMetrics>>,
 }
 
@@ -580,8 +581,20 @@ impl LinkHandle {
     }
 
     /// 取出一条模块下发的受控动作/查询，由主循环执行；无则 `None`。
+    /// 取出时递减 `pending_actions`（队列中等待执行的动作数；不含已取出的当前动作）。
     pub fn try_recv_action(&self) -> Option<InboundAction> {
-        self.action_rx.try_recv().ok()
+        let action = self.action_rx.try_recv().ok()?;
+        let _ = self
+            .pending_actions
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_sub(1))
+            });
+        Some(action)
+    }
+
+    /// 当前已入队、尚未被主循环取走的远程动作数（FR-XS-25 并发上限判定用）。
+    pub fn pending_actions(&self) -> usize {
+        self.pending_actions.load(Ordering::SeqCst)
     }
 
     pub fn shutdown(&mut self) {
@@ -624,6 +637,8 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
     let (resource_tx, resource_rx) = mpsc::channel::<ResourceReport>();
     let (action_tx, action_rx) = mpsc::channel::<InboundAction>();
     let stop = Arc::new(AtomicBool::new(false));
+    let pending_actions = Arc::new(AtomicUsize::new(0));
+    let pending_actions_thread = Arc::clone(&pending_actions);
     let ready = Arc::new((Mutex::new(false), Condvar::new()));
     let stop_thread = Arc::clone(&stop);
     let ready_thread = Arc::clone(&ready);
@@ -642,6 +657,7 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
             perm_rx,
             resource_rx,
             action_tx,
+            pending_actions_thread,
             stop_thread,
             ready_thread,
             metrics_thread,
@@ -666,6 +682,7 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
             perm_tx,
             resource_tx,
             action_rx,
+            pending_actions,
             metrics: link_metrics,
         },
     )
@@ -692,6 +709,7 @@ fn run_link_thread(
     perm_rx: Receiver<PermReport>,
     resource_rx: Receiver<ResourceReport>,
     action_tx: Sender<InboundAction>,
+    pending_actions: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     ready: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<Mutex<LinkMetrics>>,
@@ -955,7 +973,10 @@ fn run_link_thread(
                 }
             };
             if let Some(action) = action {
+                // FR-XS-25：先计数再入队，主循环取出时递减；供并发上限判定使用。
+                pending_actions.fetch_add(1, Ordering::SeqCst);
                 if action_tx.send(action).is_err() {
+                    pending_actions.fetch_sub(1, Ordering::SeqCst);
                     eprintln!("[link] 主循环已退出，丢弃下行动作（event {event_id}）");
                 } else {
                     println!("[link] event {}", envelope.event_type);

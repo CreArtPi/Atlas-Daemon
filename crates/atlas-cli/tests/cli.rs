@@ -6953,3 +6953,171 @@ fn run_self_monitor_logs_and_reports_resources_when_exceeded() {
     assert!(summary.contains("节点资源超阈值"), "summary={summary}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn audit_result_counts(dir: &std::path::Path, action: &str, result: &str) -> usize {
+    let text = fs::read_to_string(dir.join("logs").join("audit.log")).unwrap_or_default();
+    let needle_action = format!("\"action\":\"{action}\"");
+    let needle_result = format!("\"result\":\"{result}\"");
+    text.lines()
+        .filter(|line| line.contains(&needle_action) && line.contains(&needle_result))
+        .count()
+}
+
+fn run_remote_limit_case(
+    tag: &str,
+    remote_limits: &str,
+    injected: usize,
+) -> (
+    String,
+    String,
+    Vec<String>,
+    Vec<EventEnvelope>,
+    usize,
+    usize,
+) {
+    let mock = spawn_cli_mock(true);
+    let state = Arc::clone(&mock.state);
+    let mut events = Vec::new();
+    for _ in 0..injected {
+        events.push((
+            "query.request@v1".to_owned(),
+            Cbor::map([("kind", Cbor::text("runtime"))]),
+        ));
+    }
+    mock.state.lock().unwrap().inject_events = events;
+    let dir = temp_dir(tag);
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n{remote_limits}"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2800));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    mock.finish();
+    let envelopes = state.lock().unwrap().envelopes.clone();
+    let accepted = audit_result_counts(&dir, "remote.query", "accepted");
+    let denied = audit_result_counts(&dir, "remote.query", "denied");
+    let _ = fs::remove_dir_all(&dir);
+    (stdout, stderr, Vec::new(), envelopes, accepted, denied)
+}
+
+#[test]
+fn run_remote_rate_limit_rejects_and_audits() {
+    // burst=2、rate=1/s：4 条连续 query 中前 2 条受理、后 2 条速率超限被拒。
+    let (stdout, stderr, _, envelopes, accepted, denied) = run_remote_limit_case(
+        "remote-rate-limit",
+        "remote_limits:\n  enabled: true\n  rate_per_second: 1\n  burst: 2\n  max_concurrent: 32\n",
+        4,
+    );
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 远程指令被拒绝：remote.query（速率超限；source=module；error_code=NP.limit.rate_limited）"),
+        "stdout={stdout}"
+    );
+    let answers = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "query.answer@v1")
+        .count();
+    let rejected: Vec<&EventEnvelope> = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "node.result@v1")
+        .filter(|envelope| {
+            envelope.payload.get("error_code").and_then(Cbor::as_text)
+                == Some("NP.limit.rate_limited")
+        })
+        .collect();
+    assert_eq!(answers, 2, "仅 2 条 query 应被执行");
+    assert_eq!(rejected.len(), 2, "2 条应被 node.result 拒绝回报");
+    for envelope in rejected {
+        assert_eq!(envelope.droppability, "P0", "失败回报为 P0 通知");
+        assert_eq!(
+            envelope.payload.get("result").and_then(Cbor::as_text),
+            Some("failed")
+        );
+        assert_eq!(envelope.source.component.as_deref(), Some("limit"));
+        assert!(envelope
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text)
+            .is_some());
+    }
+    assert_eq!(accepted, 2, "审计应记录 2 条 accepted");
+    assert_eq!(denied, 2, "审计应记录 2 条 denied");
+}
+
+#[test]
+fn run_remote_concurrency_limit_rejects_and_audits() {
+    // max_concurrent=2：4 条连续 query 中超出「当前动作 + 排队」上限的前 2 条被拒，后 2 条受理执行。
+    let (stdout, stderr, _, envelopes, accepted, denied) = run_remote_limit_case(
+        "remote-concurrency-limit",
+        "remote_limits:\n  enabled: true\n  rate_per_second: 100\n  burst: 100\n  max_concurrent: 2\n",
+        4,
+    );
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 远程指令被拒绝：remote.query（并发超限；source=module；error_code=NP.limit.concurrency_exceeded）"),
+        "stdout={stdout}"
+    );
+    let answers = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "query.answer@v1")
+        .count();
+    let rejected: Vec<&EventEnvelope> = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "node.result@v1")
+        .filter(|envelope| {
+            envelope.payload.get("error_code").and_then(Cbor::as_text)
+                == Some("NP.limit.concurrency_exceeded")
+        })
+        .collect();
+    assert_eq!(answers, 2, "仅 2 条 query 应被执行");
+    assert_eq!(rejected.len(), 2, "2 条应被 node.result 拒绝回报");
+    for envelope in rejected {
+        assert_eq!(
+            envelope.payload.get("result").and_then(Cbor::as_text),
+            Some("failed")
+        );
+        assert_eq!(envelope.source.component.as_deref(), Some("limit"));
+    }
+    assert_eq!(accepted, 2, "审计应记录 2 条 accepted");
+    assert_eq!(denied, 2, "审计应记录 2 条 denied");
+}

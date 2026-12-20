@@ -60,6 +60,12 @@ self_monitor:
   handles: 4096
   disk_mb: 2048
   queue_depth: 800
+# 远程指令滥用防护（FR-XS-25）：按来源的速率限制（令牌桶）与并发上限；0=关闭对应限制。
+remote_limits:
+  enabled: true
+  rate_per_second: 20
+  burst: 40
+  max_concurrent: 32
 "#;
 
 /// `.atlas/node.yml` 默认内容（节点侧配置；当前含节点本地日志保留 `node_logs:` 段，CAP-02 原型）。
