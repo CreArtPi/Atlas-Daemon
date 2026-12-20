@@ -47,6 +47,7 @@ mod debug_http;
 mod developer;
 mod file_interface;
 mod health;
+mod hub_bridge;
 mod link;
 mod log_report;
 mod metrics;
@@ -64,6 +65,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use atlas_config::permissions::ConfigPrincipal;
+use atlas_config::service::ConfigContext;
 use atlas_core::builtin::{BuiltinCommands, CommandOutcome, ATLAS_VERSION};
 use atlas_core::command::CommandSource;
 use atlas_core::controller::NodeController;
@@ -243,7 +246,15 @@ fn cmd_init(dir: &str) -> i32 {
 }
 
 fn cmd_run(dir: &str, args: &[String]) -> i32 {
-    let mut runtime = match NodeRuntime::load(dir) {
+    // Phase 2：旧配置写路径（config.yml/permission.yml）经 Configuration Hub 桥接收口到 ConfigService。
+    let (bridge, audit_queue) = match hub_bridge::open_hub_bridge(std::path::Path::new(dir)) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("atlas-cli run: {e}");
+            return 1;
+        }
+    };
+    let mut runtime = match NodeRuntime::load_with_config_backend(dir, bridge.clone()) {
         Ok(runtime) => runtime,
         Err(e) => {
             eprintln!("atlas-cli run: {e}");
@@ -588,6 +599,11 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         &controller.runtime().layout.workdir().to_path_buf(),
         &controller.runtime().config,
     );
+    // 启动阶段经 Hub 产生的审计（默认键补齐/启动装载）先刷入现有审计链，保持单一写者顺序。
+    audit_queue.flush_into(&mut audit_log);
+    // Phase 2：Configuration Hub watcher 状态（主循环轮询；无独立线程）+ atlas.runtime 快照刷新。
+    let mut last_watch: Option<std::time::Instant> = None;
+    let watcher_ctx = ConfigContext::new(ConfigPrincipal::System);
     // 节点自监控（FR-CAP-04）：周期采样资源；首次采样在一个间隔之后（避免启动抖动影响首屏）。
     let self_monitor_options =
         self_monitor::SelfMonitorOptions::from_config(&controller.runtime().config);
@@ -844,7 +860,17 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             last_perm_retry = Some(std::time::Instant::now());
             let write_time = (now / 1000) as i64;
             let path = controller.runtime().layout.permission_yml();
-            if let Some(result) = pending_permissions.retry(&path, write_time) {
+            let _ = &path;
+            let bridge_for_retry = bridge.clone();
+            if let Some(result) = pending_permissions.retry_with(write_time, |payload, wt| {
+                bridge_for_retry.apply_permission_push(
+                    payload,
+                    wt,
+                    "module",
+                    "atlas:module",
+                    "remote",
+                )
+            }) {
                 match result {
                     Ok(pending) => {
                         let note = format!(
@@ -1297,7 +1323,16 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                             println!("{note}");
                             node_log.write_line(ts_event, &note);
                         }
-                        match apply_permission_push(&path, &payload, write_time) {
+                        let _ = &path;
+                        // Phase 2：经 Hub 桥写入（ConfigService 原子写/历史/审计；保留 PermissionMeta/未知字段）。
+                        let push_result = bridge.apply_permission_push(
+                            &payload,
+                            write_time,
+                            "module",
+                            "atlas:module",
+                            "remote",
+                        );
+                        match push_result {
                             Ok(()) => {
                                 pending_permissions.clear();
                                 let note = format!(
@@ -1456,9 +1491,45 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             }
             break;
         }
+        // Phase 2：Configuration Hub watcher（主循环轮询，默认 2s；无独立线程）+ runtime 只读视图刷新。
+        let _ = bridge.service().update_runtime_snapshot(
+            controller.is_running(),
+            controller.server_pid(),
+            controller.runtime().online_player_count(),
+        );
+        let watch_options = bridge.service().options().clone();
+        if watch_options.watch_enabled
+            && watch_options.watch_interval_seconds > 0
+            && last_watch
+                .map(|last| {
+                    last.elapsed() >= Duration::from_secs(watch_options.watch_interval_seconds)
+                })
+                .unwrap_or(true)
+        {
+            last_watch = Some(std::time::Instant::now());
+            match bridge.service().watch_tick(&watcher_ctx) {
+                Ok(events) => {
+                    for event in events {
+                        let event_name = event.kind.name();
+                        let bus_event = Event::new(event_name, EventPayload::Text(event.to_json()));
+                        let report = controller.runtime_mut().bus.dispatch(&bus_event);
+                        if report.failed > 0 {
+                            eprintln!(
+                                "[config] 事件 `{event_name}` 有 {} 个监听器异常",
+                                report.failed
+                            );
+                        }
+                    }
+                }
+                Err(error) => eprintln!("[config] watcher 失败：{error}"),
+            }
+        }
+        // 配置/旧路径写入产生的审计统一在本轮刷入（单一 AuditLog 写者，保持哈希链顺序）。
+        audit_queue.flush_into(&mut audit_log);
         thread::sleep(Duration::from_millis(5));
     }
 
+    audit_queue.flush_into(&mut audit_log);
     let code = controller.exit_code();
     if let Some(mut handle) = link_handle.take() {
         handle.shutdown();
@@ -1969,7 +2040,15 @@ fn cmd_builtin(args: &[String]) -> i32 {
         eprintln!("atlas-cli cmd: 缺少命令文本，例如 `atlas-cli cmd --dir . !!atlas status`");
         return 2;
     }
-    let mut runtime = match NodeRuntime::load(&dir) {
+    // Phase 2：`cmd` 同样经 Hub 桥（旧写路径收口；审计缓冲到命令末尾统一刷入）。
+    let (_bridge, audit_queue) = match hub_bridge::open_hub_bridge(std::path::Path::new(&dir)) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("atlas-cli cmd: {e}");
+            return 1;
+        }
+    };
+    let mut runtime = match NodeRuntime::load_with_config_backend(&dir, _bridge.clone()) {
         Ok(runtime) => runtime,
         Err(e) => {
             eprintln!("atlas-cli cmd: {e}");
@@ -2033,10 +2112,11 @@ fn cmd_builtin(args: &[String]) -> i32 {
     for update in plugin_host.take_permission_updates() {
         if let Some(level) = PermissionLevel::from_u8(update.level) {
             runtime.permissions.set_level(&update.player, level);
-            match std::fs::write(
-                runtime.layout.permission_yml(),
-                runtime.permissions.to_yaml(),
-            ) {
+            let text = runtime.permissions.to_yaml();
+            let actor = format!("plugin:{}", update.plugin_id);
+            let principal = format!("atlas:plugin:{}", update.plugin_id);
+            let update_source = format!("plugin:{}", update.plugin_id);
+            match runtime.persist_permission_text(&text, &actor, &principal, &update_source) {
                 Ok(()) => println!(
                     "[MCDR] 插件 `{}` 设置 {} 的权限等级为 {} ({})，并写入 permission.yml",
                     update.plugin_id,
@@ -2073,6 +2153,7 @@ fn cmd_builtin(args: &[String]) -> i32 {
         };
         let mut audit_log =
             audit::AuditLog::open(&runtime.layout.workdir().to_path_buf(), &runtime.config);
+        audit_queue.flush_into(&mut audit_log);
         let target: String = line.trim().chars().take(256).collect();
         audit_log.record(
             "console",

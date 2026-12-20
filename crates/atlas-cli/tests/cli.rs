@@ -8396,6 +8396,11 @@ fn config_cli_errors_and_external_modification() {
     );
     assert_eq!(
         json_field(got_result, "applied_revision").and_then(ConfigValue::as_i64),
+        Some(1)
+    );
+    // 仅追加注释：外部变更产生 revision+1，但无字段变化 → 不置 pending / 不需重启。
+    assert_eq!(
+        json_field(got_result, "pending").and_then(ConfigValue::as_str),
         None
     );
     assert!(fs::read_to_string(&config_path)
@@ -8432,5 +8437,732 @@ fn config_cli_errors_and_external_modification() {
         &["patch", "atlas.node", "--file", bad_patch.to_str().unwrap()],
     );
     assert_eq!(out.status.code(), Some(1));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 移除顶层 `config_hub:` 段（含缩进子行），用于模拟旧配置缺失新默认段。
+fn strip_config_hub(text: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in text.lines() {
+        if !skipping && line == "config_hub:" {
+            skipping = true;
+            continue;
+        }
+        if skipping {
+            if line.starts_with(' ') || line.starts_with('\t') || line.is_empty() {
+                continue;
+            }
+            skipping = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn seed_minecraft_fixture(dir: &PathBuf) {
+    fs::create_dir_all(dir.join("server").join("config")).unwrap();
+    fs::create_dir_all(dir.join("server").join("plugins").join("Demo")).unwrap();
+    fs::create_dir_all(dir.join("server").join("logs")).unwrap();
+    fs::create_dir_all(dir.join("server").join("world").join("region")).unwrap();
+    fs::create_dir_all(dir.join("config")).unwrap();
+    fs::write(
+        dir.join("server").join("server.properties"),
+        "# server comment\nmotd=Hello\nview-distance=10\ndifficulty=normal\nmax-players=20\nrcon.password=topsecret\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server").join("ops.json"),
+        "[\n  {\n    \"uuid\": \"11111111-1111-1111-1111-111111111111\",\n    \"name\": \"Alice\",\n    \"level\": 4,\n    \"bypassesPlayerLimit\": false\n  }\n]\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server").join("config").join("paper-global.yml"),
+        "proxies:\n  velocity:\n    enabled: false\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server")
+            .join("plugins")
+            .join("Demo")
+            .join("config.yml"),
+        "greeting: hi\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server").join("version_history.json"),
+        "{\"currentVersion\":\"1.21.1\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server").join("logs").join("latest.log"),
+        "should be ignored\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("server")
+            .join("world")
+            .join("region")
+            .join("r.0.0.mca"),
+        "not config",
+    )
+    .unwrap();
+    fs::write(dir.join("config").join("custom.yml"), "feature: true\n").unwrap();
+}
+
+#[test]
+fn config_cli_discover_minecraft_reload_apply_and_unvalidated() {
+    // Phase 2 CLI：发现/注册、server.properties/ops/paper 最小编辑、校验、reload/apply、回滚、unvalidated 策略。
+    let dir = init_dir("p2-config-minecraft");
+    seed_minecraft_fixture(&dir);
+
+    // discover（默认只展示；候选已随 open 自动注册）
+    let out = run_config(&dir, &["discover", "--output", "json"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let discover = json_of(&String::from_utf8_lossy(&out.stdout));
+    let result = json_field(&discover, "result").unwrap();
+    let configs = json_field(result, "configs")
+        .and_then(ConfigValue::as_list)
+        .unwrap();
+    let ids: Vec<&str> = configs
+        .iter()
+        .filter_map(|item| json_field(item, "id").and_then(ConfigValue::as_str))
+        .collect();
+    for expected in [
+        "minecraft.server.properties",
+        "minecraft.ops",
+        "minecraft.paper.global",
+        "minecraft.config.custom",
+        "minecraft.plugins.demo.config",
+    ] {
+        assert!(ids.contains(&expected), "missing {expected}: {ids:?}");
+    }
+    assert!(
+        !ids.iter()
+            .any(|id| id.contains("logs") || id.contains("world")),
+        "{ids:?}"
+    );
+    let components = json_field(result, "components")
+        .and_then(ConfigValue::as_list)
+        .unwrap();
+    let primary = components
+        .iter()
+        .find(|item| json_field(item, "component").and_then(ConfigValue::as_str) == Some("paper"))
+        .expect("paper component");
+    assert_eq!(
+        json_field(primary, "version").and_then(ConfigValue::as_str),
+        Some("1.21.1")
+    );
+
+    // list 包含自动注册的 Minecraft/权限配置
+    let out = run_config(&dir, &["list", "--output", "json"]);
+    let list = json_of(&String::from_utf8_lossy(&out.stdout));
+    let list_ids: Vec<&str> = json_field(&list, "result")
+        .and_then(ConfigValue::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(|item| json_field(item, "id").and_then(ConfigValue::as_str))
+        .collect();
+    assert!(
+        list_ids.contains(&"minecraft.server.properties"),
+        "{list_ids:?}"
+    );
+    assert!(list_ids.contains(&"atlas.permission"), "{list_ids:?}");
+
+    // 读已知 Minecraft 配置（secret 对 Console 可见）
+    let out = run_config(
+        &dir,
+        &["get", "minecraft.server.properties", "--path", "motd"],
+    );
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Hello");
+
+    // set server.properties：保留注释；pending_restart；applied_revision 仍为 1
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "minecraft.server.properties",
+            "difficulty",
+            "hard",
+            "--expected-revision",
+            "1",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let set = json_of(&String::from_utf8_lossy(&out.stdout));
+    let set_result = json_field(&set, "result").unwrap();
+    assert_eq!(
+        json_field(set_result, "revision").and_then(ConfigValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        json_field(set_result, "pending").and_then(ConfigValue::as_str),
+        Some("restart")
+    );
+    assert_eq!(
+        json_field(set_result, "restart_required").and_then(ConfigValue::as_bool),
+        Some(true)
+    );
+    let text = fs::read_to_string(dir.join("server").join("server.properties")).unwrap();
+    assert!(text.contains("# server comment"), "{text}");
+    assert!(text.contains("difficulty=hard"), "{text}");
+    assert!(text.contains("motd=Hello"), "{text}");
+
+    // 非法 enum：CONFIG_VALIDATION_ERROR；不写文件
+    let before_invalid = fs::read_to_string(dir.join("server").join("server.properties")).unwrap();
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "minecraft.server.properties",
+            "difficulty",
+            "impossible",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let invalid = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        json_field(json_field(&invalid, "error").unwrap(), "code").and_then(ConfigValue::as_str),
+        Some("CONFIG_VALIDATION_ERROR")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("server").join("server.properties")).unwrap(),
+        before_invalid
+    );
+
+    // diff 1→2
+    let out = run_config(
+        &dir,
+        &[
+            "diff",
+            "minecraft.server.properties",
+            "--from",
+            "1",
+            "--to",
+            "2",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(out.status.success());
+    let diff = json_of(&String::from_utf8_lossy(&out.stdout));
+    let diff_result = json_field(&diff, "result").unwrap();
+    let changed: Vec<&str> = json_field(diff_result, "changed_paths")
+        .and_then(ConfigValue::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(ConfigValue::as_str)
+        .collect();
+    assert_eq!(changed, vec!["difficulty"]);
+
+    // JSON 数组最小编辑：ops [0].level 4→3；缩进/其它字段保留；无 pending
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "minecraft.ops",
+            "[0].level",
+            "3",
+            "--expected-revision",
+            "1",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ops = json_of(&String::from_utf8_lossy(&out.stdout));
+    let ops_result = json_field(&ops, "result").unwrap();
+    assert_eq!(
+        json_field(ops_result, "revision").and_then(ConfigValue::as_i64),
+        Some(2)
+    );
+    assert_eq!(
+        json_field(ops_result, "pending").and_then(ConfigValue::as_str),
+        None
+    );
+    let ops_text = fs::read_to_string(dir.join("server").join("ops.json")).unwrap();
+    assert!(ops_text.contains("\"level\": 3"), "{ops_text}");
+    assert!(ops_text.contains("\"name\": \"Alice\""), "{ops_text}");
+    assert!(ops_text.contains("  {\n"), "缩进应保留：{ops_text}");
+    // ops 无 reload 策略 → reload 成功但 file-only（不假装 applied）
+    let out = run_config(&dir, &["reload", "minecraft.ops", "--output", "json"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reload = json_of(&String::from_utf8_lossy(&out.stdout));
+    let reload_result = json_field(&reload, "result").unwrap();
+    assert_eq!(
+        json_field(reload_result, "apply_state").and_then(ConfigValue::as_str),
+        Some("file_only")
+    );
+    assert_eq!(
+        json_field(reload_result, "applied").and_then(ConfigValue::as_bool),
+        Some(false)
+    );
+
+    // server.properties 待重启：reload 拒绝（不重启）；apply --restart 离线仅请求重启
+    let out = run_config(
+        &dir,
+        &["reload", "minecraft.server.properties", "--output", "json"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        json_field(json_field(&err, "error").unwrap(), "code").and_then(ConfigValue::as_str),
+        Some("CONFIG_RESTART_REQUIRED")
+    );
+    let out = run_config(
+        &dir,
+        &[
+            "apply",
+            "minecraft.server.properties",
+            "--restart",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let applied = json_of(&String::from_utf8_lossy(&out.stdout));
+    let applied_result = json_field(&applied, "result").unwrap();
+    assert_eq!(
+        json_field(applied_result, "restart_requested").and_then(ConfigValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        json_field(applied_result, "pending").and_then(ConfigValue::as_str),
+        Some("restart")
+    );
+    assert_eq!(
+        json_field(applied_result, "applied").and_then(ConfigValue::as_bool),
+        Some(false)
+    );
+
+    // 回滚 server.properties 到 revision 1：恢复注释与 difficulty=normal；新 revision 3；仍待重启
+    let out = run_config(
+        &dir,
+        &[
+            "rollback",
+            "minecraft.server.properties",
+            "--revision",
+            "1",
+            "--expected-revision",
+            "2",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rollback = json_of(&String::from_utf8_lossy(&out.stdout));
+    let rollback_result = json_field(&rollback, "result").unwrap();
+    assert_eq!(
+        json_field(rollback_result, "revision").and_then(ConfigValue::as_i64),
+        Some(3)
+    );
+    let text = fs::read_to_string(dir.join("server").join("server.properties")).unwrap();
+    assert!(text.contains("# server comment"), "{text}");
+    assert!(text.contains("difficulty=normal"), "{text}");
+
+    // 无 Schema 泛发现：默认只读；显式开启 unvalidated_write 后基础修改可用
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "minecraft.config.custom",
+            "feature",
+            "false",
+            "--output",
+            "json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = json_of(&String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        json_field(json_field(&err, "error").unwrap(), "code").and_then(ConfigValue::as_str),
+        Some("CONFIG_UNVERIFIED_WRITE")
+    );
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "atlas.node",
+            "config_hub.unvalidated_write",
+            "true",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run_config(
+        &dir,
+        &[
+            "set",
+            "minecraft.config.custom",
+            "feature",
+            "false",
+            "--output",
+            "json",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let custom = json_of(&String::from_utf8_lossy(&out.stdout));
+    let custom_result = json_field(&custom, "result").unwrap();
+    assert_eq!(
+        json_field(custom_result, "revision").and_then(ConfigValue::as_i64),
+        Some(2)
+    );
+    let warnings = json_field(custom_result, "warnings")
+        .and_then(ConfigValue::as_list)
+        .unwrap();
+    assert!(warnings.iter().any(|warning| json_field(warning, "code")
+        .and_then(ConfigValue::as_str)
+        == Some("unvalidated")));
+    assert_eq!(
+        fs::read_to_string(dir.join("config").join("custom.yml")).unwrap(),
+        "feature: false\n"
+    );
+
+    // 审计链仍可校验，包含 Minecraft 配置动作
+    let audit_text = fs::read_to_string(dir.join("logs").join("audit.log")).unwrap();
+    assert!(
+        audit_text.contains("\"action\":\"config.set\""),
+        "{audit_text}"
+    );
+    assert!(
+        audit_text.contains("\"target\":\"minecraft.server.properties#difficulty\""),
+        "{audit_text}"
+    );
+    let verify = Command::new(bin())
+        .args(["audit", "verify", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_cli_legacy_bridge_permission_reload_and_plugin_permission_set() {
+    // Phase 2 旧写路径收口：`!!atlas permission`、`!!atlas reload config`、插件 permission_set 经 Hub（历史/审计/原子写）。
+    let dir = init_dir("p2-config-bridge");
+    let permission_path = dir.join("permission.yml");
+    let mut permission = fs::read_to_string(&permission_path).unwrap();
+    permission.push_str("\n# extra comment\ncustom_field: keep-me\n");
+    fs::write(&permission_path, &permission).unwrap();
+    let config_path = dir.join("config.yml");
+    let mut config = strip_config_hub(&fs::read_to_string(&config_path).unwrap());
+    config = config.replace("watchdog_threshold: 10", "watchdog_threshold: 123");
+    config.push_str("\nuser_unknown_key: keep\n");
+    fs::write(&config_path, &config).unwrap();
+
+    // cmd 内置权限命令：启动先经 Hub 补齐 config.yml 默认键；permission 写入经 Hub（保留 extra 键/元数据）。
+    let out = run_cmd(&dir, &["!!atlas", "permission", "set", "Alice", "admin"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("已设置 Alice 的权限等级为 admin (3)，并写入"),
+        "{stdout}"
+    );
+    let perm_text = fs::read_to_string(&permission_path).unwrap();
+    assert!(perm_text.contains("admin:\n  - Alice"), "{perm_text}");
+    assert!(perm_text.contains("custom_field: keep-me"), "{perm_text}");
+    // config.yml 默认键补齐：保留注释/未知键/已有值；config_hub 段恢复。
+    let config_text = fs::read_to_string(&config_path).unwrap();
+    assert!(
+        config_text.contains("# Atlas 节点默认配置"),
+        "{config_text}"
+    );
+    assert!(
+        config_text.contains("user_unknown_key: keep"),
+        "{config_text}"
+    );
+    assert!(config_text.contains("config_hub:"), "{config_text}");
+    assert!(config_text.contains("config_hub:"), "{config_text}");
+    assert!(
+        config_text.contains("watchdog_threshold: 123"),
+        "{config_text}"
+    );
+    // 启动装载后 atlas.node applied_revision == revision。
+    let out = run_config(&dir, &["get", "atlas.node", "--output", "json"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = json_of(&String::from_utf8_lossy(&out.stdout));
+    let got_result = json_field(&got, "result").unwrap();
+    let node_revision = json_field(got_result, "revision")
+        .and_then(ConfigValue::as_i64)
+        .unwrap();
+    assert_eq!(
+        json_field(got_result, "applied_revision").and_then(ConfigValue::as_i64),
+        Some(node_revision)
+    );
+    // 权限历史/审计：actor=console，result=apply（旧路径整文档写），不泄露 secret。
+    let out = run_config(&dir, &["history", "atlas.permission", "--output", "json"]);
+    assert!(out.status.success());
+    let history = json_of(&String::from_utf8_lossy(&out.stdout));
+    let records = json_field(&history, "result")
+        .and_then(ConfigValue::as_list)
+        .unwrap();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        json_field(&records[0], "actor").and_then(ConfigValue::as_str),
+        Some("console")
+    );
+    assert_eq!(
+        json_field(&records[0], "result").and_then(ConfigValue::as_str),
+        Some("apply")
+    );
+    let out = run_config(&dir, &["history", "atlas.node", "--output", "json"]);
+    let history = json_of(&String::from_utf8_lossy(&out.stdout));
+    let node_records = json_field(&history, "result")
+        .and_then(ConfigValue::as_list)
+        .unwrap();
+    assert_eq!(node_records.len(), 1, "{node_records:?}");
+    assert_eq!(
+        json_field(&node_records[0], "actor").and_then(ConfigValue::as_str),
+        Some("system")
+    );
+    assert!(json_field(&node_records[0], "result").and_then(ConfigValue::as_str) == Some("patch"));
+    let audit_text = fs::read_to_string(dir.join("logs").join("audit.log")).unwrap();
+    assert!(
+        audit_text.contains("\"action\":\"config.apply\""),
+        "{audit_text}"
+    );
+    assert!(audit_text.contains("\"actor\":\"console\""), "{audit_text}");
+    assert!(
+        audit_text.contains("\"target\":\"atlas.permission\""),
+        "{audit_text}"
+    );
+    assert!(
+        audit_text.contains("\"target\":\"atlas.node\""),
+        "{audit_text}"
+    );
+
+    // `!!atlas reload config`：再次缺失 config_hub 时经 Hub 补齐（comments/unknown 保留）；无待重启 → 标记 applied。
+    let mut config = strip_config_hub(&fs::read_to_string(&config_path).unwrap());
+    config.push_str("# reload comment\n");
+    fs::write(&config_path, &config).unwrap();
+    let out = run_cmd(&dir, &["!!atlas", "reload", "config"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("配置文件已重新加载"), "{stdout}");
+    let config_text = fs::read_to_string(&config_path).unwrap();
+    assert!(config_text.contains("# reload comment"), "{config_text}");
+    assert!(
+        config_text.contains("user_unknown_key: keep"),
+        "{config_text}"
+    );
+    assert!(config_text.contains("config_hub:"), "{config_text}");
+    let out = run_config(&dir, &["get", "atlas.node", "--output", "json"]);
+    let got = json_of(&String::from_utf8_lossy(&out.stdout));
+    let got_result = json_field(&got, "result").unwrap();
+    let node_revision = json_field(got_result, "revision")
+        .and_then(ConfigValue::as_i64)
+        .unwrap();
+    assert_eq!(
+        json_field(got_result, "applied_revision").and_then(ConfigValue::as_i64),
+        Some(node_revision),
+        "reload config 后节点侧配置应标记 applied"
+    );
+    // 权限列表仍可用（旧命令行为不变）
+    let out = run_cmd(&dir, &["!!atlas", "permission", "list"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("admin (3): Alice") || stdout.contains("admin (3)"),
+        "{stdout}"
+    );
+
+    // 插件 permission_set（`cmd` 的 `plugin reloadall` 路径）经 Hub：历史 actor=plugin:<id>、审计含插件 actor。
+    let dir2 = init_dir("p2-config-plugin-perm");
+    write_dev_plugin_with_permissions(
+        &dir2,
+        "p2perm",
+        "1.0.0",
+        &[],
+        &["permission.write"],
+        &p6_permission_plugin_wasm(),
+    );
+    let out = run_cmd(&dir2, &["!!atlas", "plugin", "reloadall"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("权限等级为"), "{stdout}");
+    let out = run_config(&dir2, &["history", "atlas.permission", "--output", "json"]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let history = json_of(&String::from_utf8_lossy(&out.stdout));
+    let records = json_field(&history, "result")
+        .and_then(ConfigValue::as_list)
+        .unwrap();
+    assert!(
+        records.iter().any(
+            |record| json_field(record, "actor").and_then(ConfigValue::as_str)
+                == Some("plugin:p2perm")
+        ),
+        "{records:?}"
+    );
+    let audit_text = fs::read_to_string(dir2.join("logs").join("audit.log")).unwrap_or_default();
+    assert!(
+        audit_text.contains("\"actor\":\"plugin:p2perm\""),
+        "{audit_text}"
+    );
+    let verify = Command::new(bin())
+        .args(["audit", "verify", "--dir"])
+        .arg(&dir2)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // 原目录审计链仍可校验（多次 Hub/旧路径写入在同一条链上）。
+    let verify = Command::new(bin())
+        .args(["audit", "verify", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn run_watcher_detects_external_config_change_and_dispatches_event() {
+    // Phase 2：run 主循环 watcher 轮询发现外部修改，经 EventBus 派发 `atlas.config.external_changed`（脱敏 JSON）。
+    let dir = init_dir("p2-run-watcher");
+    fs::create_dir_all(dir.join("server")).unwrap();
+    fs::write(
+        dir.join("server").join("server.properties"),
+        "motd=Before\n",
+    )
+    .unwrap();
+    let server_cmd = if cfg!(windows) {
+        "ping -n 8 127.0.0.1 > NUL"
+    } else {
+        "sleep 8"
+    };
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nworking_directory: server\nserver_start_command: \"{server_cmd}\"\nconfig_hub:\n  watch:\n    interval_seconds: 1\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    thread::sleep(Duration::from_millis(1300));
+    fs::write(dir.join("server").join("server.properties"), "motd=After\n").unwrap();
+    thread::sleep(Duration::from_millis(3200));
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("collect run output");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("[event] atlas.config.external_changed"),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("\"config_id\":\"minecraft.server.properties\""),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("\"valid\":true"), "stdout={stdout}");
+    // watcher 采纳外部内容，不覆盖磁盘。
+    assert_eq!(
+        fs::read_to_string(dir.join("server").join("server.properties")).unwrap(),
+        "motd=After\n"
+    );
+    assert!(
+        stdout.contains("\"changed_paths\":[\"motd\"]"),
+        "stdout={stdout}"
+    );
+    // Hub 历史/状态已采纳外部修改（revision 2）。
+    let out = run_config(
+        &dir,
+        &["history", "minecraft.server.properties", "--output", "json"],
+    );
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let history = json_of(&String::from_utf8_lossy(&out.stdout));
+    let records = json_field(&history, "result")
+        .and_then(ConfigValue::as_list)
+        .unwrap();
+    assert!(
+        records.iter().any(
+            |record| json_field(record, "result").and_then(ConfigValue::as_str)
+                == Some("external_changed")
+        ),
+        "{records:?}"
+    );
+    let verify = Command::new(bin())
+        .args(["audit", "verify", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
     let _ = fs::remove_dir_all(&dir);
 }

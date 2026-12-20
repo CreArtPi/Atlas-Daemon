@@ -2642,6 +2642,25 @@ impl PluginHost {
                     continue;
                 }
             }
+            // 配置事件（`atlas.config.*`）仅投递给声明 `config.watch` 的插件（Phase 3 才开放该权限声明；
+            // Phase 2 插件 manifest 不接受该权限，因此不会收到配置事件，避免越权观察配置变更）。
+            if event.name.starts_with("atlas.config.") {
+                let has_watch = self
+                    .loaded
+                    .iter()
+                    .find(|plugin| plugin.id == id)
+                    .map(|plugin| {
+                        plugin
+                            .manifest
+                            .permissions
+                            .iter()
+                            .any(|perm| perm == "config.watch")
+                    })
+                    .unwrap_or(false);
+                if !has_watch {
+                    continue;
+                }
+            }
             let result = catch_unwind(AssertUnwindSafe(|| self.runtime.on_event(&id, event)));
             self.drain_runtime_logs();
             self.drain_registrations();

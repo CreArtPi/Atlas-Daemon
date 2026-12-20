@@ -292,8 +292,23 @@ impl PendingPermissions {
         path: &Path,
         write_time: i64,
     ) -> Option<Result<PendingPermission, (&'static str, String)>> {
+        self.retry_with(write_time, |payload, write_time| {
+            crate::apply_permission_push(path, payload, write_time)
+        })
+    }
+
+    /// 与 [`Self::retry`] 相同，但由调用方提供写入实现（Phase 2：运行中的 `run` 经 Hub 桥写入；
+    /// 旧 `retry` 保留给旧路径/测试）。
+    pub fn retry_with<F>(
+        &mut self,
+        write_time: i64,
+        mut write: F,
+    ) -> Option<Result<PendingPermission, (&'static str, String)>>
+    where
+        F: FnMut(&crate::link::PermissionPayload, i64) -> Result<(), (&'static str, String)>,
+    {
         let pending = self.pending.clone()?;
-        match crate::apply_permission_push(path, &pending.payload, write_time) {
+        match write(&pending.payload, write_time) {
             Ok(()) => {
                 self.pending = None;
                 Some(Ok(pending))

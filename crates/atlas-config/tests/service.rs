@@ -53,7 +53,7 @@ fn bootstrap_get_set_preserves_comments_and_persists_revision() {
     let (service, audit) = open_service(&dir);
     let ctx = ConfigContext::console();
     let entries = service.list(&ctx, Some("atlas")).unwrap();
-    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(entries.len(), 4, "{entries:?}");
     let node = service.describe(&ctx, "atlas.node").unwrap();
     assert_eq!(node.status, atlas_config::document::ConfigStatus::Ready);
     assert!(node.schema.is_some());
@@ -338,29 +338,12 @@ fn plugin_permissions_grants_and_secret_redaction() {
     .unwrap();
     let (service, audit) = open_service(&dir);
     let console = ConfigContext::console();
-    let server_schema = ConfigSchema::parse_yaml(
-        "schema_version: 1\ntype: object\nadditional_properties: true\nproperties:\n  motd: { type: string }\n  view-distance: { type: string }\n",
-    )
-    .unwrap();
-    service
-        .register(
-            &console,
-            RegisterRequest {
-                id: ConfigId::parse("minecraft.server.properties").unwrap(),
-                name: "Server properties".to_owned(),
-                description: None,
-                category: ConfigCategory::Minecraft,
-                source: ConfigSource::File {
-                    root: SourceRoot::Server,
-                    relative_path: "server/server.properties".to_owned(),
-                    format: atlas_config::document::ConfigFormat::Properties,
-                },
-                schema: Some(server_schema),
-                capabilities: ConfigCapabilities::standard(true),
-                registered_by: RegistrationOrigin::User,
-            },
-        )
+    // `minecraft.server.properties` 已由 Phase 2 自动发现注册（server/server.properties → 内置 Schema）。
+    let discovered = service
+        .describe(&console, "minecraft.server.properties")
         .unwrap();
+    assert_eq!(discovered.category, ConfigCategory::Minecraft);
+    assert!(discovered.schema.is_some());
     let plugin_schema = ConfigSchema::parse_yaml(
         "schema_version: 1\ntype: object\nadditional_properties: true\nproperties:\n  greeting: { type: string }\n  api_token: { type: string, secret: true }\n",
     )

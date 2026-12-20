@@ -7,7 +7,10 @@ use atlas_config::audit::{ConfigAuditRecord, ConfigAuditSink};
 use atlas_config::document::ValidationResult;
 use atlas_config::events::ConfigEventKind;
 use atlas_config::json;
-use atlas_config::service::{ConfigContext, ConfigGetResult, ConfigMutationResult, ConfigService};
+use atlas_config::service::{
+    ConfigApplyResult, ConfigContext, ConfigDiscoveryResult, ConfigGetResult, ConfigMutationResult,
+    ConfigService,
+};
 use atlas_config::value::ConfigPath;
 use atlas_config::ConfigError;
 use atlas_core::config::{Config, ConfigValue};
@@ -44,7 +47,8 @@ fn record_field<'a>(record: &'a ConfigValue, key: &str) -> Option<&'a ConfigValu
 }
 
 fn usage() -> &'static str {
-    "usage: atlas-cli config <list|describe|get|set|patch|validate|diff|history|backup|rollback> [--dir PATH] [--output json]\n\
+    "usage: atlas-cli config <discover|list|describe|get|set|patch|validate|diff|history|backup|rollback|reload|apply> [--dir PATH] [--output json]\n\
+  atlas-cli config discover [--register] [--output json]\n\
   atlas-cli config list [--category CATEGORY] [--output json]\n\
   atlas-cli config describe <config_id> [--output json]\n\
   atlas-cli config get <config_id> [--path PATH] [--output json]\n\
@@ -55,6 +59,8 @@ fn usage() -> &'static str {
   atlas-cli config history <config_id> [--limit N] [--output json]\n\
   atlas-cli config backup <config_id> [--output json]\n\
   atlas-cli config rollback <config_id> --revision N [--dry-run] [--expected-revision N] [--output json]\n\
+  atlas-cli config reload <config_id> [--output json]\n\
+  atlas-cli config apply <config_id> [--restart] [--output json]\n\
   --dir PATH 指定节点工作目录（默认当前目录）；--output json 输出机器可读 JSON。"
 }
 
@@ -314,7 +320,16 @@ pub fn cmd_config(args: &[String]) -> i32 {
         "--limit",
         "--file",
     ];
-    let bool_flags = ["--dry-run", "--json-value", "--raw", "--help", "-h"];
+    let bool_flags = [
+        "--dry-run",
+        "--json-value",
+        "--raw",
+        "--help",
+        "-h",
+        "--register",
+        "--no-register",
+        "--restart",
+    ];
     let parsed = match parse_args(&args[2..], &value_flags, &bool_flags) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -348,6 +363,7 @@ pub fn cmd_config(args: &[String]) -> i32 {
     };
     let ctx = ConfigContext::console();
     let result = match sub {
+        "discover" => cmd_discover(&service, &ctx, &parsed),
         "list" => cmd_list(&service, &ctx, &parsed),
         "describe" => cmd_describe(&service, &ctx, &parsed),
         "get" => cmd_get(&service, &ctx, &parsed),
@@ -358,6 +374,8 @@ pub fn cmd_config(args: &[String]) -> i32 {
         "history" => cmd_history(&service, &ctx, &parsed),
         "backup" => cmd_backup(&service, &ctx, &parsed),
         "rollback" => cmd_rollback(&service, &ctx, &parsed),
+        "reload" => cmd_reload(&service, &ctx, &parsed),
+        "apply" => cmd_apply(&service, &ctx, &parsed),
         other => Err(ConfigError::invalid_argument(format!(
             "未知 config 子命令 `{other}`（可用：list/describe/get/set/patch/validate/diff/history/backup/rollback）"
         ))),
@@ -369,6 +387,125 @@ pub fn cmd_config(args: &[String]) -> i32 {
         }
         Err(error) => print_error(&error, json_mode),
     }
+}
+
+fn apply_human(result: &ConfigApplyResult) {
+    println!("config: {}", result.config_id);
+    println!("operation: {}", result.operation);
+    println!("revision: {}", result.revision);
+    if let Some(applied) = result.applied_revision {
+        println!("applied_revision: {applied}");
+    }
+    println!("applied: {}", result.applied);
+    println!("apply_state: {}", result.apply_state);
+    if result.already_applied {
+        println!("already_applied: true");
+    }
+    if let Some(pending) = &result.pending {
+        println!("pending: {pending}");
+    }
+    if result.restart_required {
+        println!("restart_required: true");
+    }
+    if result.restart_requested {
+        println!("restart_requested: true");
+    }
+    if let Some(strategy) = &result.reload_strategy {
+        println!("reload_strategy: {strategy}");
+    }
+    println!("{}", result.message);
+}
+
+fn cmd_discover(service: &ConfigService, ctx: &ConfigContext, parsed: &Parsed) -> CmdResult {
+    let register = parsed.bools.contains("--register") && !parsed.bools.contains("--no-register");
+    let result = service.discover(ctx, register)?;
+    let value = result.to_value();
+    let json_mode = wants_json(parsed);
+    Ok(print_result(&value, json_mode, || discover_human(&result)))
+}
+
+fn discover_human(result: &ConfigDiscoveryResult) {
+    if let Some(primary) = result.report.primary_component() {
+        println!(
+            "component: {}{} ({})",
+            primary.component.as_str(),
+            primary
+                .version
+                .as_ref()
+                .map(|version| format!("@{version}"))
+                .unwrap_or_default(),
+            primary.confidence.as_str()
+        );
+    }
+    for component in &result.report.components {
+        println!(
+            "detected: {} ({}){}",
+            component.component.as_str(),
+            component.confidence.as_str(),
+            if component.evidence.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", component.evidence.join("; "))
+            }
+        );
+    }
+    if result.report.configs.is_empty() {
+        println!(
+            "(未发现配置；请检查 working_directory / server 目录 / config_hub.discovery.extra_roots)"
+        );
+    }
+    for config in &result.report.configs {
+        let registered = result
+            .already_registered
+            .iter()
+            .any(|id| id == config.id.as_str())
+            || result
+                .newly_registered
+                .iter()
+                .any(|id| id == config.id.as_str());
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            config.id.as_str(),
+            config.root.as_str(),
+            config.relative_path,
+            config.format,
+            if config.known { "known" } else { "unvalidated" },
+            if registered {
+                "registered"
+            } else {
+                "not-registered"
+            }
+        );
+    }
+    if !result.newly_registered.is_empty() {
+        println!("newly_registered: {}", result.newly_registered.join(", "));
+    }
+    for warning in &result.report.warnings {
+        eprintln!("[config] discover warning: {warning}");
+    }
+}
+
+fn cmd_reload(service: &ConfigService, ctx: &ConfigContext, parsed: &Parsed) -> CmdResult {
+    let Some(id) = parsed.positionals.first() else {
+        return Err(ConfigError::invalid_argument("缺少 <config_id>"));
+    };
+    let result = service.reload(ctx, id)?;
+    let json_mode = wants_json(parsed);
+    Ok(print_result(&result.to_value(), json_mode, || {
+        apply_human(&result)
+    }))
+}
+
+fn cmd_apply(service: &ConfigService, ctx: &ConfigContext, parsed: &Parsed) -> CmdResult {
+    let Some(id) = parsed.positionals.first() else {
+        return Err(ConfigError::invalid_argument("缺少 <config_id>"));
+    };
+    let restart = parsed.bools.contains("--restart");
+    let result = service.apply(ctx, id, restart)?;
+    let json_mode = wants_json(parsed);
+    Ok(print_result(&result.to_value(), json_mode, || {
+        apply_human(&result)
+    }))
 }
 
 type CmdResult = Result<i32, ConfigError>;

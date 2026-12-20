@@ -27,6 +27,7 @@ use crate::command::{
     CommandContext, CommandError, CommandNode, CommandSource, CommandTree, PermissionResolver,
 };
 use crate::config::Config;
+use crate::hub::legacy_identity;
 use crate::node::NodeRuntime;
 use crate::permission::{PermissionFile, PermissionLevel};
 use crate::plugin::{PluginCommandInfo, PluginControl, PluginControlOutcome};
@@ -796,27 +797,31 @@ fn status_lines(
     lines
 }
 
-fn save_permissions(runtime: &NodeRuntime) -> Result<String, String> {
+fn save_permissions(runtime: &NodeRuntime, source: &CommandSource) -> Result<String, String> {
     let path = runtime.layout.permission_yml();
-    std::fs::write(&path, runtime.permissions.to_yaml()).map_err(|e| e.to_string())?;
+    let text = runtime.permissions.to_yaml();
+    if runtime.config_backend().is_some() {
+        let (actor, principal, audit_source) = legacy_identity(source);
+        runtime.persist_permission_text(&text, &actor, &principal, &audit_source)?;
+    } else {
+        std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+    }
     Ok(path.display().to_string())
 }
 
 fn reload_config(runtime: &mut NodeRuntime) -> Result<String, String> {
     let path = runtime.layout.config_yml();
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let mut config = Config::parse(&text).map_err(|e| e.to_string())?;
-    // 旧配置缺失 working_directory 时保持“继承进程 cwd”，不补入新默认 server。
-    if crate::node::fill_config_defaults(&mut config).map_err(|e| e.to_string())? {
-        std::fs::write(&path, config.to_yaml()).map_err(|e| e.to_string())?;
-    }
+    // Phase 2：经 Hub 桥读取并补齐缺失默认键（保留注释/原子写/历史/审计）；无桥时保持旧行为。
+    let text = runtime.prepare_config_text()?;
+    let config = Config::parse(&text).map_err(|e| e.to_string())?;
     runtime.config = config;
+    let _ = runtime.mark_node_config_reloaded();
     Ok(path.display().to_string())
 }
 
 fn reload_permission(runtime: &mut NodeRuntime) -> Result<String, String> {
     let path = runtime.layout.permission_yml();
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = runtime.read_permission_text()?;
     runtime.permissions = PermissionFile::parse(&text).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
 }
@@ -941,7 +946,7 @@ fn apply(
                 return (false, vec![format!("[MCDR] 无效的权限等级：{level}")]);
             };
             runtime.permissions.set_level(&player, level);
-            match save_permissions(runtime) {
+            match save_permissions(runtime, &ctx.source) {
                 Ok(path) => (
                     true,
                     vec![format!(
@@ -985,7 +990,7 @@ fn apply(
         }
         Action::PermissionRemove { player } => {
             if runtime.permissions.remove_player(&player) {
-                match save_permissions(runtime) {
+                match save_permissions(runtime, &ctx.source) {
                     Ok(path) => (
                         true,
                         vec![format!("[MCDR] 已从权限文件移除 {player}，并写入 {path}")],
@@ -1007,7 +1012,7 @@ fn apply(
                 return (false, vec![format!("[MCDR] 无效的权限等级：{level}")]);
             };
             runtime.permissions.default_level = level;
-            match save_permissions(runtime) {
+            match save_permissions(runtime, &ctx.source) {
                 Ok(path) => (
                     true,
                     vec![format!(

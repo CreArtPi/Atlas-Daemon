@@ -624,6 +624,44 @@ pub fn may_read_secret(
     }
 }
 
+/// 发现/元数据查询（`config discover`）授权：Console/System 全量；插件需 `config.registry.read`；
+/// 远程需启用且（若提供 scope）包含 `config.registry.read`。发现结果不授予写权限；远程调用方仍需按候选逐项过滤。
+pub fn authorize_discovery(
+    principal: &ConfigPrincipal,
+    remote_policy: &RemoteConfigPolicy,
+) -> ConfigResult<()> {
+    match principal {
+        ConfigPrincipal::Console | ConfigPrincipal::System => Ok(()),
+        ConfigPrincipal::Plugin { permissions, .. } => {
+            if permissions.iter().any(|perm| perm == CONFIG_REGISTRY_READ) {
+                Ok(())
+            } else {
+                Err(ConfigError::new(
+                    ConfigErrorCode::ConfigPermissionDenied,
+                    "配置发现需要 config.registry.read 权限",
+                ))
+            }
+        }
+        ConfigPrincipal::Remote { scopes, .. } => {
+            if !remote_policy.enabled {
+                return Err(ConfigError::new(
+                    ConfigErrorCode::ConfigPermissionDenied,
+                    "远程配置接口未启用（config_hub.remote.enabled=false）",
+                ));
+            }
+            if let Some(scopes) = scopes {
+                if !scopes.iter().any(|scope| scope == CONFIG_REGISTRY_READ) {
+                    return Err(ConfigError::new(
+                        ConfigErrorCode::ConfigPermissionDenied,
+                        "远程配置发现需要 scope 包含 config.registry.read",
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// 是否可查看 secret 字段的值（用于整文档/对象返回时的脱敏决策；不报错）。
 pub fn may_read_secret_fields(
     principal: &ConfigPrincipal,

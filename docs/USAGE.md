@@ -206,6 +206,10 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `config_hub.require_backup` | `true` | 新 revision 快照失败时是否阻止提交（false=警告并继续） |
 | `config_hub.unvalidated_write` | `false` | 无 Schema 配置是否允许基础写入（默认只读；整文档替换始终不允许） |
 | `config_hub.max_lock_wait_ms` | `2000` | 跨进程写锁等待超时（毫秒） |
+| `config_hub.discovery.extra_roots` | `[]` | Phase 2：额外发现根（相对 workdir；越界/绝对在外 warning 跳过） |
+| `config_hub.discovery.max_files` / `max_depth` | `300` / `6` | Phase 2：发现总配置数/目录深度上限 |
+| `config_hub.watch.enabled` / `interval_seconds` | `true` / `2` | Phase 2：`run` 主循环 watcher 开关/轮询间隔（0=禁用；运行中修改需重启节点） |
+| `config_hub.reload.auto_restart` / `auto_reload` | `false` | Phase 2：预留（不自动重启/重载；显式 `apply`/`!!atlas server restart`/远程/插件触发） |
 | `config_hub.audit_dry_run` | `true` | dry-run 是否写审计（`result=dry_run`） |
 | `config_hub.remote.enabled` / `allow_write` / `allow_secret` / `allow_protected` | `false` | 远程配置接口（Phase 4 接线；默认关闭；写/secret/保护 ID 需显式开启） |
 | `config_hub.remote.allowed_categories` / `allowed_ids` | `[]` | 远程可访问类别/ID 白名单（空=不额外限制） |
@@ -739,10 +743,13 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 
 ## 9. 已知限制（当前原型）
 
+- **Configuration Hub Phase 2 限制（P39）**：离线 CLI 不执行组件热重载/插件重载/服务端重启（`apply --restart` 仅 `restart_requested` 并保留 `pending_restart`）；`reload/apply` 的 `pending=restart` 由运行中的节点/远程（Phase 4）/插件（Phase 3）执行后 `mark_applied`；`config_hub.watch.*` 运行中修改需重启 `run`；`atlas.runtime` 在独立 CLI 进程只显示静态基线（实时值在运行中的 `run` 内）；`permission.yml` 旧路径渲染不保留非语义注释（与旧行为一致；`PermissionMeta`/`extra` 保留）；`default_level` 接受名称与数字别名 0..4；`workdir/config/**` 泛发现可能与插件私有配置目录重叠（Phase 3 去重）；绝对/outside-workdir 发现根不支持；不自动重启/重载。
+
+
 - **服务端目录**：`server/` 仅作为 `working_directory`（默认）与用户 Minecraft 服务端文件存放处；Atlas 不自动下载/安装/解压服务端、不修改 `eula.txt`；`server/` 不纳入插件扫描/插件数据配额/`storage prune --data-orphans`/升级清理；旧配置 `working_directory: ""`/缺失保持继承进程 cwd，不迁移到 `server/`。
 - **Python 插件兼容**未实现（`atlas-python-compat` 为骨架）：暂不支持 `.py` 插件、MCDR 插件 API 与 `mcdr` 模块；`plugins/` 中的 `.py` 文件被忽略。
 - **命令系统**：内置根为 `!!atlas`；旧根 `!!MCDR` 已停用且默认无兼容/迁移开关（`!!MCDR`/`!!mcdr`/`!!MCDRfoo` 均按未知命令，`!!MCDR*`/`!!mcdr*` 为保留命名空间）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、任意非空白/非控制字符；名称 `[a-z][a-z0-9_]*`），支持 `!!`、`@`、`@@` 等；`!!` 前缀下只保留 `!!atlas*`/`!!help`/旧根（其余内置顶层名不再保留）；`!!help` 列出全部插件命令的完整触发词但不按调用者权限过滤；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；命令意图行判定：行首 `!!`/`@`、匹配已注册非字母数字前缀或首个 token 命中已注册触发词，其余控制台输入转发服务端（未知的非 `!!`/`@` 前缀不保证给未知命令提示）。
-- **Configuration Hub（P38 Phase 1）**：`atlas-cli config list|describe|get|set|patch|validate|diff|history|backup|rollback` 统一配置管理（只调 `ConfigService`；`--dry-run`/`--expected-revision`/`--output json`）；内置 `atlas.node`（`config.yml`）/`atlas.node_settings`（`.atlas/node.yml`）/`atlas.runtime`（只读）；修改保留注释/未知键、Schema 校验、revision/冲突/外部修改检测、快照/历史/回滚、审计脱敏；详见 §11.39 与 `docs/CONFIG_HUB.md`；Minecraft 发现/`config discover/reload/apply` 与插件/远程接口属 Phase 2–4。
+- **Configuration Hub（P38 Phase 1 + P39 Phase 2）**：`atlas-cli config discover/list/describe/get/set/patch/validate/diff/history/backup/rollback/reload/apply` 统一配置管理（只调 `ConfigService`；`--dry-run`/`--expected-revision`/`--output json`）；自动发现/注册 Minecraft 配置（server.properties/ops/whitelist/banned/bukkit/spigot/paper/泛发现）、10 个内置 Schema、组件检测/版本、Watcher（外部修改/删除/新文件/非法配置）、reload/apply/mark_applied 状态语义、旧写路径（`config.yml`/`permission.yml`/`permission_set`/`perm.apply`/`reload config`）经 Hub；详见 §11.39–§11.40 与 `docs/CONFIG_HUB.md`；插件/远程接口与旧 9 配置 API 委托属 Phase 3–4。
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`/`file.write`/`file.upload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
@@ -761,7 +768,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 448 个）
+# 工作区测试（当前 493 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1302,3 +1309,37 @@ cargo test -p atlas-cli --test cli
 - 脱敏：secret 字段在 `get`（无 `config.secret.read`）、history、diff、事件、审计中为 `"[REDACTED]"`；历史/审计不含 secret 明文；快照/手动备份为原始文件副本，位于 `.atlas/config-hub/`（仅节点账户，不经 API 返回内容）。
 - 已知限制（Phase 1）：仅内置 `atlas.node`/`atlas.node_settings`/`atlas.runtime`；无 Minecraft 发现/`config discover`、无 `config reload/apply`、无 Watcher 主循环、无插件/远程接口；`NodeRuntime::load` 仍按旧方式补齐默认值（Phase 2 收口前避免与 `config` CLI 同时写 `config.yml`，见 `docs/CONFIG_HUB.md` §5）。
 - 测试：`atlas-config` 44（Provider 26、Schema 4、Permissions 4、Service 集成 6、其它 4）；CLI e2e +2；全量 **448**；`walkthrough.py` OK。
+
+### 11.40 P39 批次新增：Atlas Configuration Hub Phase 2（Minecraft Integration + 旧写路径收口）
+
+- 范围：在 P38 Config Core 上接入 Minecraft/Atlas 配置发现、内置 Schema、权限文件、Watcher、Reload/Apply 与旧写路径收口；新增 `config discover/reload/apply`。完整语义/限制见 `docs/CONFIG_HUB.md` §2.12–§2.19。
+- 自动发现与注册：
+  - 根：`working_directory`（默认 `server`）+ legacy `workdir` 根 + `config_hub.discovery.extra_roots`（必须在 workdir 内；越界/绝对在外 warning 跳过）；同一文件 server > legacy > extra 去重；排除 `.atlas`/logs/cache/world*/data/backup*/libraries/versions/密钥/`usercache.json`/`version_history.json`/符号链接；上限 `max_files=300`/`max_depth=6`/`max_file_bytes=2MiB`。
+  - 已知 ID：`minecraft.server.properties`、`minecraft.ops`、`minecraft.whitelist`、`minecraft.banned_players`、`minecraft.banned_ips`、`minecraft.bukkit`、`minecraft.spigot`、`minecraft.paper.global`、`minecraft.paper.world_defaults`；泛发现：`minecraft.config.<slug>`（`config/**`）、`minecraft.plugins.<plugin>.<slug>`（`plugins/**`）、`minecraft.mods.<slug>`（`mods/**`）、`discovered.<slug>`（extra 根）；泛发现默认 `Unvalidated`/只读。
+  - 组件检测（优先级 Paper > Spigot > Bukkit > NeoForge > Forge > Fabric > Vanilla）+ 置信度 + 版本（`version_history.json`/`version.json`）；不读日志。
+  - `ConfigService::open` 与 `run` watcher 自动注册；`atlas-cli config discover` 重新扫描并展示（`--register` 对未注册候选补登记；`--no-register` 仅展示）；发现不授予写权限。
+- 内置 Schema（保守；不设版本默认值；未知键保留并 warning）：
+  - `minecraft.server.properties`：Properties 扁平键全字符串；`difficulty`/`gamemode`/布尔字符串 enum；数字 pattern；`rcon.password`、`management-server-tls-keystore-password` 为 `secret`（history/diff/事件/审计脱敏）；`ServerRestart`。
+  - `minecraft.ops`（数组；`level` 0..4）、`whitelist`、`banned_players`、`banned_ips`：`None`（不假设生效）。
+  - `bukkit`/`spigot`/`paper.global`/`paper.world_defaults`：宽松对象 + 未知键 warning；`ServerRestart`（保守）。
+  - `atlas.permission`：`default_level` enum `[owner, admin, helper, user, guest]`；五个等级字符串数组；未知顶层键允许；`None`；保护 ID（读需 `config.permissions.read`，写需 `config.permissions.write`；普通 `config.write`/`config.minecraft.write`/grants 无效）。
+- Watcher（`run` 主循环，无独立线程）：
+  - `config_hub.watch.interval_seconds`（默认 2s；0/禁用）；外部修改与上一快照 diff：有效 → revision+1、`changed_paths`、pending（纯注释变更不置 pending）、history `external`、`external_changed` 事件（总线上打印 `[event] atlas.config.external_changed | {...}`）；解析/Schema 失败 → `ParseError` + `valid=false`，不覆盖、不可写；恢复为最后有效原文 → 清错误不推进 revision；删除 → `NotFound`/`valid=false`；重建 → revision+1；新文件自动注册并 `discovered`。
+  - 自写抑制靠 hash；`external` 事件的 `changed_paths`/`diff` 脱敏；`run` 中经 Hub 的旧路径写入不会触发外部变更（hash 已更新）。
+- Reload / Apply：
+  ```powershell
+  atlas-cli config reload minecraft.ops --dir D:\mc-atlas            # 无 reload 策略 → applied=false / apply_state=file_only
+  atlas-cli config reload minecraft.server.properties --dir D:\mc-atlas  # 待重启 → exit 1 / CONFIG_RESTART_REQUIRED
+  atlas-cli config apply minecraft.server.properties --restart --dir D:\mc-atlas  # 离线仅请求重启（restart_requested=true；pending=restart；applied=false）
+  ```
+  - 离线 CLI 不执行组件热重载/插件重载/服务端重启；`apply --restart` 仅 `restart_requested` + 保留/置 `PendingRestart`；实际重启/重载完成后由运行中的主循环（Phase 3/4 插件/远程）调用 `mark_applied(Restart|Reload)`；启动装载用 `Startup`（服务端尚未启动）。
+  - `CONFIG_RESTART_REQUIRED`（reload 遇到待重启）、`CONFIG_RELOAD_UNSUPPORTED`（离线遇到待热重载/插件重载）、`file_only`（`None` 策略不推进 `applied_revision`）。
+  - `!!atlas reload config`：经 Hub 补齐默认键并重载 `NodeRuntime.config`；无 pending 标记 applied，待重启保留 pending；`!!atlas permission` 立即更新运行时权限（`atlas.permission` 为 `None` 策略，不推进 applied_revision）；`perm.apply@v1` 仍为“待加载生效”。
+- 旧写路径收口（`run`/`cmd`）：
+  - `config.yml`：启动/`reload config` 缺失默认键经 Hub 补齐（保留注释/未知键/已有值；一次 `patch`；历史/审计）；首次启动创建 `.atlas/config-hub/`。
+  - `permission.yml`：`!!atlas permission set/remove/setdefault`、插件 `permission_set`、`perm.apply@v1` 经 `apply_text`（原子写/历史/审计/快照）；保留 `PermissionFile` 格式、`extra` 未识别键、`PermissionMeta` 头部；消息/权限语义不变；非语义注释不保留（与旧行为一致）；`audit` 动作 `config.apply`（actor=console/plugin:<id>/module/system）。
+  - `atlas-cli config set/patch atlas.permission` 走 YAML 最小编辑（保留注释/未知键）。
+  - 审计经 `QueueAuditSink` 按序刷入既有 `AuditLog`（哈希链可校验）；`audit verify` 通过。
+- 事件/插件：`atlas.config.*`（10）加入 `ATLAS_EVENTS`（12）；`run` 总线打印/日志；插件投递需 `config.watch`（Phase 2 manifest 尚不接受 → 插件不会收到；Phase 3 开放声明与 `config_hub_call`）。
+- 测试：当前 **493**（core 98、link 67、plugin 104、sdk 2、cli 136 = 57 单元 + 79 集成、atlas-config 86 = 38 单元 + 48 集成）；Phase 2 新增 45（discovery 22、minecraft_schema 16、phase2 4、CLI e2e 3）；`walkthrough.py` OK。
+- 未实现/边界（Phase 3–5）：WASM Host API/API 1.1/新权限与 `config_grants`/`config.watch`/旧 9 配置 API 委托；远程 `config.request/response`/Principal/Scope/幂等/超时/取消/限流；Mod/Plugin Provider、组件专用适配器、自定义 Schema/模板、多节点/多文件事务/运行时写；绝对/outside-workdir 发现根；自动重启/重载。

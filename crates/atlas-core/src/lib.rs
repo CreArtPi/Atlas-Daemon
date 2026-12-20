@@ -21,6 +21,7 @@ pub mod command;
 pub mod config;
 pub mod controller;
 pub mod event;
+pub mod hub;
 pub mod log;
 pub mod migration;
 pub mod node;

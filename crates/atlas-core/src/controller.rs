@@ -328,8 +328,14 @@ impl NodeController {
                 continue;
             };
             self.runtime.permissions.set_level(&update.player, level);
-            let path = self.runtime.layout.permission_yml();
-            match std::fs::write(&path, self.runtime.permissions.to_yaml()) {
+            let text = self.runtime.permissions.to_yaml();
+            let actor = format!("plugin:{}", update.plugin_id);
+            let principal = format!("atlas:plugin:{}", update.plugin_id);
+            let source = format!("plugin:{}", update.plugin_id);
+            match self
+                .runtime
+                .persist_permission_text(&text, &actor, &principal, &source)
+            {
                 Ok(()) => messages.push(format!(
                     "[MCDR] 插件 `{}` 设置 {} 的权限等级为 {} ({})，并写入 permission.yml",
                     update.plugin_id,

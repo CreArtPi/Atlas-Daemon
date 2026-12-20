@@ -80,8 +80,36 @@ pub mod events {
     /// `{"default_level","default_changed","players":[{"name","level"}]}`，由控制循环派发）。
     pub const PERMISSION_CHANGED: &str = "atlas.permission_changed";
 
+    /// Configuration Hub 事件（Phase 2；payload 为脱敏 JSON 文本；由配置服务/主循环 watcher 派发）。
+    /// 插件投递需 `config.watch` 权限（Phase 3 开放声明）；Phase 2 仅 CLI 打印/日志采集使用。
+    pub const CONFIG_EVENTS: [&str; 10] = [
+        "atlas.config.registered",
+        "atlas.config.discovered",
+        "atlas.config.changed",
+        "atlas.config.external_changed",
+        "atlas.config.reload_requested",
+        "atlas.config.reloaded",
+        "atlas.config.validation_failed",
+        "atlas.config.conflict",
+        "atlas.config.backup_created",
+        "atlas.config.rollback",
+    ];
+
     /// Atlas 自有事件 ID 列表（统一登记到事件总线：插件转发 + CLI 打印）。
-    pub const ATLAS_EVENTS: [&str; 2] = [BRIDGE_MESSAGE, PERMISSION_CHANGED];
+    pub const ATLAS_EVENTS: [&str; 12] = [
+        BRIDGE_MESSAGE,
+        PERMISSION_CHANGED,
+        "atlas.config.registered",
+        "atlas.config.discovered",
+        "atlas.config.changed",
+        "atlas.config.external_changed",
+        "atlas.config.reload_requested",
+        "atlas.config.reloaded",
+        "atlas.config.validation_failed",
+        "atlas.config.conflict",
+        "atlas.config.backup_created",
+        "atlas.config.rollback",
+    ];
 
     pub fn is_builtin(name: &str) -> bool {
         ALL.contains(&name)

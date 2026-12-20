@@ -6,10 +6,12 @@
 
 pub mod audit;
 pub mod builtins;
+pub mod discovery;
 pub mod document;
 pub mod error;
 pub mod events;
 pub mod json;
+pub mod minecraft;
 pub mod permissions;
 pub mod provider;
 pub mod providers;

@@ -19,12 +19,14 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::Arc;
 
 use crate::config::{Config, ConfigError};
 use crate::event::events::{
     GENERAL_INFO, PLAYER_JOINED, PLAYER_LEFT, SERVER_START, SERVER_STARTUP, USER_INFO,
 };
 use crate::event::{DispatchReport, Event, EventBus, EventPayload, Info, InfoSource};
+use crate::hub::ConfigHubBridge;
 use crate::log::LogLine;
 use crate::permission::{PermissionError, PermissionFile};
 use crate::process::{ProcessConfig, ProcessSession};
@@ -93,6 +95,16 @@ config_hub:
   unvalidated_write: false
   max_lock_wait_ms: 2000
   audit_dry_run: true
+  discovery:
+    extra_roots: []
+    max_files: 300
+    max_depth: 6
+  watch:
+    enabled: true
+    interval_seconds: 2
+  reload:
+    auto_restart: false
+    auto_reload: false
   remote:
     enabled: false
     allow_write: false
@@ -131,6 +143,7 @@ pub enum NodeError {
     MissingServerCommand,
     Migration(String),
     Layout(String),
+    Hub(String),
     Blocked(String),
     UnknownBlockingEvent(String),
 }
@@ -144,6 +157,7 @@ impl fmt::Display for NodeError {
             NodeError::Permission(e) => write!(f, "permission error: {e}"),
             NodeError::Migration(message) => write!(f, "config migration error: {message}"),
             NodeError::Layout(message) => write!(f, "layout error: {message}"),
+            NodeError::Hub(message) => write!(f, "config hub error: {message}"),
             NodeError::MissingServerCommand => {
                 write!(
                     f,
@@ -358,6 +372,8 @@ pub struct NodeRuntime {
     pending_chat: Vec<PlayerChat>,
     /// 当前在线玩家（由 `vanilla` 处理器的 joined/left 行维护；供节点状态上报/查询）。
     online_players: BTreeSet<String>,
+    /// Phase 2：旧配置写路径桥（`config.yml`/`permission.yml` 经 ConfigService 写入）；`None` = 旧文件写回。
+    config_backend: Option<Arc<dyn ConfigHubBridge>>,
 }
 
 fn merge_report(total: &mut DispatchReport, part: DispatchReport) {
@@ -426,7 +442,96 @@ impl NodeRuntime {
             bus: EventBus::new(),
             pending_chat: Vec::new(),
             online_players: BTreeSet::new(),
+            config_backend: None,
         })
+    }
+
+    /// Phase 2：带 Configuration Hub 桥接的加载（`atlas-cli run/cmd` 使用）。
+    ///
+    /// - 迁移仍先执行；`config.yml` 缺失默认键通过 Hub 补齐（保留注释/原子写/历史/审计）；
+    /// - 读取 `permission.yml`；启动装载完成后调用桥接的 `mark_startup_applied`（服务端尚未启动，
+    ///   节点配置视为已装载；不把写文件当服务端生效）；
+    /// - 后续 `!!atlas permission`/`permission_set`/`perm.apply`/`reload config` 写入经桥接走 ConfigService。
+    pub fn load_with_config_backend(
+        workdir: impl Into<PathBuf>,
+        backend: Arc<dyn ConfigHubBridge>,
+    ) -> Result<Self, NodeError> {
+        let layout = init_layout(workdir)?;
+        crate::migration::migrate_node_files(layout.workdir()).map_err(NodeError::Migration)?;
+        let config_text = backend.prepare_node_config().map_err(NodeError::Hub)?;
+        let config = Config::parse(&config_text)?;
+        let permission_text = backend.read_permission().map_err(NodeError::Hub)?;
+        let permissions = PermissionFile::parse(&permission_text)?;
+        let runtime = Self {
+            layout,
+            config,
+            permissions,
+            bus: EventBus::new(),
+            pending_chat: Vec::new(),
+            online_players: BTreeSet::new(),
+            config_backend: Some(backend.clone()),
+        };
+        // 启动装载：清 pending 并标记 atlas.node applied（失败不阻止启动；下一次写/审计可见）。
+        let _ = backend.mark_startup_applied();
+        Ok(runtime)
+    }
+
+    /// 旧配置写路径桥（存在时 `persist_permission_text`/`prepare_config_text` 走 Hub）。
+    pub fn config_backend(&self) -> Option<&Arc<dyn ConfigHubBridge>> {
+        self.config_backend.as_ref()
+    }
+
+    /// 写回权限文件全文：有 Hub 桥时经 ConfigService（原子写/历史/审计）；否则旧 `fs::write`。
+    pub fn persist_permission_text(
+        &self,
+        text: &str,
+        actor: &str,
+        principal: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        match &self.config_backend {
+            Some(backend) => backend.write_permission(text, actor, principal, source),
+            None => {
+                fs::write(self.layout.permission_yml(), text).map_err(|error| error.to_string())
+            }
+        }
+    }
+
+    /// 读取并（经 Hub）补齐 `config.yml` 缺失默认键，返回最终文本；不覆盖已有值。
+    pub fn prepare_config_text(&self) -> Result<String, String> {
+        match &self.config_backend {
+            Some(backend) => backend.prepare_node_config(),
+            None => {
+                let path = self.layout.config_yml();
+                let text = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+                let mut config = Config::parse(&text).map_err(|error| error.to_string())?;
+                if fill_config_defaults(&mut config).map_err(|error| error.to_string())? {
+                    let rendered = config.to_yaml();
+                    fs::write(&path, rendered.as_bytes()).map_err(|error| error.to_string())?;
+                    Ok(rendered)
+                } else {
+                    Ok(text)
+                }
+            }
+        }
+    }
+
+    /// 读取权限文件文本（优先经 Hub 适配器，保持与 `atlas.permission` 一致）。
+    pub fn read_permission_text(&self) -> Result<String, String> {
+        match &self.config_backend {
+            Some(backend) => backend.read_permission(),
+            None => {
+                fs::read_to_string(self.layout.permission_yml()).map_err(|error| error.to_string())
+            }
+        }
+    }
+
+    /// `!!atlas reload config` 后通知 Hub：无待重启变更时标记 applied（有待重启则保留）。
+    pub fn mark_node_config_reloaded(&self) -> Result<(), String> {
+        match &self.config_backend {
+            Some(backend) => backend.mark_node_config_reloaded(),
+            None => Ok(()),
+        }
     }
 
     /// 取走自上次调用以来提取的玩家聊天（供控制循环处理 `!!` 游戏内命令）。

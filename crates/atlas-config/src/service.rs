@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::audit::{audit_identity, event_source, now_ms, ConfigAuditRecord, ConfigAuditSink};
 use crate::builtins;
+use crate::discovery::{self, DiscoveredConfig, DiscoveryOptions, DiscoveryReport};
 use crate::document::{
     ConfigCategory, ConfigDocument, ConfigEdit, ConfigFormat, ConfigSource, ConfigStatus,
     ConfigWarning, IssueSeverity, ProviderCapabilities, ReloadStrategy, RewritePolicy, SourceRoot,
@@ -40,7 +41,7 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// 节点侧 Hub 配置（`config.yml` → `config_hub.*`；Phase 1 可选，缺省按默认）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ConfigHubOptions {
     pub max_file_bytes: usize,
     pub max_depth: usize,
@@ -51,6 +52,14 @@ pub struct ConfigHubOptions {
     pub max_lock_wait_ms: u64,
     pub audit_dry_run: bool,
     pub remote: RemoteConfigPolicy,
+    /// Phase 2：Minecraft/Atlas 自动发现选项（`config_hub.discovery.*` + `working_directory`）。
+    pub discovery: DiscoveryOptions,
+    /// Phase 2：主循环 watcher（`config_hub.watch.*`）。
+    pub watch_enabled: bool,
+    pub watch_interval_seconds: u64,
+    /// Phase 2：主循环自动 reload/restart 开关（默认 false；显式 `config apply` 才应用）。
+    pub auto_restart: bool,
+    pub auto_reload: bool,
 }
 
 impl Default for ConfigHubOptions {
@@ -65,6 +74,11 @@ impl Default for ConfigHubOptions {
             max_lock_wait_ms: 2000,
             audit_dry_run: true,
             remote: RemoteConfigPolicy::default(),
+            discovery: DiscoveryOptions::default(),
+            watch_enabled: true,
+            watch_interval_seconds: 2,
+            auto_restart: false,
+            auto_reload: false,
         }
     }
 }
@@ -125,6 +139,21 @@ impl ConfigHubOptions {
                 allowed_categories: list_at("config_hub.remote.allowed_categories"),
                 allowed_ids: list_at("config_hub.remote.allowed_ids"),
             },
+            discovery: DiscoveryOptions {
+                working_directory: config.get_str("working_directory").map(str::to_owned),
+                extra_roots: list_at("config_hub.discovery.extra_roots"),
+                max_files: u64_at("config_hub.discovery.max_files", 300).clamp(1, 5000) as usize,
+                max_depth: u64_at("config_hub.discovery.max_depth", 6).clamp(1, 32) as usize,
+                max_file_bytes: defaults.discovery.max_file_bytes,
+            },
+            watch_enabled: bool_at("config_hub.watch.enabled", defaults.watch_enabled),
+            watch_interval_seconds: u64_at(
+                "config_hub.watch.interval_seconds",
+                defaults.watch_interval_seconds,
+            )
+            .clamp(0, 3600),
+            auto_restart: bool_at("config_hub.reload.auto_restart", defaults.auto_restart),
+            auto_reload: bool_at("config_hub.reload.auto_reload", defaults.auto_reload),
         }
     }
 
@@ -144,6 +173,10 @@ pub struct ConfigContext {
     pub principal: ConfigPrincipal,
     pub request_id: String,
     pub trace_id: String,
+    /// 旧路径（`config.yml`/`permission.yml` 兼容适配器）的审计身份覆盖：
+    /// `(source, actor, principal)`（与 `audit_identity` 返回顺序一致）。
+    /// 仅由受信任的桥接层设置；不影响权限判定（仍使用 `principal`）。
+    pub legacy_identity: Option<(String, String, String)>,
 }
 
 impl ConfigContext {
@@ -157,6 +190,7 @@ impl ConfigContext {
             principal,
             trace_id: request_id.clone(),
             request_id,
+            legacy_identity: None,
         }
     }
 
@@ -170,6 +204,44 @@ impl ConfigContext {
         self.trace_id = trace_id.into();
         self
     }
+
+    /// 兼容适配器：使用 `System` 权限但按旧路径的 actor/principal/source 审计（不提升权限判定）。
+    pub fn legacy(
+        actor: impl Into<String>,
+        principal: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Self {
+        let mut context = Self::new(ConfigPrincipal::System);
+        let actor = actor.into();
+        let principal = principal.into();
+        let source = source.into();
+        context.legacy_identity = Some((source, actor, principal));
+        context
+    }
+
+    /// 兼容适配器 + 指定 request/trace ID。
+    pub fn legacy_with_ids(
+        actor: impl Into<String>,
+        principal: impl Into<String>,
+        source: impl Into<String>,
+        request_id: impl Into<String>,
+        trace_id: impl Into<String>,
+    ) -> Self {
+        Self::legacy(actor, principal, source).with_ids(request_id, trace_id)
+    }
+}
+
+fn context_identity(ctx: &ConfigContext) -> (String, String, String) {
+    ctx.legacy_identity
+        .clone()
+        .unwrap_or_else(|| audit_identity(&ctx.principal))
+}
+
+fn context_source(ctx: &ConfigContext) -> String {
+    ctx.legacy_identity
+        .as_ref()
+        .map(|(source, _, _)| source.clone())
+        .unwrap_or_else(|| event_source(&ctx.principal))
 }
 
 /// `get` 结果（含 revision/生效状态与脱敏标记）。
@@ -336,6 +408,121 @@ impl ConfigMutationResult {
             fields.push(("validation".to_owned(), validation.clone()));
         }
         ConfigValue::Map(fields)
+    }
+}
+
+/// `config reload` / `config apply` 的离线/进程内结果（不把写文件当运行时生效）。
+#[derive(Debug, Clone)]
+pub struct ConfigApplyResult {
+    pub config_id: String,
+    pub operation: String,
+    pub revision: u64,
+    pub applied_revision: Option<u64>,
+    pub applied: bool,
+    pub pending: Option<String>,
+    pub apply_state: String,
+    pub restart_required: bool,
+    pub restart_requested: bool,
+    pub already_applied: bool,
+    pub reload_strategy: Option<String>,
+    pub message: String,
+}
+
+impl ConfigApplyResult {
+    pub fn to_value(&self) -> ConfigValue {
+        let mut fields: Vec<(String, ConfigValue)> = vec![
+            (
+                "config_id".to_owned(),
+                ConfigValue::Str(self.config_id.clone()),
+            ),
+            (
+                "operation".to_owned(),
+                ConfigValue::Str(self.operation.clone()),
+            ),
+            ("ok".to_owned(), ConfigValue::Bool(true)),
+            (
+                "revision".to_owned(),
+                ConfigValue::Int(self.revision.min(i64::MAX as u64) as i64),
+            ),
+            ("applied".to_owned(), ConfigValue::Bool(self.applied)),
+            (
+                "apply_state".to_owned(),
+                ConfigValue::Str(self.apply_state.clone()),
+            ),
+            (
+                "restart_required".to_owned(),
+                ConfigValue::Bool(self.restart_required),
+            ),
+            (
+                "restart_requested".to_owned(),
+                ConfigValue::Bool(self.restart_requested),
+            ),
+            (
+                "already_applied".to_owned(),
+                ConfigValue::Bool(self.already_applied),
+            ),
+            ("message".to_owned(), ConfigValue::Str(self.message.clone())),
+        ];
+        if let Some(applied) = self.applied_revision {
+            fields.push((
+                "applied_revision".to_owned(),
+                ConfigValue::Int(applied.min(i64::MAX as u64) as i64),
+            ));
+        }
+        if let Some(pending) = &self.pending {
+            fields.push(("pending".to_owned(), ConfigValue::Str(pending.clone())));
+        }
+        if let Some(strategy) = &self.reload_strategy {
+            fields.push((
+                "reload_strategy".to_owned(),
+                ConfigValue::Str(strategy.clone()),
+            ));
+        }
+        ConfigValue::Map(fields)
+    }
+}
+
+/// `mark_applied` 的模式：`Reload` 只清除待重载；`Restart` 清除待重启（重启已执行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyMode {
+    Reload,
+    Restart,
+    /// 节点启动装载：`atlas.node` 已由节点加载（服务端尚未启动），清 pending 并标记 applied。
+    Startup,
+}
+
+/// `config discover` 结果（发现候选 + 注册情况）。
+#[derive(Debug, Clone)]
+pub struct ConfigDiscoveryResult {
+    pub report: DiscoveryReport,
+    pub newly_registered: Vec<String>,
+    pub already_registered: Vec<String>,
+}
+
+impl ConfigDiscoveryResult {
+    pub fn to_value(&self) -> ConfigValue {
+        let mut value = self.report.to_value();
+        if let ConfigValue::Map(fields) = &mut value {
+            fields.push((
+                "newly_registered".to_owned(),
+                ConfigValue::List(
+                    self.newly_registered
+                        .iter()
+                        .map(|id| ConfigValue::Str(id.clone()))
+                        .collect(),
+                ),
+            ));
+            fields.push((
+                "already_registered".to_owned(),
+                ConfigValue::List(
+                    self.already_registered
+                        .iter()
+                        .map(|id| ConfigValue::Str(id.clone()))
+                        .collect(),
+                ),
+            ));
+        }
+        value
     }
 }
 
@@ -543,7 +730,6 @@ impl ConfigService {
                 "config.yml（MCDR 兼容键名 + Atlas 扩展键）",
                 "config.yml",
                 ConfigFormat::Yaml,
-                builtins::ATLAS_NODE_SCHEMA,
             ),
             (
                 "atlas.node_settings",
@@ -551,26 +737,25 @@ impl ConfigService {
                 ".atlas/node.yml（节点日志保留等）",
                 ".atlas/node.yml",
                 ConfigFormat::Yaml,
-                builtins::ATLAS_NODE_SETTINGS_SCHEMA,
+            ),
+            (
+                "atlas.permission",
+                "Atlas 权限文件",
+                "permission.yml（MCDR 兼容权限等级列表；受保护，写需 config.permissions.write）",
+                "permission.yml",
+                ConfigFormat::Yaml,
             ),
         ];
         let mut external_events: Vec<ConfigEvent> = Vec::new();
-        for (id, name, description, relative, format, schema_text) in builtin_specs {
+        let mut builtin_ids: Vec<String> = Vec::new();
+        for (id, name, description, relative, format) in builtin_specs {
             let id_value = ConfigId::parse(id)?;
-            let schema = match ConfigSchema::parse_yaml(schema_text) {
-                Ok(schema) => Some(schema),
-                Err(error) => {
-                    return Err(ConfigError::new(
-                        ConfigErrorCode::ConfigSchemaError,
-                        format!("内置 Schema `{id}` 非法：{}", error.message),
-                    ))
-                }
-            };
+            let schema = builtins::builtin_schema(id);
             let path = self.inner.workdir.join(relative);
             let saved = persisted.get(id);
             let runtime = self.load_or_placeholder(
                 RegisterRequest {
-                    id: id_value,
+                    id: id_value.clone(),
                     name: name.to_owned(),
                     description: Some(description.to_owned()),
                     category: ConfigCategory::Atlas,
@@ -593,6 +778,7 @@ impl ConfigService {
                 .map_err(|_| ConfigError::internal("配置状态锁中毒"))?
                 .entries
                 .insert(id.to_owned(), runtime);
+            builtin_ids.push(id.to_owned());
         }
         // 运行时只读视图
         let runtime_schema = builtins::builtin_schema("atlas.runtime");
@@ -609,7 +795,8 @@ impl ConfigService {
             id: ConfigId::parse("atlas.runtime")?,
             name: "Atlas 运行时视图".to_owned(),
             description: Some(
-                "只读运行时状态（Phase 1 静态信息；组件运行时适配在后续阶段）".to_owned(),
+                "只读运行时状态（server_running/server_pid/players_online 等；由主循环刷新；不落盘）"
+                    .to_owned(),
             ),
             category: ConfigCategory::Atlas,
             format: ConfigFormat::Runtime,
@@ -636,11 +823,6 @@ impl ConfigService {
                 .state
                 .lock()
                 .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
-            state.order = vec![
-                "atlas.node".to_owned(),
-                "atlas.node_settings".to_owned(),
-                "atlas.runtime".to_owned(),
-            ];
             state.entries.insert(
                 "atlas.runtime".to_owned(),
                 EntryRuntime {
@@ -649,6 +831,86 @@ impl ConfigService {
                     path: None,
                 },
             );
+        }
+        // Phase 2：自动发现并注册 Minecraft/Atlas 配置（发现不授予写权限；泛发现默认只读/未校验）。
+        let report = match discovery::discover(&self.inner.workdir, &self.inner.options.discovery) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("[config-hub] 配置发现失败（继续启动）：{error}");
+                DiscoveryReport::default()
+            }
+        };
+        let mut discovered_ids: Vec<String> = Vec::new();
+        for candidate in report.configs {
+            if builtin_ids.iter().any(|id| id == candidate.id.as_str()) {
+                continue;
+            }
+            let already = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| ConfigError::internal("配置状态锁中毒"))?
+                .entries
+                .contains_key(candidate.id.as_str());
+            if already {
+                continue;
+            }
+            let schema = candidate
+                .schema_id
+                .as_deref()
+                .and_then(builtins::builtin_schema);
+            let is_known = candidate.known && schema.is_some();
+            let capabilities = ConfigCapabilities {
+                readable: true,
+                writable: if is_known {
+                    true
+                } else {
+                    self.inner.options.unvalidated_write
+                },
+                schema_validated: schema.is_some(),
+                reloadable: false,
+                runtime_backed: false,
+                unvalidated: schema.is_none(),
+            };
+            let request = RegisterRequest {
+                id: candidate.id.clone(),
+                name: candidate.name.clone(),
+                description: Some(candidate.description.clone()),
+                category: candidate.category.clone(),
+                source: ConfigSource::File {
+                    root: candidate.root.clone(),
+                    relative_path: candidate.relative_path.clone(),
+                    format: candidate.format.clone(),
+                },
+                schema,
+                capabilities,
+                registered_by: if is_known {
+                    RegistrationOrigin::Builtin
+                } else {
+                    RegistrationOrigin::Discovered
+                },
+            };
+            let path = self.inner.workdir.join(&candidate.relative_path);
+            let saved = persisted.get(candidate.id.as_str());
+            let runtime = self.load_or_placeholder(request, &path, saved, &mut external_events)?;
+            self.inner
+                .state
+                .lock()
+                .map_err(|_| ConfigError::internal("配置状态锁中毒"))?
+                .entries
+                .insert(candidate.id.as_str().to_owned(), runtime);
+            discovered_ids.push(candidate.id.as_str().to_owned());
+        }
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
+            let mut order = builtin_ids;
+            order.push("atlas.runtime".to_owned());
+            order.extend(discovered_ids);
+            state.order = order;
         }
         if !external_events.is_empty() {
             if let Ok(mut events) = self.inner.events.lock() {
@@ -727,12 +989,14 @@ impl ConfigService {
         let previous = saved;
         let (revision, applied_revision, pending, external_changed, external_valid) = match previous
         {
-            None => (1u64, None, None, false, true),
+            // 初始基线：当前磁盘内容视为节点基线（applied_revision=revision）；后续变更才进入 pending。
+            None => (1u64, Some(1u64), None, false, true),
             Some(saved) => {
                 if saved.content_hash == hash {
+                    let applied = saved.applied_revision.or(Some(saved.revision.max(1)));
                     (
                         saved.revision.max(1),
-                        saved.applied_revision,
+                        applied,
                         saved.pending.as_deref().map(parse_pending).unwrap_or(None),
                         false,
                         true,
@@ -755,11 +1019,12 @@ impl ConfigService {
                                 }),
                                 ReloadStrategy::None => None,
                             });
+                    let applied = saved.applied_revision.or(Some(saved.revision.max(1)));
                     match &load_result {
-                        Ok(_) => (new_revision, saved.applied_revision, pending, true, true),
+                        Ok(_) => (new_revision, applied, pending, true, true),
                         Err(_) => (
                             saved.revision.max(1),
-                            saved.applied_revision,
+                            applied,
                             saved.pending.as_deref().map(parse_pending).unwrap_or(None),
                             true,
                             false,
@@ -810,6 +1075,7 @@ impl ConfigService {
                             revision,
                             false,
                             Some(&entry.last_error.clone().unwrap()),
+                            &[],
                         ));
                     }
                     return Ok(EntryRuntime {
@@ -820,7 +1086,11 @@ impl ConfigService {
                 }
                 entry.capabilities = ConfigCapabilities {
                     readable: true,
-                    writable: true,
+                    writable: if entry.schema.is_some() {
+                        true
+                    } else {
+                        self.inner.options.unvalidated_write
+                    },
                     schema_validated: entry.schema.is_some(),
                     reloadable: false,
                     runtime_backed: false,
@@ -836,6 +1106,42 @@ impl ConfigService {
                 if external_changed && external_valid {
                     let _ = self.write_snapshot(&entry, revision, &bytes);
                     let previous_revision = saved.map(|state| state.revision).unwrap_or(0);
+                    // 与上一 revision 快照比较：注释/空白/仅格式变化不产生 changed_paths，也不误置 pending。
+                    let previous_doc = saved
+                        .map(|state| state.revision)
+                        .and_then(|previous| {
+                            fs::read(self.snapshot_path(entry.id.as_str(), &entry.format, previous))
+                                .ok()
+                        })
+                        .and_then(|previous_bytes| decode_text(&previous_bytes, &entry.format).ok())
+                        .and_then(|(previous_text, previous_encoding)| {
+                            provider
+                                .load(&entry.source, &previous_text, previous_encoding, &limits)
+                                .ok()
+                        });
+                    let mut external_changed_paths: Vec<String> = Vec::new();
+                    let mut external_diff: Option<ConfigValue> = None;
+                    if let Some(old_doc) = previous_doc {
+                        let diff = diff_values(&old_doc.root, &doc.root);
+                        external_changed_paths = diff.changed_paths();
+                        let strategy =
+                            pending_from_strategy(entry.schema.as_ref(), &diff_paths(&diff));
+                        entry.pending_apply = strategy.and_then(|strategy| match strategy {
+                            ReloadStrategy::ServerRestart => Some(PendingApply::PendingRestart {
+                                since_revision: revision,
+                            }),
+                            ReloadStrategy::HotReload
+                            | ReloadStrategy::PluginReload
+                            | ReloadStrategy::Custom(_) => Some(PendingApply::PendingReload {
+                                since_revision: revision,
+                            }),
+                            ReloadStrategy::None => None,
+                        });
+                        external_diff = Some(diff_to_value_redacted(entry.schema.as_ref(), &diff));
+                    } else {
+                        // 无上一快照可比较：保守按根策略（已在 revision 计算时置 pending）并标 `*`。
+                        external_changed_paths = vec!["*".to_owned()];
+                    }
                     let record = self.history_record(
                         &entry,
                         previous_revision,
@@ -843,13 +1149,19 @@ impl ConfigService {
                         "external",
                         "external",
                         "watcher",
-                        &changed_paths_from_diff(&ValueDiff::default()),
-                        None,
+                        &external_changed_paths,
+                        external_diff.as_ref(),
                         None,
                         "external",
                     );
                     let _ = self.write_history(entry.id.as_str(), revision, &record);
-                    external_events.push(external_event(&entry, revision, true, None));
+                    external_events.push(external_event(
+                        &entry,
+                        revision,
+                        true,
+                        None,
+                        &external_changed_paths,
+                    ));
                 } else if revision == 1 || !self.snapshot_exists(entry.id.as_str(), revision) {
                     let _ = self.write_snapshot(&entry, revision, &bytes);
                 }
@@ -864,7 +1176,13 @@ impl ConfigService {
                 entry.capabilities = ConfigCapabilities::readonly(false);
                 entry.last_error = Some(error.clone());
                 if external_changed {
-                    external_events.push(external_event(&entry, revision, false, Some(&error)));
+                    external_events.push(external_event(
+                        &entry,
+                        revision,
+                        false,
+                        Some(&error),
+                        &[],
+                    ));
                 }
                 Ok(EntryRuntime {
                     entry,
@@ -1361,6 +1679,662 @@ impl ConfigService {
         )
     }
 
+    /// 兼容适配器：以调用方提供的整文档文本写入（例如 `PermissionFile::to_yaml()` 保留 MDR 格式/头部元数据）；
+    /// 仍经权限、Schema、只读字段、revision/hash 冲突、原子写、快照/历史/审计/事件。
+    pub fn apply_text(
+        &self,
+        ctx: &ConfigContext,
+        id: &str,
+        text: &str,
+        expected_revision: Option<u64>,
+        dry_run: bool,
+    ) -> ConfigResult<ConfigMutationResult> {
+        self.mutate(
+            ctx,
+            id,
+            Mutation::ApplyText {
+                text: text.to_owned(),
+            },
+            expected_revision,
+            dry_run,
+            RewritePolicy::Canonical,
+        )
+    }
+
+    // ---------------- Phase 2：发现 / watcher / reload / apply ----------------
+
+    /// 发现 Minecraft/Atlas 配置；`register=true` 时把尚未注册的候选登记进注册表（默认只读/未校验策略不变）。
+    pub fn discover(
+        &self,
+        ctx: &ConfigContext,
+        register: bool,
+    ) -> ConfigResult<ConfigDiscoveryResult> {
+        if let Err(error) =
+            permissions::authorize_discovery(&ctx.principal, &self.inner.options.remote)
+        {
+            self.audit(ctx, "config.discover", "discovery", "denied");
+            return Err(error);
+        }
+        let report = discovery::discover(&self.inner.workdir, &self.inner.options.discovery)?;
+        let existing: Vec<String> = self
+            .snapshot_entries()?
+            .into_iter()
+            .map(|entry| entry.id.as_str().to_owned())
+            .collect();
+        let mut newly_registered = Vec::new();
+        let mut already_registered = Vec::new();
+        for candidate in &report.configs {
+            if existing.iter().any(|id| id == candidate.id.as_str()) {
+                already_registered.push(candidate.id.as_str().to_owned());
+                continue;
+            }
+            if register {
+                self.register_discovered_candidate(candidate)?;
+                newly_registered.push(candidate.id.as_str().to_owned());
+            }
+        }
+        if register && !newly_registered.is_empty() {
+            self.audit(ctx, "config.discover", "discovery", "ok");
+            for id in &newly_registered {
+                let event = ConfigEvent::new(
+                    ConfigEventKind::Discovered,
+                    Some(id.clone()),
+                    context_source(ctx),
+                )
+                .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
+                self.push_event(event);
+            }
+        }
+        Ok(ConfigDiscoveryResult {
+            report,
+            newly_registered,
+            already_registered,
+        })
+    }
+
+    /// 主循环 watcher：发现新文件并注册；刷新已注册文件的外部变更；返回本次产生的事件。
+    pub fn watch_tick(&self, ctx: &ConfigContext) -> ConfigResult<Vec<ConfigEvent>> {
+        let mut events = Vec::new();
+        let report = match discovery::discover(&self.inner.workdir, &self.inner.options.discovery) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("[config-hub] watcher 发现失败：{error}");
+                DiscoveryReport::default()
+            }
+        };
+        let existing: Vec<String> = self
+            .snapshot_entries()?
+            .into_iter()
+            .map(|entry| entry.id.as_str().to_owned())
+            .collect();
+        for candidate in &report.configs {
+            if existing.iter().any(|id| id == candidate.id.as_str()) {
+                continue;
+            }
+            match self.register_discovered_candidate(candidate) {
+                Ok(()) => {
+                    let event = ConfigEvent::new(
+                        ConfigEventKind::Discovered,
+                        Some(candidate.id.as_str().to_owned()),
+                        context_source(ctx),
+                    )
+                    .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
+                    self.push_event(event.clone());
+                    events.push(event);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[config-hub] watcher 注册 `{}` 失败：{error}",
+                        candidate.id.as_str()
+                    );
+                }
+            }
+        }
+        let refreshed = self.refresh(ctx)?;
+        events.extend(refreshed);
+        Ok(events)
+    }
+
+    /// 注册一个发现候选（内部辅助；发现入口/启动/watcher 共用；不写入文件）。
+    fn register_discovered_candidate(&self, candidate: &DiscoveredConfig) -> ConfigResult<()> {
+        {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
+            if state.entries.contains_key(candidate.id.as_str()) {
+                return Err(ConfigError::new(
+                    ConfigErrorCode::ConfigIdConflict,
+                    format!("配置 ID 已存在：{}", candidate.id),
+                ));
+            }
+        }
+        let schema = candidate
+            .schema_id
+            .as_deref()
+            .and_then(builtins::builtin_schema);
+        let is_known = candidate.known && schema.is_some();
+        let capabilities = ConfigCapabilities {
+            readable: true,
+            writable: if is_known {
+                true
+            } else {
+                self.inner.options.unvalidated_write
+            },
+            schema_validated: schema.is_some(),
+            reloadable: false,
+            runtime_backed: false,
+            unvalidated: schema.is_none(),
+        };
+        let request = RegisterRequest {
+            id: candidate.id.clone(),
+            name: candidate.name.clone(),
+            description: Some(candidate.description.clone()),
+            category: candidate.category.clone(),
+            source: ConfigSource::File {
+                root: candidate.root.clone(),
+                relative_path: candidate.relative_path.clone(),
+                format: candidate.format.clone(),
+            },
+            schema,
+            capabilities,
+            registered_by: if is_known {
+                RegistrationOrigin::Builtin
+            } else {
+                RegistrationOrigin::Discovered
+            },
+        };
+        let persisted = self.load_state();
+        let saved = persisted.get(candidate.id.as_str());
+        let path = self.inner.workdir.join(&candidate.relative_path);
+        let mut external_events = Vec::new();
+        let runtime = self.load_or_placeholder(request, &path, saved, &mut external_events)?;
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
+            state
+                .entries
+                .insert(candidate.id.as_str().to_owned(), runtime);
+            if !state.order.iter().any(|id| id == candidate.id.as_str()) {
+                state.order.push(candidate.id.as_str().to_owned());
+            }
+        }
+        for event in external_events {
+            self.push_event(event);
+        }
+        self.save_state()?;
+        Ok(())
+    }
+
+    /// 更新 `atlas.runtime` 只读视图（由主循环按运行状态刷新；不落盘、不写历史）。返回是否变化。
+    pub fn update_runtime_snapshot(
+        &self,
+        server_running: bool,
+        server_pid: Option<u32>,
+        players_online: usize,
+    ) -> ConfigResult<bool> {
+        let new_value = ConfigValue::Map(vec![
+            (
+                "api_version".to_owned(),
+                ConfigValue::Int(crate::CONFIG_HUB_API_VERSION as i64),
+            ),
+            (
+                "config_hub_version".to_owned(),
+                ConfigValue::Int(crate::CONFIG_HUB_API_VERSION as i64),
+            ),
+            (
+                "node_version".to_owned(),
+                ConfigValue::Str(env!("CARGO_PKG_VERSION").to_owned()),
+            ),
+            (
+                "server_running".to_owned(),
+                ConfigValue::Bool(server_running),
+            ),
+            (
+                "server_pid".to_owned(),
+                server_pid
+                    .map(|pid| ConfigValue::Int(pid as i64))
+                    .unwrap_or(ConfigValue::Null),
+            ),
+            (
+                "players_online".to_owned(),
+                ConfigValue::Int(players_online.min(i64::MAX as usize) as i64),
+            ),
+            ("runtime_backed".to_owned(), ConfigValue::Bool(true)),
+        ]);
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
+        let Some(runtime) = state.entries.get_mut("atlas.runtime") else {
+            return Ok(false);
+        };
+        if runtime
+            .doc
+            .as_ref()
+            .map(|doc| doc.root == new_value)
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let new_revision = runtime.entry.revision.saturating_add(1);
+        let text = crate::json::to_json(&new_value);
+        let doc = ConfigDocument::new(
+            ConfigFormat::Runtime,
+            new_value.clone(),
+            text.clone(),
+            TextEncoding::Utf8,
+            crate::document::TextStyle::default(),
+            crate::document::SyntaxTree::Runtime,
+        );
+        runtime.doc = Some(doc);
+        runtime.entry.revision = new_revision;
+        runtime.entry.applied_revision = Some(new_revision);
+        runtime.entry.content_hash = sha256_hex(text.as_bytes());
+        runtime.entry.status = ConfigStatus::Ready;
+        runtime.entry.pending_apply = None;
+        Ok(true)
+    }
+
+    /// 标记已应用：`Reload` 清除待重载（不处理待重启）；`Restart` 清除待重启；`Startup` 为节点启动装载。
+    /// 只有真实执行了重载/重启/启动装载后才应调用；不把写文件当生效。
+    pub fn mark_applied(
+        &self,
+        ctx: &ConfigContext,
+        id: &str,
+        mode: ApplyMode,
+    ) -> ConfigResult<ConfigApplyResult> {
+        let config_id = ConfigId::parse(id)?;
+        let action = match mode {
+            ApplyMode::Reload => "config.reload",
+            ApplyMode::Restart | ApplyMode::Startup => "config.apply",
+        };
+        let entry = self.entry_or_err(&config_id)?;
+        if !entry.source.is_file() {
+            return Err(ConfigError::new(
+                ConfigErrorCode::ConfigFieldReadOnly,
+                "运行时/虚拟配置不支持应用状态变更",
+            )
+            .with_config_id(id));
+        }
+        let operation = match mode {
+            ApplyMode::Reload => ConfigOperation::Reload,
+            ApplyMode::Restart | ApplyMode::Startup => ConfigOperation::Apply,
+        };
+        if let Err(error) = permissions::authorize(
+            &ctx.principal,
+            &self.inner.options.remote,
+            &entry,
+            operation,
+            &[],
+        ) {
+            self.audit(ctx, action, id, "denied");
+            return Err(error.with_config_id(id));
+        }
+        let _lock = self.acquire_file_lock(&config_id)?;
+        let entry = self.entry_or_err(&config_id)?;
+        let pending_before = entry.pending_apply.clone();
+        let mut applied_revision = entry.applied_revision;
+        let mut pending = pending_before.clone();
+        let mut applied = false;
+        let mut already_applied = false;
+        let mut apply_state = "not_applied";
+        let mut reload_strategy: Option<String> = None;
+        let mut message: String;
+        match mode {
+            ApplyMode::Reload => match &pending_before {
+                Some(PendingApply::PendingRestart { .. }) => {
+                    let error = ConfigError::new(
+                        ConfigErrorCode::ConfigRestartRequired,
+                        "存在待重启变更：`reload` 不会重启服务端；请使用 `config apply --restart` 或 `!!atlas server restart`（重启成功后标记 applied）",
+                    )
+                    .with_config_id(id)
+                    .with_revisions(Some(entry.revision), None);
+                    self.audit(ctx, action, id, "error");
+                    return Err(error);
+                }
+                Some(PendingApply::PendingReload { .. }) => {
+                    pending = None;
+                    applied_revision = Some(entry.revision);
+                    applied = true;
+                    apply_state = "applied";
+                    reload_strategy = Some("reload".to_owned());
+                    message = format!("已标记 revision {} 为已应用（重载完成）", entry.revision);
+                }
+                None => {
+                    if applied_revision == Some(entry.revision) {
+                        applied = true;
+                        already_applied = true;
+                        apply_state = "applied";
+                        message = format!("revision {} 已是应用状态（无需重载）", entry.revision);
+                    } else {
+                        apply_state = "file_only";
+                        message = "仅文件写入（组件自行读取）；未推进 applied_revision".to_owned();
+                    }
+                }
+            },
+            ApplyMode::Restart => match &pending_before {
+                Some(pending_item) => {
+                    reload_strategy = Some(match pending_item {
+                        PendingApply::PendingRestart { .. } => "server_restart".to_owned(),
+                        PendingApply::PendingReload { .. } => "reload".to_owned(),
+                    });
+                    pending = None;
+                    applied_revision = Some(entry.revision);
+                    applied = true;
+                    apply_state = "applied";
+                    message = format!(
+                        "已标记 revision {} 为已应用（重启/应用完成）",
+                        entry.revision
+                    );
+                }
+                None => {
+                    if applied_revision == Some(entry.revision) {
+                        applied = true;
+                        already_applied = true;
+                        apply_state = "applied";
+                        message = format!("revision {} 已是应用状态", entry.revision);
+                    } else {
+                        apply_state = "file_only";
+                        message = "仅文件写入（无待重启变更）；未推进 applied_revision".to_owned();
+                    }
+                }
+            },
+            ApplyMode::Startup => {
+                pending = None;
+                applied_revision = Some(entry.revision);
+                applied = true;
+                apply_state = "applied";
+                reload_strategy = pending_before
+                    .as_ref()
+                    .map(|pending_item| match pending_item {
+                        PendingApply::PendingRestart { .. } => "server_restart".to_owned(),
+                        PendingApply::PendingReload { .. } => "reload".to_owned(),
+                    });
+                message = format!("节点启动装载：revision {} 标记为已应用", entry.revision);
+            }
+        }
+        {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
+            if let Some(runtime) = state.entries.get_mut(id) {
+                runtime.entry.pending_apply = pending.clone();
+                runtime.entry.applied_revision = applied_revision;
+            }
+        }
+        self.save_state()?;
+        self.audit(ctx, action, id, "ok");
+        let mut event = ConfigEvent::new(
+            ConfigEventKind::Reloaded,
+            Some(id.to_owned()),
+            context_source(ctx),
+        )
+        .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
+        event.revision = Some(entry.revision);
+        event.revision_before = Some(entry.revision);
+        event.persisted = Some(true);
+        event.applied = Some(applied);
+        event.pending = pending.as_ref().map(|item| item.as_str().to_owned());
+        self.push_event(event);
+        Ok(ConfigApplyResult {
+            config_id: id.to_owned(),
+            operation: if matches!(mode, ApplyMode::Reload) {
+                "reload"
+            } else {
+                "apply"
+            }
+            .to_owned(),
+            revision: entry.revision,
+            applied_revision,
+            applied,
+            pending: pending.as_ref().map(|item| item.as_str().to_owned()),
+            apply_state: apply_state.to_owned(),
+            restart_required: false,
+            restart_requested: false,
+            already_applied,
+            reload_strategy,
+            message,
+        })
+    }
+
+    /// `config reload <id>`：离线语义——不执行组件/插件命令，也不重启服务端。
+    /// - 无待应用变更 → 已应用 / file-only；
+    /// - 待重启 → `CONFIG_RESTART_REQUIRED`（提示 `apply --restart` / `!!atlas server restart`）；
+    /// - 待重载 → `CONFIG_RELOAD_UNSUPPORTED`（Phase 3/4 在运行节点内执行后调用 `mark_applied`）。
+    pub fn reload(&self, ctx: &ConfigContext, id: &str) -> ConfigResult<ConfigApplyResult> {
+        self.reload_or_apply(ctx, id, false, false)
+    }
+
+    /// `config apply <id> [--restart]`：`--restart` 时离线仅**请求重启**（保留/置 pending_restart，不推进 applied）；
+    /// 实际重启由运行中的主循环/远程/插件执行，完成后调用 `mark_applied(Restart)`。
+    pub fn apply(
+        &self,
+        ctx: &ConfigContext,
+        id: &str,
+        restart: bool,
+    ) -> ConfigResult<ConfigApplyResult> {
+        self.reload_or_apply(ctx, id, true, restart)
+    }
+
+    fn reload_or_apply(
+        &self,
+        ctx: &ConfigContext,
+        id: &str,
+        is_apply: bool,
+        restart: bool,
+    ) -> ConfigResult<ConfigApplyResult> {
+        let config_id = ConfigId::parse(id)?;
+        let action = if is_apply {
+            "config.apply"
+        } else {
+            "config.reload"
+        };
+        let entry = self.entry_or_err(&config_id)?;
+        let operation = if is_apply {
+            ConfigOperation::Apply
+        } else {
+            ConfigOperation::Reload
+        };
+        if let Err(error) = permissions::authorize(
+            &ctx.principal,
+            &self.inner.options.remote,
+            &entry,
+            operation,
+            &[],
+        ) {
+            self.audit(ctx, action, id, "denied");
+            return Err(error.with_config_id(id));
+        }
+        if !entry.source.is_file() {
+            let error = ConfigError::new(
+                ConfigErrorCode::ConfigFieldReadOnly,
+                "运行时/虚拟配置不支持 reload/apply",
+            )
+            .with_config_id(id);
+            self.audit(ctx, action, id, "error");
+            return Err(error);
+        }
+        let _lock = self.acquire_file_lock(&config_id)?;
+        let entry = self.entry_or_err(&config_id)?;
+        let pending_before = entry.pending_apply.clone();
+        let applied_revision = entry.applied_revision;
+        let already = applied_revision == Some(entry.revision);
+        let operation_name = if is_apply { "apply" } else { "reload" };
+
+        if is_apply && restart {
+            if let Some(pending_item) = &pending_before {
+                // 离线 CLI 不执行重启：保留/置 pending_restart，等待运行中的主循环/远程/插件执行。
+                let pending_after = match pending_item {
+                    PendingApply::PendingRestart { .. } => pending_before.clone(),
+                    PendingApply::PendingReload { .. } => Some(PendingApply::PendingRestart {
+                        since_revision: entry.revision,
+                    }),
+                };
+                {
+                    let mut state = self
+                        .inner
+                        .state
+                        .lock()
+                        .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
+                    if let Some(runtime) = state.entries.get_mut(id) {
+                        runtime.entry.pending_apply = pending_after.clone();
+                    }
+                }
+                self.save_state()?;
+                self.audit(ctx, action, id, "ok");
+                let mut event = ConfigEvent::new(
+                    ConfigEventKind::ReloadRequested,
+                    Some(id.to_owned()),
+                    context_source(ctx),
+                )
+                .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
+                event.revision = Some(entry.revision);
+                event.revision_before = Some(entry.revision);
+                event.persisted = Some(true);
+                event.applied = Some(false);
+                event.pending = Some("restart".to_owned());
+                self.push_event(event);
+                return Ok(ConfigApplyResult {
+                    config_id: id.to_owned(),
+                    operation: "apply".to_owned(),
+                    revision: entry.revision,
+                    applied_revision: pending_after.as_ref().and_then(|_| applied_revision),
+                    applied: false,
+                    pending: Some("restart".to_owned()),
+                    apply_state: "pending_restart".to_owned(),
+                    restart_required: true,
+                    restart_requested: true,
+                    already_applied: false,
+                    reload_strategy: Some("server_restart".to_owned()),
+                    message: format!(
+                        "已请求重启（revision {}）：离线 CLI 不执行重启；运行中的节点请使用 `!!atlas server restart`（或远程/插件在主循环触发），重启完成后标记 applied",
+                        entry.revision
+                    ),
+                });
+            }
+            if already {
+                self.audit(ctx, action, id, "ok");
+                let mut event = ConfigEvent::new(
+                    ConfigEventKind::Reloaded,
+                    Some(id.to_owned()),
+                    context_source(ctx),
+                )
+                .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
+                event.revision = Some(entry.revision);
+                event.revision_before = Some(entry.revision);
+                event.persisted = Some(true);
+                event.applied = Some(true);
+                self.push_event(event);
+                return Ok(ConfigApplyResult {
+                    config_id: id.to_owned(),
+                    operation: "apply".to_owned(),
+                    revision: entry.revision,
+                    applied_revision,
+                    applied: true,
+                    pending: None,
+                    apply_state: "applied".to_owned(),
+                    restart_required: false,
+                    restart_requested: false,
+                    already_applied: true,
+                    reload_strategy: None,
+                    message: format!("revision {} 已是应用状态；无需重启", entry.revision),
+                });
+            }
+            // 无待应用变更且 applied_revision 未跟上（file-only 策略）：不凭空请求重启。
+            self.audit(ctx, action, id, "ok");
+            let mut event = ConfigEvent::new(
+                ConfigEventKind::Reloaded,
+                Some(id.to_owned()),
+                context_source(ctx),
+            )
+            .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
+            event.revision = Some(entry.revision);
+            event.revision_before = Some(entry.revision);
+            event.persisted = Some(true);
+            event.applied = Some(false);
+            self.push_event(event);
+            return Ok(ConfigApplyResult {
+                config_id: id.to_owned(),
+                operation: "apply".to_owned(),
+                revision: entry.revision,
+                applied_revision,
+                applied: false,
+                pending: None,
+                apply_state: "file_only".to_owned(),
+                restart_required: false,
+                restart_requested: false,
+                already_applied: false,
+                reload_strategy: None,
+                message: "仅文件写入（无待重启变更；组件自行读取）；未请求重启，也未推进 applied_revision".to_owned(),
+            });
+        }
+
+        match &pending_before {
+            Some(PendingApply::PendingRestart { .. }) => {
+                let error = ConfigError::new(
+                    ConfigErrorCode::ConfigRestartRequired,
+                    "存在待重启变更：`reload` 不会重启服务端；请使用 `config apply <id> --restart`（离线仅请求重启）或运行中的 `!!atlas server restart`",
+                )
+                .with_config_id(id)
+                .with_revisions(Some(entry.revision), None);
+                self.audit(ctx, action, id, "error");
+                Err(error)
+            }
+            Some(PendingApply::PendingReload { .. }) => {
+                let error = ConfigError::new(
+                    ConfigErrorCode::ConfigReloadUnsupported,
+                    "存在待热重载/插件重载变更：CLI 离线模式不执行组件/插件重载；请在运行中的节点内触发（Phase 3 插件 / Phase 4 远程 / 主循环适配器）后标记 applied",
+                )
+                .with_config_id(id);
+                self.audit(ctx, action, id, "error");
+                Err(error)
+            }
+            None => {
+                let applied = already;
+                let apply_state = if applied { "applied" } else { "file_only" };
+                self.audit(ctx, action, id, "ok");
+                let mut event = ConfigEvent::new(
+                    ConfigEventKind::Reloaded,
+                    Some(id.to_owned()),
+                    context_source(ctx),
+                )
+                .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
+                event.revision = Some(entry.revision);
+                event.revision_before = Some(entry.revision);
+                event.persisted = Some(true);
+                event.applied = Some(applied);
+                self.push_event(event);
+                let message = if applied {
+                    format!("revision {} 已是应用状态（无需重载）", entry.revision)
+                } else {
+                    "仅文件写入（组件自行读取）；未推进 applied_revision".to_owned()
+                };
+                Ok(ConfigApplyResult {
+                    config_id: id.to_owned(),
+                    operation: operation_name.to_owned(),
+                    revision: entry.revision,
+                    applied_revision,
+                    applied,
+                    pending: None,
+                    apply_state: apply_state.to_owned(),
+                    restart_required: false,
+                    restart_requested: false,
+                    already_applied: applied,
+                    reload_strategy: None,
+                    message,
+                })
+            }
+        }
+    }
+
     fn mutate(
         &self,
         ctx: &ConfigContext,
@@ -1374,7 +2348,7 @@ impl ConfigService {
             Mutation::Set { .. } => "config.set",
             Mutation::Delete { .. } => "config.delete",
             Mutation::Patch { .. } => "config.patch",
-            Mutation::ApplyDocument { .. } => "config.apply",
+            Mutation::ApplyDocument { .. } | Mutation::ApplyText { .. } => "config.apply",
             Mutation::Reset { .. } => "config.reset",
         };
         let target = audit_target(id, mutation_target_path(&mutation).as_ref());
@@ -1398,7 +2372,7 @@ impl ConfigService {
                         revision: None,
                         revision_before: None,
                         changed_paths: Vec::new(),
-                        source: event_source(&ctx.principal),
+                        source: context_source(ctx),
                         timestamp_ms: now_ms(),
                         request_id: Some(ctx.request_id.clone()),
                         trace_id: Some(ctx.trace_id.clone()),
@@ -1419,7 +2393,7 @@ impl ConfigService {
                     let mut event = ConfigEvent::new(
                         ConfigEventKind::Conflict,
                         Some(id.to_owned()),
-                        event_source(&ctx.principal),
+                        context_source(ctx),
                     )
                     .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
                     event.valid = Some(false);
@@ -1459,6 +2433,7 @@ impl ConfigService {
             | Mutation::Delete { .. }
             | Mutation::Patch { .. }
             | Mutation::ApplyDocument { .. }
+            | Mutation::ApplyText { .. }
             | Mutation::Reset { .. } => ConfigOperation::Write,
         };
         let paths: Vec<ConfigPath> = mutation_paths(&mutation, &entry.format);
@@ -1514,7 +2489,10 @@ impl ConfigService {
                 )
                 .with_config_id(id));
             }
-            if matches!(mutation, Mutation::ApplyDocument { .. }) {
+            if matches!(
+                mutation,
+                Mutation::ApplyDocument { .. } | Mutation::ApplyText { .. }
+            ) {
                 return Err(ConfigError::new(
                     ConfigErrorCode::ConfigUnverifiedWrite,
                     "未经 Schema 校验的配置不支持整文档替换（仅允许已有字段的基础修改）",
@@ -1573,23 +2551,43 @@ impl ConfigService {
         let current_doc = provider
             .load(&entry.source, &text, encoding, &limits)
             .map_err(|error| error.with_config_id(id))?;
-        // 构建编辑
-        let (edits, effective_policy) =
-            build_edits(&mutation, &entry.format, entry.schema.as_ref())?;
-        let policy = if matches!(mutation, Mutation::ApplyDocument { .. }) {
-            RewritePolicy::Canonical
-        } else {
-            rewrite_policy
+        // 构建候选文本：`ApplyText` 直接使用调用方全文（PermissionFile 等旧路径适配器，保留其格式/元数据）；
+        // 其余经 Provider 最小编辑（`ApplyDocument` 强制 Canonical）。
+        let (candidate_text, candidate_warnings) = match &mutation {
+            Mutation::ApplyText { text: supplied } => {
+                if supplied.len() > limits.max_file_bytes {
+                    return Err(ConfigError::new(
+                        ConfigErrorCode::ConfigValueTooLarge,
+                        "候选内容超过文件大小上限",
+                    )
+                    .with_config_id(id));
+                }
+                (supplied.clone(), Vec::new())
+            }
+            Mutation::ApplyDocument { .. } => {
+                let (edits, _) = build_edits(&mutation, &entry.format, entry.schema.as_ref())?;
+                let outcome = provider
+                    .apply_edits(&current_doc, &edits, RewritePolicy::Canonical, &limits)
+                    .map_err(|error| {
+                        error
+                            .with_config_id(id)
+                            .with_path(paths.first().map(ConfigPath::display).unwrap_or_default())
+                    })?;
+                (outcome.text, outcome.warnings)
+            }
+            _ => {
+                let (edits, _) = build_edits(&mutation, &entry.format, entry.schema.as_ref())?;
+                let outcome = provider
+                    .apply_edits(&current_doc, &edits, rewrite_policy, &limits)
+                    .map_err(|error| {
+                        error
+                            .with_config_id(id)
+                            .with_path(paths.first().map(ConfigPath::display).unwrap_or_default())
+                    })?;
+                (outcome.text, outcome.warnings)
+            }
         };
-        let _ = effective_policy;
-        let outcome = provider
-            .apply_edits(&current_doc, &edits, policy, &limits)
-            .map_err(|error| {
-                error
-                    .with_config_id(id)
-                    .with_path(paths.first().map(ConfigPath::display).unwrap_or_default())
-            })?;
-        if outcome.text == current_doc.original {
+        if candidate_text == current_doc.original {
             // 无实际变化：不写文件、不产生 revision
             if dry_run && self.inner.options.audit_dry_run {
                 self.audit(
@@ -1608,7 +2606,7 @@ impl ConfigService {
                 revision: Some(entry.revision),
                 changed_paths: Vec::new(),
                 diff: Some(empty_diff_value()),
-                warnings: outcome.warnings,
+                warnings: candidate_warnings,
                 persisted_state: if dry_run { "dry_run" } else { "unchanged" }.to_owned(),
                 applied: false,
                 apply_state: if dry_run { "dry_run" } else { "not_applied" }.to_owned(),
@@ -1623,7 +2621,7 @@ impl ConfigService {
             });
         }
         let new_doc = provider
-            .load(&entry.source, &outcome.text, encoding, &limits)
+            .load(&entry.source, &candidate_text, encoding, &limits)
             .map_err(|error| {
                 ConfigError::new(
                     ConfigErrorCode::ConfigParseError,
@@ -1675,7 +2673,7 @@ impl ConfigService {
             _ => "not_applied",
         };
         let diff_redacted = diff_to_value_redacted(entry.schema.as_ref(), &diff);
-        let mut warnings = outcome.warnings.clone();
+        let mut warnings = candidate_warnings.clone();
         if entry.schema.is_none() {
             warnings.push(ConfigWarning::new(
                 "unvalidated",
@@ -1717,7 +2715,7 @@ impl ConfigService {
         }
         // 提交：新 revision、快照、目标原子写
         let new_revision = entry.revision.saturating_add(1);
-        let new_bytes = encode_text(&outcome.text, encoding)?;
+        let new_bytes = encode_text(&candidate_text, encoding)?;
         let new_hash = sha256_hex(&new_bytes);
         // 新 revision 快照（回滚/差异用；失败是否阻止由 require_backup 决定）
         let snapshot_written =
@@ -1781,7 +2779,11 @@ impl ConfigService {
                 runtime.entry.pending_apply = new_pending.clone();
                 runtime.entry.capabilities = ConfigCapabilities {
                     readable: true,
-                    writable: true,
+                    writable: if entry.schema.is_some() {
+                        true
+                    } else {
+                        self.inner.options.unvalidated_write
+                    },
                     schema_validated: entry.schema.is_some(),
                     reloadable: entry.capabilities.reloadable,
                     runtime_backed: entry.capabilities.runtime_backed,
@@ -1794,9 +2796,9 @@ impl ConfigService {
             &entry,
             entry.revision,
             new_revision,
-            &actor_parts(&ctx.principal).0,
-            &actor_parts(&ctx.principal).1,
-            &event_source(&ctx.principal),
+            &context_identity(ctx).1,
+            &context_identity(ctx).2,
+            &context_source(ctx),
             &changed_paths,
             Some(&diff_redacted),
             Some((&ctx.request_id, &ctx.trace_id)),
@@ -1817,7 +2819,7 @@ impl ConfigService {
             Some(entry.revision),
             new_revision,
             changed_paths.clone(),
-            event_source(&ctx.principal),
+            context_source(ctx),
             true,
             false,
             pending_for_result.as_deref(),
@@ -1962,7 +2964,7 @@ impl ConfigService {
             ConfigEvent::new(
                 ConfigEventKind::BackupCreated,
                 Some(id.to_owned()),
-                event_source(&ctx.principal),
+                context_source(ctx),
             )
             .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()))
             .with_extra("backup_id", ConfigValue::Str(backup_id))
@@ -2207,9 +3209,9 @@ impl ConfigService {
             &entry,
             entry.revision,
             new_revision,
-            &actor_parts(&ctx.principal).0,
-            &actor_parts(&ctx.principal).1,
-            &event_source(&ctx.principal),
+            &context_identity(ctx).1,
+            &context_identity(ctx).2,
+            &context_source(ctx),
             &changed_paths,
             Some(&diff_redacted),
             Some((&ctx.request_id, &ctx.trace_id)),
@@ -2235,7 +3237,7 @@ impl ConfigService {
             ConfigEvent::new(
                 ConfigEventKind::Rollback,
                 Some(id.to_owned()),
-                event_source(&ctx.principal),
+                context_source(ctx),
             )
             .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()))
             .with_extra(
@@ -2281,6 +3283,18 @@ impl ConfigService {
     // ---------------- 刷新/外部修改 ----------------
 
     /// 重新读取磁盘并采纳外部修改（不覆盖外部内容；有效变更 revision+1 并记录 external_changed）。
+    /// 外部修改解析/Schema 失败：保留磁盘内容与最后有效 revision，状态置 `ParseError` + last_error，
+    /// 后续写入被拒绝（直到外部恢复合法或 refresh 采纳）。
+    fn mark_entry_external_error(&self, id: &str, error: &ConfigError) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            if let Some(runtime) = state.entries.get_mut(id) {
+                runtime.entry.status = ConfigStatus::ParseError;
+                runtime.entry.last_error = Some(error.clone());
+                runtime.entry.capabilities = ConfigCapabilities::readonly(false);
+            }
+        }
+    }
+
     pub fn refresh(&self, ctx: &ConfigContext) -> ConfigResult<Vec<ConfigEvent>> {
         let ids: Vec<String> = {
             let state = self
@@ -2300,14 +3314,6 @@ impl ConfigService {
             let Some(path) = self.entry_path_str(&id)? else {
                 continue;
             };
-            if !path.exists() {
-                continue;
-            }
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            };
-            let hash = sha256_hex(&bytes);
             let (entry, old_doc) = {
                 let state = self
                     .inner
@@ -2319,13 +3325,95 @@ impl ConfigService {
                 };
                 (runtime.entry.clone(), runtime.doc.clone())
             };
+            if !path.exists() {
+                // 外部删除：不把缓存当有效内容；标记 NotFound/不可写并发出 valid=false 事件（不推进 revision）。
+                if entry.status != ConfigStatus::NotFound {
+                    let error = ConfigError::new(
+                        ConfigErrorCode::ConfigNotFound,
+                        "配置文件已被外部删除（保留最后有效快照；重新创建后可恢复）",
+                    )
+                    .with_config_id(&id);
+                    {
+                        let mut state = self
+                            .inner
+                            .state
+                            .lock()
+                            .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
+                        if let Some(runtime) = state.entries.get_mut(&id) {
+                            runtime.entry.status = ConfigStatus::NotFound;
+                            runtime.entry.last_error = Some(error.clone());
+                            runtime.entry.capabilities = ConfigCapabilities::readonly(false);
+                        }
+                    }
+                    self.audit(ctx, "config.external_changed", &id, "error");
+                    events.push(external_event_with_error(
+                        &id,
+                        &ctx.principal,
+                        entry.revision,
+                        &error,
+                    ));
+                }
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let hash = sha256_hex(&bytes);
             if hash == entry.content_hash {
+                if entry.status == ConfigStatus::ParseError {
+                    // 外部内容恢复为最后有效 revision 的原文：清除 ParseError 状态（不推进 revision）。
+                    {
+                        let mut state = self
+                            .inner
+                            .state
+                            .lock()
+                            .map_err(|_| ConfigError::internal("配置状态锁中毒"))?;
+                        if let Some(runtime) = state.entries.get_mut(&id) {
+                            runtime.entry.status = if entry.schema.is_none() {
+                                ConfigStatus::Unvalidated
+                            } else {
+                                ConfigStatus::Ready
+                            };
+                            runtime.entry.last_error = None;
+                            runtime.entry.capabilities = ConfigCapabilities {
+                                readable: true,
+                                writable: if entry.schema.is_some() {
+                                    true
+                                } else {
+                                    self.inner.options.unvalidated_write
+                                },
+                                schema_validated: entry.schema.is_some(),
+                                reloadable: false,
+                                runtime_backed: false,
+                                unvalidated: entry.schema.is_none(),
+                            };
+                        }
+                    }
+                    self.audit(ctx, "config.external_changed", &id, "ok");
+                    let mut event = ConfigEvent::new(
+                        ConfigEventKind::ExternalChanged,
+                        Some(id.clone()),
+                        "watcher",
+                    )
+                    .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone()));
+                    event.revision = Some(entry.revision);
+                    event.revision_before = Some(entry.revision);
+                    event.valid = Some(true);
+                    event.pending = entry
+                        .pending_apply
+                        .as_ref()
+                        .map(|pending| pending.as_str().to_owned());
+                    events.push(event);
+                }
                 continue;
             }
             let _file_lock = self.acquire_file_lock(&ConfigId::parse(&id)?)?;
             let (text, encoding) = match decode_text(&bytes, &entry.format) {
                 Ok(value) => value,
                 Err(error) => {
+                    self.mark_entry_external_error(&id, &error);
+                    self.audit(ctx, "config.external_changed", &id, "error");
                     events.push(external_event_with_error(
                         &id,
                         &ctx.principal,
@@ -2347,6 +3435,8 @@ impl ConfigService {
                         )
                         .with_config_id(&id)
                         .with_details(validation_to_value(&validation));
+                        self.mark_entry_external_error(&id, &error);
+                        self.audit(ctx, "config.external_changed", &id, "error");
                         events.push(external_event_with_error(
                             &id,
                             &ctx.principal,
@@ -2384,6 +3474,18 @@ impl ConfigService {
                                 ConfigStatus::Ready
                             };
                             runtime.entry.last_error = None;
+                            runtime.entry.capabilities = ConfigCapabilities {
+                                readable: true,
+                                writable: if entry.schema.is_some() {
+                                    true
+                                } else {
+                                    self.inner.options.unvalidated_write
+                                },
+                                schema_validated: entry.schema.is_some(),
+                                reloadable: false,
+                                runtime_backed: false,
+                                unvalidated: entry.schema.is_none(),
+                            };
                             runtime.doc = Some(doc);
                         }
                     }
@@ -2414,6 +3516,8 @@ impl ConfigService {
                     events.push(event);
                 }
                 Err(error) => {
+                    self.mark_entry_external_error(&id, &error);
+                    self.audit(ctx, "config.external_changed", &id, "error");
                     events.push(external_event_with_error(
                         &id,
                         &ctx.principal,
@@ -2494,7 +3598,7 @@ impl ConfigService {
             ConfigEvent::new(
                 ConfigEventKind::Registered,
                 Some(id.as_str().to_owned()),
-                event_source(&ctx.principal),
+                context_source(ctx),
             )
             .with_request(Some(ctx.request_id.clone()), Some(ctx.trace_id.clone())),
         );
@@ -2603,8 +3707,7 @@ impl ConfigService {
     }
 
     fn audit(&self, ctx: &ConfigContext, action: &str, target: &str, result: &str) {
-        let (source, actor, principal) = audit_identity(&ctx.principal);
-        let _ = &source;
+        let (_, actor, principal) = context_identity(ctx);
         self.inner.audit.record(ConfigAuditRecord {
             source: "config".to_owned(),
             actor,
@@ -3263,6 +4366,11 @@ enum Mutation {
     ApplyDocument {
         value: ConfigValue,
     },
+    /// 调用方提供整文档文本（旧路径适配器：`PermissionFile::to_yaml` 等）；
+    /// 仍经解析/Schema/只读/冲突/原子写/历史/审计。
+    ApplyText {
+        text: String,
+    },
     Reset {
         path: ConfigPath,
     },
@@ -3275,7 +4383,7 @@ impl Mutation {
                 Some(path)
             }
             Mutation::Patch { items } => items.first().map(|(path, _)| path),
-            Mutation::ApplyDocument { .. } => None,
+            Mutation::ApplyDocument { .. } | Mutation::ApplyText { .. } => None,
         }
     }
 }
@@ -3289,7 +4397,7 @@ fn mutation_operation(mutation: &Mutation) -> &'static str {
         Mutation::Set { .. } => "set",
         Mutation::Delete { .. } => "delete",
         Mutation::Patch { .. } => "patch",
-        Mutation::ApplyDocument { .. } => "apply",
+        Mutation::ApplyDocument { .. } | Mutation::ApplyText { .. } => "apply",
         Mutation::Reset { .. } => "reset",
     }
 }
@@ -3303,7 +4411,7 @@ fn mutation_paths(mutation: &Mutation, format: &ConfigFormat) -> Vec<ConfigPath>
             vec![normalize(path)]
         }
         Mutation::Patch { items } => items.iter().map(|(path, _)| normalize(path)).collect(),
-        Mutation::ApplyDocument { .. } => vec![ConfigPath::root()],
+        Mutation::ApplyDocument { .. } | Mutation::ApplyText { .. } => vec![ConfigPath::root()],
     }
 }
 
@@ -3368,6 +4476,11 @@ fn build_edits(
                 });
             }
             edits
+        }
+        Mutation::ApplyText { .. } => {
+            return Err(ConfigError::invalid_argument(
+                "ApplyText 不通过 build_edits 构造编辑",
+            ));
         }
         Mutation::ApplyDocument { value } => {
             let value = match format {
@@ -3485,10 +4598,6 @@ fn diff_paths(diff: &ValueDiff) -> Vec<ConfigPath> {
         .collect()
 }
 
-fn changed_paths_from_diff(diff: &ValueDiff) -> Vec<String> {
-    diff.changed_paths()
-}
-
 fn is_denied(error: &ConfigError) -> bool {
     matches!(
         error.code,
@@ -3588,7 +4697,7 @@ fn redact_value(
     if path.is_root() {
         return redact_node_at(schema, &schema.root, &ConfigPath::root(), value);
     }
-    match schema.node_at_path(path) {
+    match schema_node_for(schema, path) {
         Some(node) => redact_node_at(schema, node, path, value),
         None => {
             if node_contains_secret_at(schema, path) {
@@ -3600,8 +4709,22 @@ fn redact_value(
     }
 }
 
+/// Schema 路径查找：先按段解析；失败时对含 `.` 的扁平键（Properties）回退为字面量键。
+fn schema_node_for<'a>(
+    schema: &'a ConfigSchema,
+    path: &ConfigPath,
+) -> Option<&'a crate::schema::SchemaNode> {
+    if let Some(node) = schema.node_at_path(path) {
+        return Some(node);
+    }
+    if path.segments().len() > 1 {
+        return schema.node_at_path(&ConfigPath::literal(path.raw()));
+    }
+    None
+}
+
 fn node_contains_secret_at(schema: &ConfigSchema, path: &ConfigPath) -> bool {
-    let Some(node) = schema.node_at_path(path) else {
+    let Some(node) = schema_node_for(schema, path) else {
         return false;
     };
     fn contains(node: &crate::schema::SchemaNode) -> bool {
@@ -3759,6 +4882,7 @@ fn external_event(
     revision: u64,
     valid: bool,
     error: Option<&ConfigError>,
+    changed_paths: &[String],
 ) -> ConfigEvent {
     let mut event = ConfigEvent::new(
         ConfigEventKind::ExternalChanged,
@@ -3766,6 +4890,7 @@ fn external_event(
         "watcher",
     );
     event.revision = Some(revision);
+    event.changed_paths = changed_paths.to_vec();
     event.valid = Some(valid);
     event.error = error.cloned();
     event
