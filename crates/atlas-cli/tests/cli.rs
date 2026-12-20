@@ -6366,3 +6366,81 @@ fn upgrade_check_backup_plan_and_rollback() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&backup_dir);
 }
+
+#[test]
+fn run_health_and_readiness_probes() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dir = temp_dir("p27-health");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "probe_plugin",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &wat::parse_str(
+            "(module (memory (export \"memory\") 1) (func (export \"atlas_on_event\") (param i64 i64) (result i32) i32.const 0))",
+        )
+        .unwrap(),
+    );
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nhealth_enabled: true\nhealth_bind: 127.0.0.1:{port}\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+
+    let addr = format!("127.0.0.1:{port}");
+    // 存活探针：进程存活即可 200。
+    let (status, body) = debug_http_request(&addr, "GET", "/healthz", None);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"status\":\"ok\""), "{body}");
+    // 就绪探针：主循环已启动 → 200，并带服务端/插件状态。
+    let (status, body) = debug_http_request(&addr, "GET", "/readyz", None);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"status\":\"ready\""), "{body}");
+    assert!(body.contains("\"server_running\":true"), "{body}");
+    assert!(body.contains("\"plugins_loaded\":1"), "{body}");
+    // 只读：POST → 405；未知路径 → 404。
+    let (status, _) = debug_http_request(&addr, "POST", "/healthz", None);
+    assert_eq!(status, 405);
+    let (status, _) = debug_http_request(&addr, "GET", "/nope", None);
+    assert_eq!(status, 404);
+
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "[MCDR] 健康探针：http://127.0.0.1:{port}/healthz（就绪：/readyz；仅回环）"
+        )),
+        "stdout={stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

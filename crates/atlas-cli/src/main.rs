@@ -42,6 +42,7 @@
 
 mod audit;
 mod debug_http;
+mod health;
 mod link;
 mod log_report;
 mod metrics;
@@ -525,6 +526,26 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             return 1;
         }
     };
+    // 健康与就绪探针（FR-OPS-07）：默认关闭；显式配置；独立端口；仅回环；无鉴权（本地编排探针）。
+    let health_state = Arc::new(Mutex::new(health::HealthState {
+        started_at_unix: unix_now(),
+        ..health::HealthState::default()
+    }));
+    let (health_state, _health_handle) =
+        match health::start_from_config(&controller.runtime().config, Arc::clone(&health_state)) {
+            Ok(Some(handle)) => {
+                println!(
+                    "[MCDR] 健康探针：http://{}/healthz（就绪：/readyz；仅回环）",
+                    handle.addr()
+                );
+                (Some(health_state), Some(handle))
+            }
+            Ok(None) => (None, None),
+            Err(error) => {
+                eprintln!("atlas-cli run: {error}");
+                return 1;
+            }
+        };
     let mut audit_log = audit::AuditLog::open(
         &controller.runtime().layout.workdir().to_path_buf(),
         &controller.runtime().config,
@@ -610,6 +631,16 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                 guard.failures = failures;
                 guard.version = ATLAS_VERSION.to_owned();
                 guard.last_tick_ms = now;
+            }
+        }
+        if let Some(shared) = &health_state {
+            let (loaded, installed) = plugin_observer.with_host(|host| host.counts());
+            if let Ok(mut guard) = shared.lock() {
+                guard.ready = true;
+                guard.server_running = controller.is_running();
+                guard.server_pid = controller.server_pid();
+                guard.plugins_loaded = loaded;
+                guard.plugins_installed = installed;
             }
         }
         let mut messages = controller.tick(gate.as_mut(), now);
@@ -1101,6 +1132,12 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             }
         }
         if controller.should_exit() {
+            if let Some(shared) = &health_state {
+                if let Ok(mut guard) = shared.lock() {
+                    guard.ready = false;
+                    guard.shutdown = true;
+                }
+            }
             break;
         }
         thread::sleep(Duration::from_millis(5));

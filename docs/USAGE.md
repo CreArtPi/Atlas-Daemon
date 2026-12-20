@@ -161,6 +161,8 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `metrics_enabled` | `false` | 是否启用 Prometheus 指标导出（FR-OPS-06；默认关闭；显式开启） |
 | `metrics_bind` | `127.0.0.1:18766` | 指标端点监听地址（推荐回环；绑定非回环地址时必须配置 token） |
 | `metrics_token` | 空 | 指标端点 Bearer token（配置后所有请求需 `Authorization: Bearer` 或 `X-Atlas-Token`；也支持 `metrics_token_file`） |
+| `health_enabled` | `false` | 是否启用健康/就绪探针（FR-OPS-07；默认关闭；供容器编排使用） |
+| `health_bind` | `127.0.0.1:18767` | 探针监听地址；**必须是回环地址**（独立端口，与调试口/指标分开） |
 | `audit_retention_days` | `30` | 审计日志保留期（天；0=不清理；启动时清理过期轮转片段并写锚点） |
 | `audit_max_file_bytes` | `8388608` | 单个审计活动文件上限（字节；0=不轮转；写前超限轮转为 `logs/audit-<首ts>-<末ts>.log`） |
 | `schema_version` | `1` | 配置 schema 版本（顶层键；`config.yml` 与 `.atlas/node.yml`；缺失=0 旧配置；加载时自动迁移并备份；高于当前版本拒绝） |
@@ -696,7 +698,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 354 个）
+# 工作区测试（当前 357 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1025,3 +1027,14 @@ cargo test -p atlas-cli --test cli
 - **模块侧 → 节点侧串联**：模块按自己的 trace ID（或下行 `event_id`）下发 `event.bridge@v1`；节点日志与 `logs/audit.log` 中记录同一 `trace_id`，可用 `atlas-cli audit export --format csv`/`tail` 与节点日志对应排查；`node.result@v1` 仍按 `related_event_id` 回关联。
 - 边界：`trace_id` 仅用于节点日志/审计；本地事件 `atlas.bridge_message` 的事件载荷仍为文本消息（插件暂不能通过 `event_field` 读取 trace；如需可在后续版本加入字段）；出站跨服事件（节点→模块）沿用 `event_id`/`related_event_id` 关联。
 - 测试：`audit.rs` 单元（新增 trace 往返/旧格式无 `trace_id` 哈希兼容/桥接日志行/`describe_inbound` 4 元组）；`link.rs` 单元 `normalize_trace_id_accepts_safe_ids_only`；既有 `audit` CLI e2e 同步更新 CSV 表头断言。
+
+### 11.31 P27 批次新增：健康与就绪探针（FR-OPS-07，默认关闭、仅回环、独立端口）
+
+- 配置：`health_enabled`（默认 false；显式开启）、`health_bind`（默认 `127.0.0.1:18767`；**必须回环**，非回环启动失败）；仅 `run` 启用；启动打印 `[MCDR] 健康探针：http://127.0.0.1:<port>/healthz（就绪：/readyz；仅回环）`。
+- 端口选择：独立端口（文档未规定同端口或独立端口；本实现选**独立端口**，默认 18767，避免与调试口 18765、指标 18766 混用，便于编排只暴露探针端口）。
+- 端点（只读、无鉴权——仅回环本地探针；无 CORS/HTML/写操作；`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`）：
+  - `GET /healthz`（存活）：进程存活即 `200 {"status":"ok","pid":<pid>,"uptime_seconds":<n>}`，不依赖服务端/插件状态；
+  - `GET /readyz`（就绪）：节点主循环已启动且未进入退出流程 → `200 {"status":"ready","server_running":<bool>,"server_pid":<pid|null>,"plugins_loaded":<n>,"plugins_installed":<n>}`；启动前/进入退出流程（`controller.should_exit()`）→ `503 {"status":"not_ready","ready":false,"shutdown":<bool>}`；
+  - 其他路径 `404`；非 `GET` `405`；请求头 >8 KiB `431`。
+- 就绪语义：就绪 = 节点主循环可服务（配置已加载、插件宿主已启动）；**不要求被托管服务端运行**（服务端状态在响应 `server_running` 字段中给出，编排侧可按需判定）；退出流程开始后立即 `503`，存活探测仍 `200`（进程尚在收尾）。
+- 测试：`health.rs` 单元（2：配置默认值/回环校验、存活/就绪/退出/405/404）；CLI e2e `run_health_and_readiness_probes`（run 启动后验证 `/healthz` 200、`/readyz` 200 且含 server_running/plugins_loaded、POST 405、未知 404、启动日志）。
