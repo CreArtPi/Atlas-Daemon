@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P29 批次 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P30 批次 + 开发者模式 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **361 通过 / 0 失败**（core 90、link 67、plugin 104、plugin-sdk 2、cli 98 = 38 单元 + 60 集成）。
+- 测试：`cargo test --workspace` → **365 通过 / 0 失败**（core 90、link 67、plugin 104、plugin-sdk 2、cli 102 = 40 单元 + 62 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P30 开发者模式**：`developer_mode`（默认 false；`config.yml` / `--developer-mode` / `ATLAS_DEVELOPER_MODE=1`）；关闭时隐藏并禁用 `debug_http_*` 调试口、`plugin pack|sign|validate`、`migrate scan|precheck`（usage 不列出、调用退出 2；调试口配置后 `run` 退出 1）；运维/安全命令保留；`init` 默认配置含 `developer_mode: false`；测试 `developer.rs` 单元（2）、CLI e2e（2）；既有开发工具测试与 walkthrough 加 `--developer-mode`；`upgrade plan` 验证步骤改用 `upgrade check`。
 - **P29 迁移预检修复（`migrate`）**：`atlas.now_ms`（P0 时钟导入）此前漏登记于 `KNOWN_HOST_IMPORTS`（54 项），会被 `migrate scan` 误报 `未映射 API`（high）并连带 `upgrade check` block；现补入为 55 项；新增 `scan_recognizes_now_ms_as_known_host_import` 回归测试；同步 README/USAGE 的已知导入数与测试计数。
 - **P28 原生插件 API 版本化（FR-EVO-05）**（USAGE §5.2 / §11.32、PLUGIN_DEV §13）：`PLUGIN_API_*`/`PLUGIN_API_VERSION="1.0"`、SDK `ATLAS_PLUGIN_API_VERSION`；manifest `api_version`（缺失=1.0）；兼容校验（同主版本且 minor ≤ 宿主；否则加载失败；`migrate scan` 报 high）；弃用登记 `DEPRECATED_HOST_IMPORTS`（`register_command`/`set_command_args`，1.0 弃用/2.0 移除）与加载时 warn 告警；模板/示例 manifest 加 `api_version`；测试 `p28_features.rs`（2）、`migrate` 单元（1）；`wasm_command_args_registration` 过滤弃用日志。
 - **P27 健康与就绪探针（FR-OPS-07）**（USAGE §3.1 / §11.31）：`health_enabled`（默认 false）、`health_bind`（默认 `127.0.0.1:18767`，仅回环，独立端口）；`GET /healthz`（存活 200）与 `GET /readyz`（就绪 200/503，含 server_running/server_pid/plugins；退出流程 503）；无鉴权、无 CORS/HTML/写操作；主循环刷新；测试 `health.rs` 单元（2）、CLI e2e `run_health_and_readiness_probes`。
@@ -63,7 +64,7 @@ docs/    FEATURE_GUIDE.md（全部功能使用指南）、USAGE.md（使用/ABI/
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 361 通过
+cargo test --workspace                      # 当前 365 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -105,7 +106,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 361，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 365，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -174,6 +175,11 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P30 开发者模式易错点：
+  - 默认关闭；`--developer-mode` 是全局参数，`main` 先移除再分发（避免破坏子命令位置参数），可放任意位置；`ATLAS_DEVELOPER_MODE=1|true|yes|on` 为环境变量；`config.yml developer_mode: true` 对 `run`/`cmd`/`migrate scan --dir`/`plugin ...`（读取 `--dir` 或 cwd 配置）生效。
+  - 关闭时：`plugin pack|sign|validate`、`migrate scan|precheck` 退出 2；`run` 若 `debug_http_enabled: true` 直接退出 1；`usage` 不列出这些入口；`upgrade check` 内部扫描与 `migrate config`/`audit`/`storage`/`upgrade`/`metrics`/`health`/`cmd` 不受影响。
+  - 新增开发专用命令/配置时同步 `developer.rs`、`usage(developer)`、测试与文档；不要误把 `migrate config`、`upgrade`、`audit` 等运维功能纳入隐藏范围。
+  - 测试/示例调用开发工具需加 `--developer-mode`（如 `atlas-cli --developer-mode plugin pack ...`）；`walkthrough.py` 已同步。
 - P29 迁移扫描易错点：
   - `migrate scan` 的 `KNOWN_HOST_IMPORTS` 必须与 `wasm.rs` 的 `atlas.*` 导入集合保持一致（当前 55 项，含 `now_ms`）；新增 ABI 时同步该表，否则会被误报为未映射（high），并连带 `upgrade check` 判为阻塞。
   - `now_ms` 是 P0 起的无权限时钟导入；回归测试 `scan_recognizes_now_ms_as_known_host_import` 直接断言无「未映射 API」发现。
@@ -311,18 +317,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（361）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（365）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 361 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 365 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
 ## 10. 最近一次大改（P28/P27/P26/P25/P24/P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+
+**P30 开发者模式（本轮）**：`developer_mode` 默认关闭；隐藏/禁用调试口、`plugin pack|sign|validate`、`migrate scan|precheck`；usage 隐藏、调用拒绝、调试口拒绝启动；运维/安全命令保留；测试 +4（cli 102 = 40 单元 + 62 集成；合计 365）；文档更新 README/USAGE §11.33/FEATURE_GUIDE/PLUGIN_DEV/HANDOFF。
 
 **P29 迁移预检修复与稳定性（本轮）**：`now_ms` 纳入已知 host 导入表（54→55），修复导入时钟的插件被误报 high/阻塞升级；新增 `migrate` 回归测试（cli 98 = 38 单元 + 60 集成；合计 361）；`signature` 回环 HTTP 刷新重试与命中次数断言稳定化。
 
@@ -610,3 +618,12 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `signature` 测试：`fetch_for_test` 重试直到 `Fetched`（容忍回环 HTTP 瞬时失败触发 `StaleFallback`）；命中次数断言改为相对增量，消除偶发失败。
 - 测试：当前 361（core 90、link 67、plugin 104、sdk 2、cli 98 = 38 单元 + 60 集成）。
 - 文档：README/USAGE §11.24/HANDOFF 的已知导入数与测试计数同步。
+
+---
+
+## 附：P30 批次变更（2026-12-20 追加）
+
+- 开发者模式：`config.yml` `developer_mode`（默认 false）；`--developer-mode`（全局参数）/`ATLAS_DEVELOPER_MODE=1` 覆盖；`init` 默认配置含 `developer_mode: false`。
+- 关闭时隐藏并禁用：`debug_http_*` 调试口（配置即启动失败）、`plugin pack|sign|validate`、`migrate scan|precheck`；`usage` 不列出、调用退出 2；保留 `init/run/cmd`、游戏内/控制台 `plugin` 命令、`storage`、`migrate config`、`audit`、`upgrade`、`metrics`、`health`。
+- 测试：当前 365（core 90、link 67、plugin 104、sdk 2、cli 102 = 40 单元 + 62 集成）；新增 `developer.rs` 单元（2）、CLI e2e `developer_mode_hides_and_gates_dev_tools`、`developer_mode_gates_debug_http_interface`；既有开发工具测试与 walkthrough 加 `--developer-mode`；`upgrade plan` 验证步骤改为 `upgrade check`。
+- 文档：README、USAGE §3.1/§11.25/§11.33、FEATURE_GUIDE、PLUGIN_DEV、HANDOFF；`examples/minimal-node/README.md` 同步。

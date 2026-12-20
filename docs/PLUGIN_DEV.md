@@ -46,7 +46,9 @@
    atlas-cli run --dir D:\mc-atlas
    # 4) 控制台执行你的完整触发词（如 !!hello / @foo / @@bar；!!help 查看全部）；!!atlas plugin info <id> 查看状态
    ```
-5. 发布时用 `atlas-cli plugin validate` 校验、`plugin pack` 打成单文件 `.atlas`、`plugin sign` 签名；运行/校验策略默认 `warn`（未签名告警但仍加载），可切 `enforce`。
+5. 发布时用 `atlas-cli --developer-mode plugin validate` 校验、`plugin pack` 打成单文件 `.atlas`、`plugin sign` 签名；运行/校验策略默认 `warn`（未签名告警但仍加载），可切 `enforce`。
+
+> **开发者模式（P30）**：`plugin pack`/`plugin sign`/`plugin validate` 与 `migrate scan` 默认隐藏（仅对开发有效），需加全局参数 `--developer-mode`、环境变量 `ATLAS_DEVELOPER_MODE=1` 或 `config.yml developer_mode: true`；`run` 的调试口（`debug_http_*`）同样需开发者模式。普通插件运行/加载不受影响。
 
 ---
 
@@ -86,7 +88,7 @@
 | 库插件热加载（仅 RPC） | ✅（P13） | 仅需 `atlas_on_load` + `atlas_on_rpc`；`reload_changed`/`reload` 后重新导出 |
 | 查询权限等级 | ✅ | `permission_level`（需 `permission.read`） |
 | 结构化事件字段 | ✅ | `event_field`（事件回调内） |
-| 插件签名 / 校验 / 打包 | ✅（原型） | `atlas-cli plugin pack/sign/validate` |
+| 插件签名 / 校验 / 打包 | ✅（原型） | `atlas-cli --developer-mode plugin pack/sign/validate` |
 | 任意文件/网络/进程访问、WASI | ❌ | 沙箱不提供；仅沙箱文件（`data/<id>/files/`）与允许列表内明文 HTTP（`http_request`），无 WASI/进程/环境变量 |
 | 跨服消息桥接事件 `atlas.bridge_message` | ✅ | 模块 `event.bridge@v1` → 本地事件；插件订阅 `atlas.bridge_message` / `atlas.*`；CLI 打印 `[event] atlas.bridge_message | <message>` |
 | 通用自定义事件注册/派发（FR-EVT-05） | ✅（P3） | `register_event` / `emit_event`（`event.listen`）；`EventBus::register_fallback` 兜底转发 |
@@ -201,7 +203,7 @@ Copy-Item D:\plugins-dev\hello-demo\manifest.yml D:\mc-atlas\plugins\hello_demo\
 先离线校验（可选但推荐）：
 
 ```powershell
-atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo
 ```
 
 ### 2.7 运行与验证
@@ -244,11 +246,11 @@ atlas-cli run --dir D:\mc-atlas
 
 ```powershell
 # 打包为单文件 .atlas（默认输出 <源目录>.atlas）
-atlas-cli plugin pack D:\mc-atlas\plugins\hello_demo --output D:\mc-atlas\plugins\hello_demo.atlas
+atlas-cli --developer-mode plugin pack D:\mc-atlas\plugins\hello_demo --output D:\mc-atlas\plugins\hello_demo.atlas
 # 签名（密钥格式同节点 key 文件：atlas-node-key-v1 + 64 位十六进制种子）
-atlas-cli plugin sign D:\mc-atlas\plugins\hello_demo --key D:\mc-atlas\.atlas\keys\node.key --output D:\mc-atlas\plugins\hello_demo.signed.atlas --expires-at 0
+atlas-cli --developer-mode plugin sign D:\mc-atlas\plugins\hello_demo --key D:\mc-atlas\.atlas\keys\node.key --output D:\mc-atlas\plugins\hello_demo.signed.atlas --expires-at 0
 # 校验
-atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.signed.atlas --trust D:\mc-atlas\trust.txt --policy enforce
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo.signed.atlas --trust D:\mc-atlas\trust.txt --policy enforce
 ```
 
 详见 §10。
@@ -920,9 +922,9 @@ let reply = format!("{}：你好，{target}", command.name);
 ### 10.2 打包与校验
 
 ```powershell
-atlas-cli plugin validate <路径>... [--trust FILE] [--policy off|warn|enforce]
-atlas-cli plugin pack <source-dir> [--output FILE]
-atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]
+atlas-cli --developer-mode plugin validate <路径>... [--trust FILE] [--policy off|warn|enforce]
+atlas-cli --developer-mode plugin pack <source-dir> [--output FILE]
+atlas-cli --developer-mode plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]
 ```
 
 - `pack` 把开发目录（`manifest.yml` + `entry` 指定的入口等包内文件）打成单文件 `.atlas`；默认输出 `<源目录>.atlas`。包格式标识：`ATLASP01`（未签名）/ `ATLASP02`（已签名）。
@@ -948,9 +950,9 @@ revoked <64位hex被吊销公钥>
 ```powershell
 atlas-cli run --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\trust.txt
 atlas-cli cmd --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\trust.txt "!!atlas plugin reloadall"
-atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atlas\trust.txt --policy enforce
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust D:\mc-atlas\trust.txt --policy enforce
 # URL 来源与缓存目录（validate 默认不写缓存，可显式指定）
-atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://example.invalid/trust.txt --revocation https://example.invalid/revocation.txt --cache-dir .atlas\cache --policy enforce
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://example.invalid/trust.txt --revocation https://example.invalid/revocation.txt --cache-dir .atlas\cache --policy enforce
 ```
 
 - `warn` 告警形如 `[MCDR] 警告：插件 `demo` 未签名（策略 warn，仍加载）`；`plugin info` 显示 `签名：未签名` 或 `签名：Ed25519 公钥 ...（签发时间/过期）`。
@@ -959,7 +961,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 
 1. `manifest.yml`：`id`/`version` 规范、权限最小化（只声明用到的）、`config:` 提供合理默认值；
 2. 构建产物复制为 `manifest.entry` 指定文件名（通常 `plugin.wasm`）；
-3. `atlas-cli plugin validate` 通过；
+3. `atlas-cli --developer-mode plugin validate` 通过；
 4. 在测试节点 `run` 验证：加载日志、事件、命令（控制台 + 游戏内玩家权限）、配置读写、`plugin info`、卸载重载；
 5. `plugin pack` → `.atlas`；用发布密钥 `plugin sign` → `*.signed.atlas`；离线 `validate --trust ... --policy enforce`；
 6. 把 `.signed.atlas` 与信任根公钥交付给运维。
@@ -978,8 +980,8 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 | 看日志 | `[plugin:<id>] <msg>`、`[plugin:<id>:warn]`/`:error`（控制台）；`logs/MCDR.log` 中 `[plugin:<id>] ...`（本地运行日志） |
 | 看事件 | `run` 控制台 `[event] <name> | <payload>`（内置事件都会打印） |
 | 重载 | `!!atlas plugin reload <id>`、`reload plugin`（有变化者）、`reloadall` |
-| 离线校验 | `atlas-cli plugin validate <路径>` |
-| 无服务端自测 | `atlas-cli plugin validate` + 宿主 harness（`spike/rust-plugin` 的 `atlas-rust-plugin-harness`）或临时 `run` |
+| 离线校验 | `atlas-cli --developer-mode plugin validate <路径>` |
+| 无服务端自测 | `atlas-cli --developer-mode plugin validate` + 宿主 harness（`spike/rust-plugin` 的 `atlas-rust-plugin-harness`）或临时 `run` |
 
 ### 11.2 常见问题
 
@@ -1016,7 +1018,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 
 - SDK 纯逻辑：`cargo test -p atlas-plugin-sdk`（宿主机可跑，不依赖 wasm）。
 - ABI/宿主编排：`cargo test -p atlas-plugin`（WAT 插件测试，含事件/命令/配置/权限/订阅/参数规格/trap/配额）；`cargo test -p atlas-core`（事件/命令/权限/控制循环）。
-- 自己的插件：① 在 `run` 中手工验证；② 用 `atlas-cli plugin validate` 校验 manifest/包；③ 参考 `spike/rust-plugin` harness 做无服务端测试；④ 参考 `examples/minimal-node/walkthrough.py` 做端到端自动走查（`run` + 假服务端 + 断言）。
+- 自己的插件：① 在 `run` 中手工验证；② 用 `atlas-cli --developer-mode plugin validate` 校验 manifest/包；③ 参考 `spike/rust-plugin` harness 做无服务端测试；④ 参考 `examples/minimal-node/walkthrough.py` 做端到端自动走查（`run` + 假服务端 + 断言）。
 - 测试多插件交互时注意依赖顺序与 `reloadall` 行为。
 
 ---
@@ -1055,11 +1057,12 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
 - **健康/就绪探针（FR-OPS-07）**：`run` 可选启用独立回环端口 `GET /healthz`（存活）与 `/readyz`（就绪，含服务端/插件状态）；默认关闭；无鉴权、无写操作。
 - **链路追踪（FR-OPS-08）**：模块下发 `event.bridge@v1` 可带 `trace_id`；节点在 `logs/MCDR.log`（`[bridge] ... (trace_id=...)`）与审计 `trace_id` 中记录同一 ID；本地插件收到的 `atlas.bridge_message` 事件载荷仍为消息文本（暂不含 trace）。
+- **开发者模式（P30）**：`plugin pack/sign/validate`、`migrate scan` 与 `debug_http_*` 默认隐藏，需 `--developer-mode`/`ATLAS_DEVELOPER_MODE=1`/`config.yml developer_mode: true`；生产环境保持关闭。
 - **原生插件 API 版本化（FR-EVO-05）**：API 版本 `1.0`（`PLUGIN_API_MAJOR=1`/`PLUGIN_API_MINOR=0`；SDK `ATLAS_PLUGIN_API_VERSION`）；manifest `api_version: "1.0"`（缺失按 1.0）；兼容承诺：主版本 1 内只做向后兼容增量，宿主接受 minor ≤ 宿主 minor；主版本不同/minor 更高拒绝加载；`migrate scan` 报 high。弃用流程：`atlas.register_command`/`atlas.set_command_args` 自 1.0 弃用、计划 2.0 移除，仍可加载但记录 warn 弃用告警；新代码请用 `register_command_with_prefix`/`set_command_args_with_prefix`。
 - **升级路径（FR-EVO-01）**：`atlas-cli upgrade check|plan|backup|rollback` 提供升级前自检（配置 schema/插件兼容性/协议版本）、可脚本化流程与失败回滚；不自动升级进程；发布新版本插件前可先用 `upgrade check` 与 `migrate scan` 验证兼容性。
 - **审计日志（FR-SEC-01）**：节点在 `logs/audit.log` 记录控制台命令与模块下发远程动作（JSONL + SHA-256 哈希链；`atlas-cli audit verify|export|tail`）；插件权限违规/失败当前记入失败记录与指标，尚未写入审计。
 - **指标导出（FR-OPS-06）**：`run` 可选启用 Prometheus `GET /metrics`（`metrics_enabled`/`metrics_bind`/`metrics_token`），包含插件回调耗时、trap/重建/失败计数；与日志上报独立；默认关闭。
-- **迁移预检（FR-EVO-03）**：`atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` 静态扫描插件目录（不加载插件/不启动服务端），报告未映射 host API、缺失依赖、旧 ABI、未签名与 Python 插件风险等级；发布前可作检查清单补充（不替代测试节点验证）。
+- **迁移预检（FR-EVO-03）**：`atlas-cli --developer-mode migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` 静态扫描插件目录（不加载插件/不启动服务端），报告未映射 host API、缺失依赖、旧 ABI、未签名与 Python 插件风险等级；发布前可作检查清单补充（不替代测试节点验证）。
 - **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
 
 ---
@@ -1132,7 +1135,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 | `crates/atlas-plugin/src/lib.rs` | `.atlas` 打包/解包/校验入口 |
 | `crates/atlas-core/src/event.rs` | 内置事件列表、载荷类型、事件总线 |
 | `crates/atlas-core/src/permission.rs` | `permission.yml` 等级与 `PermissionResolver` |
-| `crates/atlas-cli/src/main.rs` | `run`/`cmd` 与 `!!atlas plugin ...`、`atlas-cli plugin pack/sign/validate` |
+| `crates/atlas-cli/src/main.rs` | `run`/`cmd` 与 `!!atlas plugin ...`、`atlas-cli --developer-mode plugin pack/sign/validate` |
 | `crates/atlas-plugin/tests/fixtures/prefix_commands.wat` | 前缀插件命令夹具（`!!pb`/`!!here`/`@foo`/`@@bar` + 保留命名空间尝试）；被 `atlas-plugin` 与 `atlas-cli` 集成测试共用 |
 | `crates/atlas-plugin/tests/fixtures/{p0_ops,gate_deny,event_cancel,event_observer}.wat` | P0 能力夹具：时钟/配置 JSON/server_write/permission_set/定时任务/动态补全、gate 拒绝、事件取消与观察者；被 `p0_features.rs` 与 `atlas-cli` 测试共用 |
 | `crates/atlas-plugin/tests/p0_features.rs` | P0 ABI 集成测试（5 个）：时钟/JSON/定时/写入/动态补全、缺权限拒绝、事件取消、gate 裁决、失败持久化 |

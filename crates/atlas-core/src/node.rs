@@ -33,6 +33,8 @@ use crate::process::{ProcessConfig, ProcessSession};
 pub const DEFAULT_CONFIG_YAML: &str = r#"# Atlas 节点默认配置（兼容 MCDR config.yml 结构与键名）
 # 配置 schema 版本（FR-EVO-02；缺失视为 0，加载时按版本迁移并备份原文件）
 schema_version: 1
+# 开发者模式（P30）：true 时启用调试口（debug_http_*）与插件开发/迁移预检工具；默认 false。
+developer_mode: false
 handler: vanilla
 server_start_command: ""
 server_stop_command: stop

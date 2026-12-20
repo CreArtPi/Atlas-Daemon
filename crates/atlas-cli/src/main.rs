@@ -42,6 +42,7 @@
 
 mod audit;
 mod debug_http;
+mod developer;
 mod health;
 mod link;
 mod log_report;
@@ -82,10 +83,15 @@ use crate::log_report::{LogDraft, LogReportOptions};
 use crate::node_log::{NodeLogOptions, NodeLogWriter};
 use crate::player_observe::{find_by_name, find_by_uuid, read_usercache};
 
-fn usage() -> ! {
-    eprintln!(
-        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  atlas-cli migrate config [--dir PATH] [--dry-run]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli upgrade check|plan|backup|rollback [--dir PATH] [--output DIR] [--backup DIR] [--with-plugins] [--target-protocol MAJOR.MINOR] [--strict]\n  atlas-cli --version"
+fn usage(developer: bool) -> ! {
+    let mut text = String::from(
+        "usage:\n  atlas-cli init [--dir PATH]\n  atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]\n  atlas-cli cmd [--dir PATH] [--as-player NAME] [--signature-policy off|warn|enforce] [--trust FILE] <command...>\n  atlas-cli storage stats|prune [--dir PATH] [--data-orphans]\n  atlas-cli migrate config [--dir PATH] [--dry-run]\n  atlas-cli audit tail|verify|export [--dir PATH] [--n N] [--format jsonl|csv] [--output FILE] [--since UNIX] [--until UNIX]\n  atlas-cli upgrade check|plan|backup|rollback [--dir PATH] [--output DIR] [--backup DIR] [--with-plugins] [--target-protocol MAJOR.MINOR] [--strict]\n",
     );
+    if developer {
+        text.push_str("  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]\n  atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]\n  （开发者模式已启用；调试口通过 config.yml 的 debug_http_* 配置）\n");
+    }
+    text.push_str("  atlas-cli --version");
+    eprintln!("{text}");
     std::process::exit(2);
 }
 
@@ -188,7 +194,11 @@ fn parse_path_list(raw: &str) -> Vec<std::path::PathBuf> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 开发者模式（P30）：全局参数 `--developer-mode` 可出现在任意位置，解析后移除，避免影响子命令位置参数。
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let developer_flag = args.iter().any(|arg| arg == "--developer-mode");
+    args.retain(|arg| arg != "--developer-mode");
+    developer::set_cli_flag(developer_flag);
     let code = match args.first().map(String::as_str) {
         Some("--version") | Some("version") => {
             println!("atlas-cli {}", env!("CARGO_PKG_VERSION"));
@@ -202,7 +212,9 @@ fn main() {
         Some("migrate") => cmd_migrate(&args),
         Some("audit") => cmd_audit(&args),
         Some("upgrade") => cmd_upgrade(&args),
-        _ => usage(),
+        _ => usage(developer::is_enabled(
+            developer::read_config(&dir_arg(&args)).as_ref(),
+        )),
     };
     std::process::exit(code);
 }
@@ -479,6 +491,16 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
     let mut cached_player_uuids: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     let mut last_usercache_refresh: Option<std::time::Instant> = None;
+    // 开发者模式（P30）：调试口仅对开发有效；未启用开发者模式时拒绝启动（不静默忽略）。
+    let debug_requested =
+        crate::storage::config_bool(&controller.runtime().config, "debug_http_enabled", false)
+            .unwrap_or(false);
+    if debug_requested && !developer::is_enabled(Some(&controller.runtime().config)) {
+        eprintln!(
+            "atlas-cli run: debug_http_enabled 需要开发者模式（使用 --developer-mode、ATLAS_DEVELOPER_MODE=1 或 config.yml 的 developer_mode: true）"
+        );
+        return 1;
+    }
     // 调试口（FR-XS-14）：默认关闭；显式配置并鉴权后仅绑定回环地址。
     let debug_state = Arc::new(Mutex::new(debug_http::DebugState {
         started_at_unix: unix_now(),
@@ -1641,7 +1663,8 @@ fn cmd_builtin(args: &[String]) -> i32 {
     let mut iter = args.iter().skip(1);
     while let Some(token) = iter.next() {
         match token.as_str() {
-            "--dir" | "--as-player" | "--signature-policy" | "--trust" => {
+            "--dir" | "--as-player" | "--signature-policy" | "--trust" | "--revocation"
+            | "--trust-cache-ttl" => {
                 let _ = iter.next();
             }
             other => tokens.push(other.to_owned()),
@@ -1800,14 +1823,31 @@ fn cmd_builtin(args: &[String]) -> i32 {
 
 /// 插件包相关子命令：`plugin pack` / `plugin validate`。
 fn cmd_plugin(args: &[String]) -> i32 {
-    match args.get(1).map(String::as_str) {
+    let sub = args.get(1).map(String::as_str);
+    // 开发者模式（P30）：插件开发/发布工具（pack/sign/validate）默认隐藏并禁用。
+    let plugin_dev_config = developer::read_config(&dir_arg(args));
+    let plugin_dev_enabled = developer::is_enabled(plugin_dev_config.as_ref());
+    if matches!(sub, Some("pack" | "sign" | "validate")) {
+        let feature = format!("plugin {}", sub.unwrap_or(""));
+        if !developer::require_dev_only(&feature, plugin_dev_config.as_ref()) {
+            return 2;
+        }
+    }
+    match sub {
         Some("pack") => cmd_plugin_pack(args),
         Some("sign") => cmd_plugin_sign(args),
         Some("validate") => cmd_plugin_validate(args),
         _ => {
-            eprintln!(
-                "usage:\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]"
-            );
+            if plugin_dev_enabled {
+                eprintln!(
+                    "usage:\n  atlas-cli plugin pack <source-dir> [--output FILE]\n  atlas-cli plugin sign <source-dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]\n  atlas-cli plugin validate <path>... [--trust FILE] [--policy off|warn|enforce]"
+                );
+            } else {
+                eprintln!(
+                    "atlas-cli plugin: 可用子命令（pack/sign/validate）{}",
+                    developer::HINT
+                );
+            }
             2
         }
     }
@@ -2100,10 +2140,23 @@ fn cmd_migrate(args: &[String]) -> i32 {
     if sub == "config" {
         return cmd_migrate_config(args);
     }
+    if matches!(sub, "scan" | "precheck") {
+        // 开发者模式（P30）：迁移预检静态扫描默认隐藏并禁用；可用 config.yml developer_mode: true 或 CLI/环境变量开启。
+        let dev_config = developer::read_config(&dir_arg(args));
+        if !developer::require_dev_only(&format!("migrate {sub}"), dev_config.as_ref()) {
+            return 2;
+        }
+    }
     if !matches!(sub, "scan" | "precheck") {
-        eprintln!(
-            "atlas-cli migrate: 未知子命令 `{sub}`（用法：migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]）"
-        );
+        if developer::is_enabled(None) {
+            eprintln!(
+                "atlas-cli migrate: 未知子命令 `{sub}`（用法：migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]；migrate config [--dir PATH] [--dry-run]）"
+            );
+        } else {
+            eprintln!(
+                "atlas-cli migrate: 未知子命令 `{sub}`（用法：migrate config [--dir PATH] [--dry-run]）"
+            );
+        }
         return 2;
     }
     let workdir = std::path::PathBuf::from(dir_arg(args));

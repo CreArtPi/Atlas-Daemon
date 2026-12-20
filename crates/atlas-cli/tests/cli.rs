@@ -1001,7 +1001,7 @@ fn plugin_pack_and_validate_commands() {
 
     // 默认输出：`<source-dir>.atlas`。
     let out = Command::new(bin())
-        .args(["plugin", "pack"])
+        .args(["--developer-mode", "plugin", "pack"])
         .arg(&dev)
         .output()
         .unwrap();
@@ -1020,7 +1020,7 @@ fn plugin_pack_and_validate_commands() {
     // 显式 --output。
     let explicit = dir.join("out").join("demo.atlas");
     let out = Command::new(bin())
-        .args(["plugin", "pack"])
+        .args(["--developer-mode", "plugin", "pack"])
         .arg(&dev)
         .args(["--output"])
         .arg(&explicit)
@@ -1035,7 +1035,7 @@ fn plugin_pack_and_validate_commands() {
 
     // 校验 `.atlas` 包：打印 manifest 摘要。
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(&explicit)
         .output()
         .unwrap();
@@ -1050,7 +1050,7 @@ fn plugin_pack_and_validate_commands() {
 
     // 校验开发形态目录：与 `.atlas` 同一套校验。
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(&dev)
         .output()
         .unwrap();
@@ -1062,7 +1062,7 @@ fn plugin_pack_and_validate_commands() {
     let bad = dir.join("bad.atlas");
     fs::write(&bad, b"not an atlas package").unwrap();
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(&bad)
         .output()
         .unwrap();
@@ -1081,7 +1081,7 @@ fn plugin_pack_and_validate_commands() {
     .unwrap();
     fs::write(bad_dev.join("plugin.wasm"), b"x").unwrap();
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(&bad_dev)
         .output()
         .unwrap();
@@ -1094,12 +1094,12 @@ fn plugin_pack_and_validate_commands() {
 
     // 缺少参数：退出码 2。
     let out = Command::new(bin())
-        .args(["plugin", "pack"])
+        .args(["--developer-mode", "plugin", "pack"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -1606,7 +1606,7 @@ fn plugin_sign_validate_and_signature_policy() {
 
     // 签发：输出 public_key 与信任根条目；产物为 ATLASP02。
     let out = Command::new(bin())
-        .args(["plugin", "sign"])
+        .args(["--developer-mode", "plugin", "sign"])
         .arg(dir.join("plugins").join("demo"))
         .args(["--key"])
         .arg(&key_path)
@@ -1638,7 +1638,7 @@ fn plugin_sign_validate_and_signature_policy() {
 
     // validate：受信任 + enforce → 通过。
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(&signed_atlas)
         .args(["--trust"])
         .arg(&trust_path)
@@ -1655,7 +1655,7 @@ fn plugin_sign_validate_and_signature_policy() {
 
     // enforce 但不受信任 → 失败。
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(&signed_atlas)
         .args(["--policy", "enforce"])
         .output()
@@ -1669,7 +1669,7 @@ fn plugin_sign_validate_and_signature_policy() {
 
     // 未签名开发目录 + enforce → 失败（未签名）。
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(dir.join("plugins").join("demo"))
         .args(["--trust"])
         .arg(&trust_path)
@@ -1685,7 +1685,7 @@ fn plugin_sign_validate_and_signature_policy() {
 
     // 默认策略 warn：未签名目录通过但告警。
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(dir.join("plugins").join("demo"))
         .output()
         .unwrap();
@@ -1697,7 +1697,7 @@ fn plugin_sign_validate_and_signature_policy() {
 
     // off：不校验、无告警。
     let out = Command::new(bin())
-        .args(["plugin", "validate"])
+        .args(["--developer-mode", "plugin", "validate"])
         .arg(&signed_atlas)
         .args(["--policy", "off"])
         .output()
@@ -5624,7 +5624,7 @@ fn migrate_scan_report_strict_and_output_file() {
 
     let report_path = dir.join("migration-report.txt");
     let scan = Command::new(bin())
-        .args(["migrate", "scan", "--dir"])
+        .args(["--developer-mode", "migrate", "scan", "--dir"])
         .arg(&dir)
         .arg("--output")
         .arg(&report_path)
@@ -5683,7 +5683,7 @@ fn migrate_scan_report_strict_and_output_file() {
 
     // --strict：存在 high → 退出 1。
     let strict = Command::new(bin())
-        .args(["migrate", "scan", "--dir"])
+        .args(["--developer-mode", "migrate", "scan", "--dir"])
         .arg(&dir)
         .args(["--strict"])
         .output()
@@ -5728,7 +5728,7 @@ fn run_debug_http_loopback_auth_and_status() {
     fs::write(
         dir.join("config.yml"),
         format!(
-            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\ndebug_http_enabled: true\ndebug_http_bind: 127.0.0.1:{port}\ndebug_http_token: test-token\n"
+            "handler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\ndeveloper_mode: true\ndebug_http_enabled: true\ndebug_http_bind: 127.0.0.1:{port}\ndebug_http_token: test-token\n"
         ),
     )
     .unwrap();
@@ -6442,5 +6442,235 @@ fn run_health_and_readiness_probes() {
         )),
         "stdout={stdout}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn developer_mode_hides_and_gates_dev_tools() {
+    let dir = temp_dir("p30-devmode-tools");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    write_dev_plugin_with_permissions(
+        &dir,
+        "devtool",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &wat::parse_str(
+            "(module (memory (export \"memory\") 1) (func (export \"atlas_on_event\") (param i64 i64) (result i32) i32.const 0))",
+        )
+        .unwrap(),
+    );
+    let dev_plugin = dir.join("plugins").join("devtool");
+    let packed = dir.join("devtool.atlas");
+
+    // 默认（未启用开发者模式）：开发工具隐藏且被拒绝（退出 2，统一提示）。
+    let pack_denied = Command::new(bin())
+        .args(["plugin", "pack"])
+        .arg(&dev_plugin)
+        .args(["--output"])
+        .arg(&packed)
+        .output()
+        .unwrap();
+    assert_eq!(pack_denied.status.code(), Some(2));
+    let pack_err = String::from_utf8_lossy(&pack_denied.stderr);
+    assert!(pack_err.contains("开发者模式"), "{pack_err}");
+    assert!(!packed.exists());
+
+    let validate_denied = Command::new(bin())
+        .args(["plugin", "validate"])
+        .arg(&dev_plugin)
+        .output()
+        .unwrap();
+    assert_eq!(validate_denied.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&validate_denied.stderr).contains("开发者模式"));
+
+    let scan_denied = Command::new(bin())
+        .args(["migrate", "scan", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(scan_denied.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&scan_denied.stderr).contains("开发者模式"));
+
+    // 运维/安全命令保持可用：migrate config（dry-run）与 audit tail。
+    let migrate_config = Command::new(bin())
+        .args(["migrate", "config", "--dir"])
+        .arg(&dir)
+        .args(["--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(migrate_config.status.code(), Some(0));
+    let audit_tail = Command::new(bin())
+        .args(["audit", "tail", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(audit_tail.status.code(), Some(0));
+
+    // usage：默认不列出开发者命令；--developer-mode 时列出。
+    let plain_usage = Command::new(bin()).output().unwrap();
+    assert_eq!(plain_usage.status.code(), Some(2));
+    let plain_text = String::from_utf8_lossy(&plain_usage.stderr);
+    assert!(!plain_text.contains("plugin pack"), "{plain_text}");
+    assert!(!plain_text.contains("migrate scan"), "{plain_text}");
+    assert!(plain_text.contains("migrate config"), "{plain_text}");
+    assert!(
+        plain_text.contains("upgrade check|plan|backup|rollback"),
+        "{plain_text}"
+    );
+    let dev_usage = Command::new(bin())
+        .arg("--developer-mode")
+        .output()
+        .unwrap();
+    assert_eq!(dev_usage.status.code(), Some(2));
+    let dev_text = String::from_utf8_lossy(&dev_usage.stderr);
+    assert!(dev_text.contains("plugin pack"), "{dev_text}");
+    assert!(dev_text.contains("migrate scan"), "{dev_text}");
+
+    // --developer-mode：pack / validate / migrate scan 可用。
+    let pack = Command::new(bin())
+        .args(["--developer-mode", "plugin", "pack"])
+        .arg(&dev_plugin)
+        .args(["--output"])
+        .arg(&packed)
+        .output()
+        .unwrap();
+    assert!(
+        pack.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    assert!(packed.is_file());
+    let validate = Command::new(bin())
+        .args(["--developer-mode", "plugin", "validate"])
+        .arg(&packed)
+        .output()
+        .unwrap();
+    assert!(
+        validate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&validate.stderr)
+    );
+    let validate_out = String::from_utf8_lossy(&validate.stdout);
+    assert!(validate_out.contains("valid"), "{validate_out}");
+    let scan = Command::new(bin())
+        .args(["--developer-mode", "migrate", "scan", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let scan_out = String::from_utf8_lossy(&scan.stdout);
+    assert!(scan_out.contains("devtool"), "{scan_out}");
+
+    // 环境变量 ATLAS_DEVELOPER_MODE=1 同样开启。
+    let env_validate = Command::new(bin())
+        .env("ATLAS_DEVELOPER_MODE", "1")
+        .args(["plugin", "validate"])
+        .arg(&packed)
+        .output()
+        .unwrap();
+    assert!(
+        env_validate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&env_validate.stderr)
+    );
+
+    // config.yml developer_mode: true 对 migrate scan --dir 生效（无需 CLI 参数）。
+    let config_path = dir.join("config.yml");
+    let config_text = fs::read_to_string(&config_path).unwrap();
+    let toggled = config_text.replace("developer_mode: false", "developer_mode: true");
+    assert_ne!(toggled, config_text, "默认配置应包含 developer_mode: false");
+    fs::write(&config_path, toggled).unwrap();
+    let scan_config = Command::new(bin())
+        .args(["migrate", "scan", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        scan_config.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan_config.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn developer_mode_gates_debug_http_interface() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dir = temp_dir("p30-devmode-debug");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let server_command = write_fake_server(&dir);
+    let config = format!(
+        "schema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\ndebug_http_enabled: true\ndebug_http_bind: 127.0.0.1:{port}\ndebug_http_token: dev-token\n"
+    );
+    fs::write(dir.join("config.yml"), &config).unwrap();
+
+    // 未启用开发者模式：debug_http_enabled 被拒绝，run 退出 1 且不启动调试口。
+    let denied = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        denied.status.code(),
+        Some(1),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&denied.stdout),
+        String::from_utf8_lossy(&denied.stderr)
+    );
+    let denied_err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        denied_err.contains("debug_http_enabled 需要开发者模式"),
+        "{denied_err}"
+    );
+    assert!(!String::from_utf8_lossy(&denied.stdout).contains("[MCDR] 调试口"));
+
+    // 配置 developer_mode: true 后：调试口正常启动并可访问。
+    fs::write(
+        dir.join("config.yml"),
+        format!("developer_mode: true\n{config}"),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    let addr = format!("127.0.0.1:{port}");
+    let (status, body) = debug_http_request(&addr, "GET", "/health", Some("dev-token"));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"status\":\"ok\""), "{body}");
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("[MCDR] 调试口："), "stdout={stdout}");
     let _ = fs::remove_dir_all(&dir);
 }

@@ -155,7 +155,8 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `cache_quota_mb` | `32` | `.atlas/cache/`（含 `repo/` 预留）总配额（MiB；0=禁用）；按 mtime 最旧优先清理 |
 | `cache_max_age_seconds` | `604800` | 缓存最大年龄（秒；默认 7 天；0=不按时间清理） |
 | `cache_cleanup_on_start` | `true` | `run`/`cmd` 启动时是否清理缓存（先年龄、后配额） |
-| `debug_http_enabled` | `false` | 是否启用节点调试口（FR-XS-14；默认关闭；开启需同时配置 token） |
+| `developer_mode` | `false` | 开发者模式（P30）：`true` 时启用调试口（`debug_http_*`）与插件开发/迁移预检工具（`plugin pack|sign|validate`、`migrate scan`）；CLI `--developer-mode`/环境变量 `ATLAS_DEVELOPER_MODE=1` 可覆盖 |
+| `debug_http_enabled` | `false` | 是否启用节点调试口（FR-XS-14；默认关闭；开启需同时配置 token；**P30 起需开发者模式**） |
 | `debug_http_bind` | `127.0.0.1:18765` | 调试口监听地址；**必须是回环地址**（`127.0.0.0/8` 或 `::1`），非回环启动失败 |
 | `debug_http_token` | 空 | 调试口 Bearer token（启用时必填，非空；也支持 `debug_http_token_file` 指向只读文件） |
 | `metrics_enabled` | `false` | 是否启用 Prometheus 指标导出（FR-OPS-06；默认关闭；显式开启） |
@@ -510,11 +511,11 @@ atlas::atlas_on_command!(|command| {
 ```powershell
 # 1) 开发形态：plugins\demo\manifest.yml + plugins\demo\plugin.wasm
 #    直接 run 即可加载（见 §2.3）；先校验：
-atlas-cli plugin validate D:\mc-atlas\plugins\demo
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\demo
 
 # 2) 打包为单文件 .atlas（默认输出 <源目录>.atlas）
-atlas-cli plugin pack D:\mc-atlas\plugins\demo --output D:\mc-atlas\plugins\demo.atlas
-atlas-cli plugin validate D:\mc-atlas\plugins\demo.atlas
+atlas-cli --developer-mode plugin pack D:\mc-atlas\plugins\demo --output D:\mc-atlas\plugins\demo.atlas
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\demo.atlas
 
 # 3) 使用：把 .atlas 放 plugins\ 后 run（或 run 中 !!atlas plugin reloadall）
 ```
@@ -528,7 +529,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\demo.atlas
 
 ```powershell
 # 密钥文件格式：atlas-node-key-v1 + 64 位十六进制种子（可复用 .atlas\keys\node.key 或独立密钥文件）
-atlas-cli plugin sign D:\mc-atlas\plugins\demo `
+atlas-cli --developer-mode plugin sign D:\mc-atlas\plugins\demo `
     --key D:\mc-atlas\.atlas\keys\node.key `
     --output D:\mc-atlas\plugins\demo.signed.atlas `
     --expires-at 0
@@ -556,7 +557,7 @@ atlas-cli run --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\t
 atlas-cli cmd --dir D:\mc-atlas --signature-policy enforce --trust https://example.invalid/trust.txt "!!atlas plugin reloadall"
 
 # 离线校验（可带 URL 与缓存目录）
-atlas-cli plugin validate D:\mc-atlas\plugins\demo.atlas --trust D:\mc-atlas\trust.txt --policy enforce
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\demo.atlas --trust D:\mc-atlas\trust.txt --policy enforce
 ```
 
 - `warn` 下的告警形如 `[MCDR] 警告：插件 `demo` 未签名（策略 warn，仍加载）`；`plugin info` 显示 `签名：未签名` 或 `签名：Ed25519 公钥 ...（签发时间/过期）`。
@@ -700,7 +701,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 361 个）
+# 工作区测试（当前 365 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -713,7 +714,7 @@ cargo test -p atlas-cli --test cli
 - S0 探针：`spike/proc-parse`（进程接管与解析基准）、`spike/wasm-host`（wasmtime 配额/trap/句柄成本，见其 `REPORT.md`）。
 - 示例 Rust 插件与宿主验证：`spike/rust-plugin`（含 `REPORT.md`）；CLI 端到端步骤见 §5.3 与 README。
 - 最小示例：`examples/minimal-node/`（手动步骤见其 `README.md`；自动走查 `python examples/minimal-node/walkthrough.py`，已在 Windows 实测 `WALKTHROUGH OK`）。
-- 手动联调提示：`atlas-cli cmd --dir ... --as-player Alice "!!atlas status"` 可快速验证权限；`plugin validate` 可在启动前发现 manifest/签名问题；`run` 中 `!!atlas plugin info <id>` 查看失败与命令；插件配置在 `config/<plugin_id>/config.yml`，可手工编辑后重载插件生效。
+- 手动联调提示：`atlas-cli cmd --dir ... --as-player Alice "!!atlas status"` 可快速验证权限；`atlas-cli --developer-mode plugin validate` 可在启动前发现 manifest/签名问题；`run` 中 `!!atlas plugin info <id>` 查看失败与命令；插件配置在 `config/<plugin_id>/config.yml`，可手工编辑后重载插件生效。
 
 ---
 
@@ -931,7 +932,7 @@ cargo test -p atlas-cli --test cli
 
 ### 11.24 P20 批次新增：迁移预检工具（FR-EVO-03，只读静态扫描）
 
-- 命令：`atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]`（`precheck` 为别名）；默认扫描 `<dir>/plugins`（`--plugins` 可覆盖）。
+- 命令：`atlas-cli --developer-mode migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]`（`precheck` 为别名；**P30 起默认隐藏，需开发者模式**：`--developer-mode`、`ATLAS_DEVELOPER_MODE=1` 或 `config.yml developer_mode: true`）；默认扫描 `<dir>/plugins`（`--plugins` 可覆盖）。
 - **不加载插件、不执行插件代码、不启动被托管服务端**；只读取 manifest、`.atlas` 载荷、WASM 导入表与 Python 源码。
 - 原生插件检查：缺失依赖/依赖版本不符（对照扫描到的插件 manifest）、WASM 导入中的未映射/未知 host API（`atlas.*` 对照 55 个已知导入（含 `now_ms`）；非 `atlas` 模块导入也报未映射）、旧 ABI（`register_command`/`set_command_args`）、未签名（按 `config.yml` 的 `signature_policy`，默认 `warn`）、`.disabled` 禁用态、manifest/载荷错误。
 - Python 插件检查：`.py` 单文件/目录插件/`.mcdr`/`.pyz`；识别 `mcdreforged`/`mcdr` 导入与常用 MCDR API（`event_listener`/`command`/`tell`/`RText`/`SimpleCommandBuilder` 等）并标记为未映射（Python 兼容运行时未实现，FR-HOST-02/FR-PLG-12）；`requirements.txt` 记依赖未验证；`PLUGIN_METADATA` 记不可映射。
@@ -948,6 +949,7 @@ cargo test -p atlas-cli --test cli
 
 ### 11.25 P21 批次新增：节点调试口（FR-XS-14，默认关闭、仅回环、需鉴权）
 
+- **P30 起需开发者模式**：`config.yml` 设 `developer_mode: true`，或 `run` 加 `--developer-mode`/`ATLAS_DEVELOPER_MODE=1`；未启用时若配置 `debug_http_enabled: true`，`run` 启动即报错退出 1（不静默忽略）。
 - 默认关闭；显式配置 `debug_http_enabled: true` 且提供 `debug_http_token`（或 `debug_http_token_file`）后，`run` 才启动；`debug_http_bind` 默认 `127.0.0.1:18765`，**只允许回环地址**（非回环在启动前报错退出）。仅 `run` 启用（`cmd` 一次性执行不启动）。
 - 鉴权：所有端点要求 `Authorization: Bearer <token>` 或 `X-Atlas-Token: <token>`；缺失/错误 → `401 {"error":"unauthorized"}`（带 `WWW-Authenticate: Bearer`）；token 比较为常量时间；启动日志不打印 token。
 - 只读端点（`GET`）：
@@ -1051,3 +1053,29 @@ cargo test -p atlas-cli --test cli
   - 旧插件（未声明 `api_version`）按 1.0 处理；`migrate scan` 对不兼容 API 版本输出 high 风险项；`upgrade check` 的插件兼容性随之生效。
 - 弃用流程：弃用项在文档与 `DEPRECATED_HOST_IMPORTS` 中登记（名称、弃用起始版本、计划移除主版本）；被弃用的导入**仍可加载并工作**，但插件加载时宿主记录 warn 级日志（如 `[plugin:<id>] 使用已弃用的宿主 ABI atlas.register_command（自 API 1.0 弃用，计划 API 2.0 移除；请迁移到新 ABI）`）；至少保留到下一个主版本再移除；当前弃用项：`atlas.register_command`、`atlas.set_command_args`（迁移到 `register_command_with_prefix`/`set_command_args_with_prefix`）。
 - 测试：`p28_features.rs`（2：manifest/常量/宿主兼容拒绝与接受；旧 ABI 弃用告警但可加载并执行）；`migrate.rs` 单元（1：不兼容 `api_version: "2.0"` 报 high）；既有 `wasm_command_args_registration` 过滤弃用告警日志后断言业务日志。
+
+### 11.33 P30 批次新增：开发者模式（默认关闭，隐藏仅对开发有效的功能）
+
+- 开关：`config.yml` 顶层 `developer_mode`（默认 `false`）；也可用 CLI 全局参数 `--developer-mode`（可放在任意位置，如 `atlas-cli --developer-mode plugin pack <dir>`）或环境变量 `ATLAS_DEVELOPER_MODE=1|true|yes|on` 覆盖开启。`init` 默认配置包含 `developer_mode: false`。
+- **关闭时（默认）隐藏并禁用**：
+  - `debug_http_*` 节点调试口：若配置 `debug_http_enabled: true`，`run` 启动即报错退出 1（提示需开发者模式），不监听调试端口；
+  - `plugin pack` / `plugin sign` / `plugin validate`：调用退出 2，提示 `仅在开发者模式下可用`；`usage` 与 `plugin` 子命令帮助不列出；
+  - `migrate scan` / `migrate precheck`：调用退出 2，提示 `仅在开发者模式下可用`；`usage` 不列出（`upgrade check` 内部仍复用同一静态扫描，不受影响）；
+  - `usage` 不列出上述入口；`--developer-mode` 时恢复列出。
+- **保留可用（无需开发者模式）**：`init`、`run`、`cmd`、`plugin` 游戏内/控制台命令（load/reload/enable/disable/...）、`storage stats|prune`、`migrate config`、`audit tail|verify|export`、`upgrade check|plan|backup|rollback`、`metrics`、`health`、插件正常加载/执行（开发形态目录插件、签名策略等加载行为不变）。
+- 生效范围：`--developer-mode`/环境变量对全部进程生效；`config.yml developer_mode: true` 对 `run`/`cmd`、`migrate scan --dir`、从工作目录运行的 `plugin ...` 生效（`plugin`/`migrate` 会读取 `--dir` 或当前目录的 `config.yml`）。`cmd` 不启动调试口，故仅 `run` 校验 `debug_http_enabled`。
+- 建议：生产环境保持 `developer_mode: false`；插件作者/调试节点在开发机开启，或临时用 `--developer-mode`/环境变量。
+- 测试：`developer.rs` 单元（2：来源组合与环境值真值表、配置读取）；CLI e2e `developer_mode_hides_and_gates_dev_tools`（默认拒绝/usage 隐藏/运维命令可用/flag/env/config 开启）、`developer_mode_gates_debug_http_interface`（未启用拒绝调试口；启用后调试口可用）；既有 `plugin pack|sign|validate`/`migrate scan` 测试加 `--developer-mode`；`walkthrough.py` 同步。
+
+### 11.33 P30 批次新增：开发者模式（默认关闭，隐藏仅对开发有效的功能）
+
+- 开关：`config.yml` 顶层 `developer_mode`（默认 `false`）；也可用 CLI 全局参数 `--developer-mode`（可放在任意位置，如 `atlas-cli --developer-mode plugin pack <dir>`）或环境变量 `ATLAS_DEVELOPER_MODE=1|true|yes|on` 覆盖开启。`init` 默认配置包含 `developer_mode: false`。
+- **关闭时（默认）隐藏并禁用**：
+  - `debug_http_*` 节点调试口：若配置 `debug_http_enabled: true`，`run` 启动即报错退出 1（提示需开发者模式），不监听调试端口；
+  - `plugin pack` / `plugin sign` / `plugin validate`：调用退出 2，提示 `仅在开发者模式下可用`；`usage` 与 `plugin` 子命令帮助不列出；
+  - `migrate scan` / `migrate precheck`：调用退出 2，提示 `仅在开发者模式下可用`；`usage` 不列出（`upgrade check` 内部仍复用同一静态扫描，不受影响）；
+  - `usage` 不列出上述入口；`--developer-mode` 时恢复列出。
+- **保留可用（无需开发者模式）**：`init`、`run`、`cmd`、`plugin` 游戏内/控制台命令（load/reload/enable/disable/...）、`storage stats|prune`、`migrate config`、`audit tail|verify|export`、`upgrade check|plan|backup|rollback`、`metrics`、`health`、插件正常加载/执行（开发形态目录插件、签名策略等加载行为不变）。
+- 生效范围：`--developer-mode`/环境变量对全部进程生效；`config.yml developer_mode: true` 对 `run`/`cmd`、`migrate scan --dir`、从工作目录运行的 `plugin ...` 生效（`plugin`/`migrate` 会读取 `--dir` 或当前目录的 `config.yml`）。`cmd` 不启动调试口，故仅 `run` 校验 `debug_http_enabled`。
+- 建议：生产环境保持 `developer_mode: false`；插件作者/调试节点在开发机开启，或临时用 `--developer-mode`/环境变量。
+- 测试：`developer.rs` 单元（2：来源组合与环境值真值表、配置读取）；CLI e2e `developer_mode_hides_and_gates_dev_tools`（默认拒绝/usage 隐藏/运维命令可用/flag/env/config 开启）、`developer_mode_gates_debug_http_interface`（未启用拒绝调试口；启用后调试口可用）；既有 `plugin pack|sign|validate`/`migrate scan` 测试加 `--developer-mode`；`walkthrough.py` 同步。

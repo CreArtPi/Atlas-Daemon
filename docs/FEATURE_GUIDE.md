@@ -1,6 +1,6 @@
 # Atlas 功能使用指南（当前全部可用功能）
 
-> 适用范围：本仓库当前 `main`（2026-12-20，P0–P29 批次，`cargo test --workspace` **361 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P30 批次，`cargo test --workspace` **365 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
 > 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
 > 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
 
@@ -30,7 +30,7 @@
 
 ```powershell
 cargo build --workspace --offline
-cargo test --workspace --offline     # 当前 361 通过
+cargo test --workspace --offline     # 当前 365 通过
 python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 ```
 
@@ -81,7 +81,7 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Steve "!!atlas permission query"
 ```powershell
 atlas-cli init --dir D:\mc-atlas
 # 编辑 config.yml 的 server_start_command
-atlas-cli plugin validate D:\mc-atlas\plugins\demo --policy warn
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\demo --policy warn
 atlas-cli run --dir D:\mc-atlas
 # 控制台/游戏内：!!help、!!atlas status、!!atlas plugin list
 ```
@@ -124,12 +124,12 @@ atlas-cli run --dir D:\mc-atlas
 | `atlas-cli init [--dir PATH]` | 初始化工作目录（不覆盖已有文件） |
 | `atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]` | 长驻运行节点（含被托管服务端、控制循环、插件、日志） |
 | `atlas-cli cmd [--dir PATH] [--as-player NAME] <command...>` | 加载节点并执行一条命令后退出 |
-| `atlas-cli plugin pack <source-dir> [--output FILE]` | 把插件开发目录打包为 `.atlas`（`ATLASP01`） |
-| `atlas-cli plugin sign <source-dir\|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]` | 对插件包/目录签名（`ATLASP02`，Ed25519） |
-| `atlas-cli plugin validate <path>... [--trust FILE] [--policy off\|warn\|enforce]` | 校验插件包/目录（结构、签名、信任根） |
+| `atlas-cli --developer-mode plugin pack <source-dir> [--output FILE]` | **[开发]** 把插件开发目录打包为 `.atlas`（`ATLASP01`）；需开发者模式 |
+| `atlas-cli --developer-mode plugin sign <source-dir\|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]` | **[开发]** 对插件包/目录签名（`ATLASP02`，Ed25519）；需开发者模式 |
+| `atlas-cli --developer-mode plugin validate <path>... [--trust FILE] [--policy off\|warn\|enforce]` | **[开发]** 校验插件包/目录（结构、签名、信任根）；需开发者模式 |
 | `atlas-cli storage stats [--dir PATH]` | 查看各插件数据占用、配额与缓存占用 |
 | `atlas-cli storage prune [--dir PATH] [--data-orphans]` | 清理缓存；`--data-orphans` 删除无对应插件的数据目录 |
-| `atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` | 迁移预检：静态扫描插件（不加载、不启动服务端）；`precheck` 为别名 |
+| `atlas-cli --developer-mode migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` | **[开发]** 迁移预检：静态扫描插件（不加载、不启动服务端）；`precheck` 为别名；需开发者模式 |
 | `atlas-cli migrate config [--dir PATH] [--dry-run]` | 检查/应用配置 schema 迁移（默认应用并备份；`--dry-run` 只报告） |
 | `atlas-cli audit tail [--dir PATH] [--n N]` | 查看最近 N 条审计摘要（默认 20） |
 | `atlas-cli audit verify [--dir PATH]` | 校验审计哈希链（通过退出 0；失败退出 1） |
@@ -139,19 +139,21 @@ atlas-cli run --dir D:\mc-atlas
 | `atlas-cli upgrade backup [--dir PATH] --output DIR [--with-plugins]` | 备份配置（可选 `plugins/`）与 `backup.json` |
 | `atlas-cli upgrade rollback [--dir PATH] --backup DIR [--with-plugins]` | 按备份恢复配置（可选恢复 `plugins/`） |
 
+**开发者模式（P30）**：`[开发]` 标记的命令（`plugin pack/sign/validate`、`migrate scan`）与 `debug_http_*` 调试口默认隐藏/禁用；启用方式：`config.yml` 的 `developer_mode: true`、全局参数 `--developer-mode` 或环境变量 `ATLAS_DEVELOPER_MODE=1`。运维/安全命令（`init/run/cmd`、`storage`、`migrate config`、`audit`、`upgrade`、`metrics`、`health`）不受影响。
+
 通用签名相关参数（`run`/`cmd`/`plugin validate`）：`--signature-policy off|warn|enforce`、`--trust FILE`、`--revocation FILE`、`--trust-cache-ttl SECONDS`；CLI 参数优先于 `config.yml`。
 
-### 3.1 常用示例
+### 3.1 常用示例（开发专用命令带 `--developer-mode`）
 
 ```powershell
 # 初始化 + 校验插件 + 运行
 atlas-cli init --dir D:\mc-atlas
-atlas-cli plugin validate D:\mc-atlas\plugins\demo --policy warn
+atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\demo --policy warn
 atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id host-a
 
 # 打包、签名、强制校验策略运行
-atlas-cli plugin pack D:\mc-atlas\plugins\demo --output D:\mc-atlas\plugins\demo.atlas
-atlas-cli plugin sign D:\mc-atlas\plugins\demo.atlas --key D:\mc-atlas\.atlas\keys\node.key --output D:\mc-atlas\plugins\demo.signed.atlas
+atlas-cli --developer-mode plugin pack D:\mc-atlas\plugins\demo --output D:\mc-atlas\plugins\demo.atlas
+atlas-cli --developer-mode plugin sign D:\mc-atlas\plugins\demo.atlas --key D:\mc-atlas\.atlas\keys\node.key --output D:\mc-atlas\plugins\demo.signed.atlas
 atlas-cli run --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\trust.txt
 
 # 只跑一条命令
@@ -215,7 +217,8 @@ atlas-cli upgrade backup --dir D:\mc-atlas --output D:\backups\before-upgrade --
 
 | 键 | 默认 | 说明 |
 |-|-|-|
-| `debug_http_enabled` | `false` | 节点调试口（FR-XS-14） |
+| `developer_mode` | `false` | 开发者模式（P30）：启用调试口与插件开发/迁移预检工具；`--developer-mode`/`ATLAS_DEVELOPER_MODE=1` 可覆盖 |
+| `debug_http_enabled` | `false` | 节点调试口（FR-XS-14）；**需开发者模式**（P30） |
 | `debug_http_bind` | `127.0.0.1:18765` | 调试口绑定；**仅回环** |
 | `debug_http_token` / `debug_http_token_file` | 空 | 调试口 Bearer token（启用必填；优先用文件） |
 | `metrics_enabled` | `false` | Prometheus 指标导出（FR-OPS-06） |
@@ -375,7 +378,7 @@ manifest `permissions` 只能声明以下已知权限（未知权限导致 manif
 
 ### 8.1 插件形态与放置
 
-- 开发形态目录：`plugins/<dir>/manifest.yml` + 入口 `.wasm`；
+- 开发形态目录：`plugins/<dir>/manifest.yml` + 入口 `.wasm`（加载行为不要求开发者模式；仅打包/签名/校验工具与调试口受开发者模式控制）；
 - 发布包：`*.atlas`（`ATLASP01`；签名后 `ATLASP02`）；禁用态：`*.disabled`；
 - 多个扫描目录由 `plugin_directories` 配置；Python 插件（`.py`/`.mcdr`/等）当前**不会加载**，仅可在 `migrate scan` 中做迁移预检。
 - 依赖：`dependencies: ["lib:>=1.0.0"]`，按拓扑顺序加载（依赖在前），循环/缺失/版本不符报错。
@@ -449,8 +452,8 @@ KV/文件：`store_get_json`、`store_set_json`、`store_delete`、`store_keys`�
 
 ### 8.7 打包、签名与信任（FR-PLG-16 原型）
 
-- 打包：`atlas-cli plugin pack <dir> [--output FILE]` → `.atlas`（`ATLASP01`）。
-- 签名：`atlas-cli plugin sign <dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]` → `ATLASP02`；密钥文件格式 `atlas-node-key-v1` + 64 位十六进制种子（可复用 `.atlas/keys/node.key`）；`expires_at=0` 永不过期；允许 300 s 时钟偏差。
+- 打包：`atlas-cli --developer-mode plugin pack <dir> [--output FILE]` → `.atlas`（`ATLASP01`）。
+- 签名：`atlas-cli --developer-mode plugin sign <dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]` → `ATLASP02`；密钥文件格式 `atlas-node-key-v1` + 64 位十六进制种子（可复用 `.atlas/keys/node.key`）；`expires_at=0` 永不过期；允许 300 s 时钟偏差。
 - 信任根/吊销列表（纯文本，`#` 注释；本地文件或 URL）：
 
 ```text
@@ -547,6 +550,7 @@ curl -H "Authorization: Bearer change-me" http://127.0.0.1:18766/metrics
 ### 10.4 节点调试口（FR-XS-14，默认关闭、仅回环、需鉴权）
 
 ```yaml
+developer_mode: true
 debug_http_enabled: true
 debug_http_bind: 127.0.0.1:18765
 debug_http_token: "change-me"   # 或 debug_http_token_file
@@ -595,12 +599,13 @@ atlas-cli storage prune --dir D:\mc-atlas --data-orphans  # 另删无对应插�
 ### 11.2 迁移预检（FR-EVO-03，P20）
 
 ```powershell
-atlas-cli migrate scan --dir D:\mc-atlas --output D:\mc-atlas\migration-report.txt --strict
+atlas-cli --developer-mode migrate scan --dir D:\mc-atlas --output D:\mc-atlas\migration-report.txt --strict
 ```
 
 - 静态扫描 `plugins/`（不加载插件、不运行插件代码、不启动服务端）：原生插件检查 manifest/依赖/未映射 `atlas.*` 导入/旧 ABI/未签名/API 版本不兼容；Python 插件识别 MCDR API 未映射项。
 - 输出逐插件 `[low]/[medium]/[high]` 发现与汇总；`--strict` 存在 high → 退出 1。`--plugins PATH` 可覆盖扫描目录。
 - 已知 host 导入表当前 55 项（含 `now_ms`）；导入表与宿主 ABI 同步维护，避免把合法导入误报为「未映射 API」。
+- **开发者模式（P30）**：`migrate scan/precheck` 默认隐藏并禁用，需 `--developer-mode`、`ATLAS_DEVELOPER_MODE=1` 或 `config.yml developer_mode: true`；`migrate config` 与 `upgrade check` 不受影响。
 
 ### 11.3 升级前自检、备份与回滚（FR-EVO-01，P25）
 
@@ -635,7 +640,8 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 6. **可信插件来源**：`plugin validate`/`migrate scan` 在加载前检查；旧 ABI/未映射导入优先迁移。
 7. **升级流程**：按 `upgrade plan` 执行：备份 → `upgrade check --strict` → 停节点 → 换二进制 → 启动验证 → 保留备份；失败用 `upgrade rollback`。
 8. **权限管理**：内置管理命令需 `admin`；`default_level` 保持 `user` 或更低；`permission.yml` 修改可审计追踪。
-9. **资源限制**：按机器配置 `plugin_data_quota_mb`、`cache_quota_mb`、`node_logs.max_storage_mb` 与 manifest `limits`，避免磁盘/内存被单插件耗尽。
+9. **开发者模式**：生产环境保持 `developer_mode: false`（默认），开发工具（`plugin pack/sign/validate`、`migrate scan`）与调试口按需临时用 `--developer-mode`/环境变量开启，避免生产节点暴露调试接口。
+10. **资源限制**：按机器配置 `plugin_data_quota_mb`、`cache_quota_mb`、`node_logs.max_storage_mb` 与 manifest `limits`，避免磁盘/内存被单插件耗尽。
 
 ---
 
@@ -645,7 +651,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 |-|-|
 | `run` 立即退出并提示 `server_start_command` 为空 | 在 `config.yml` 填写 `server_start_command` |
 | `config migration error` / 未来版本 | 检查 `schema_version`；当前最高 1；不要用更高版本配置启动旧程序；`migrate config --dry-run` 查看计划 |
-| 插件不加载：`manifest` 错误 | 检查 `id`/`version`/`entry`/`permissions`/`api_version`/`limits`；未知权限或非法 `api_version` 会拒绝；`atlas-cli plugin validate` |
+| 插件不加载：`manifest` 错误 | 检查 `id`/`version`/`entry`/`permissions`/`api_version`/`limits`；未知权限或非法 `api_version` 会拒绝；`atlas-cli --developer-mode plugin validate` |
 | 插件加载失败：主版本不兼容 / 高于当前宿主 | manifest `api_version` 与宿主 1.0 不匹配；改用 `api_version: "1.0"` 或升级宿主 |
 | 插件被签名策略拒绝 | 检查 `signature_policy`、`trust_file` 是否包含签发公钥、是否被 `revocation_file` 吊销、是否过期；`inspect` 可用 `plugin validate --policy enforce --trust ...` 复现 |
 | 插件命令不出现 | 未声明 `command.register`、`atlas_on_load` 未注册、命令名/前缀冲突（保留 `!!atlas`、`!!MCDR` 命名空间）、加载失败看 `plugin info` |
@@ -683,7 +689,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 ## 15. 验证与文档索引
 
-- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**361 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 98 = 38 单元 + 60 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**365 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 102 = 40 单元 + 62 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 - 本文与以下文档配合使用：
   - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
   - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。

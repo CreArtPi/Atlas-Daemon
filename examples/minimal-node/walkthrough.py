@@ -100,7 +100,7 @@ def main() -> int:
     print(f"  workdir: {workdir}")
 
     print("== 2. 校验示例插件 ==")
-    code, out, err = run_cli(cli, ["plugin", "validate", workdir / "plugins" / "demo"])
+    code, out, err = run_cli(cli, ["--developer-mode", "plugin", "validate", workdir / "plugins" / "demo"])
     check(code == 0 and "valid" in out, "plugin validate 示例插件", failures, out + err)
     print("  " + out.strip().replace("\n", "\n  "))
 
@@ -183,9 +183,9 @@ def main() -> int:
 
     print("== 4. 打包与校验 ==")
     packed = workdir.parent / "minimal-node-demo.atlas"
-    code, out, err = run_cli(cli, ["plugin", "pack", workdir / "plugins" / "demo", "--output", packed])
+    code, out, err = run_cli(cli, ["--developer-mode", "plugin", "pack", workdir / "plugins" / "demo", "--output", packed])
     check(code == 0 and packed.exists(), "plugin pack", failures, out + err)
-    code, out, err = run_cli(cli, ["plugin", "validate", packed])
+    code, out, err = run_cli(cli, ["--developer-mode", "plugin", "validate", packed])
     check(code == 0 and "valid" in out, "plugin validate 打包产物", failures, out + err)
 
     print("== 5. cmd：跨进程权限与角色分级 ==")

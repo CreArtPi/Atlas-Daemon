@@ -282,8 +282,8 @@ pub fn plan(workdir: &Path) -> String {
          4. 替换可执行文件：人工/脚本替换 atlas-cli 为新版本（不自动升级、不自动重启）\n\
          5. 启动新版本：atlas-cli run --dir {dir}\n\
             （首次加载自动执行配置 schema 迁移：先备份 <file>.bak.<ts> 再原子替换；失败保留原文件）\n\
-         6. 升级后验证：atlas-cli migrate scan --dir {dir}；atlas-cli audit verify --dir {dir}；\n\
-            atlas-cli plugin validate ... --policy enforce（按需）\n\
+         6. 升级后验证：atlas-cli upgrade check --dir {dir} --strict；atlas-cli audit verify --dir {dir}；\n\
+            atlas-cli plugin validate ... --policy enforce（按需；插件开发工具，需开发者模式）\n\
          \n\
          [回滚步骤（升级失败）]\n\
          1. 停止节点\n\

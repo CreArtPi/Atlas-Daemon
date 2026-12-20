@@ -44,7 +44,7 @@ Copy-Item examples\minimal-node\fake-server.ps1 D:\atlas-demo\fake-server.ps1
 Copy-Item examples\minimal-node\plugins\demo D:\atlas-demo\plugins\demo -Recurse
 
 # 3) 启动前校验插件（manifest/权限/签名）
-target\debug\atlas-cli.exe plugin validate D:\atlas-demo\plugins\demo
+target\debug\atlas-cli.exe --developer-mode plugin validate D:\atlas-demo\plugins\demo
 #   → valid: ... (id=demo, version=1.0.0, ...) / permissions: event.listen, command.register, config.read, config.write
 #   → signature: unsigned [policy=warn]（未签名告警但仍加载；签名见「可选：打包与签名」）
 
@@ -102,18 +102,18 @@ Get-Content D:\atlas-demo\config\demo\config.yml     # → greeting: hello from 
 
 ```powershell
 # 打包为单文件 .atlas（开发目录与 .atlas 走同一套 manifest/权限校验）
-target\debug\atlas-cli.exe plugin pack D:\atlas-demo\plugins\demo --output D:\atlas-demo\demo.atlas
-target\debug\atlas-cli.exe plugin validate D:\atlas-demo\demo.atlas
+target\debug\atlas-cli.exe --developer-mode plugin pack D:\atlas-demo\plugins\demo --output D:\atlas-demo\demo.atlas
+target\debug\atlas-cli.exe --developer-mode plugin validate D:\atlas-demo\demo.atlas
 
 # 生成本地演示签名密钥（仅示例！格式：atlas-node-key-v1 + 64 位十六进制种子；生产请用独立密钥并妥善保管）
 python -c "import secrets; open(r'D:\atlas-demo\demo.key','w',encoding='utf-8').write('# Atlas example signing key (demo only)\natlas-node-key-v1\n'+secrets.token_hex(32)+'\n')"
 
 # 签名（输出 signed:/public_key:/trust entry:）
-target\debug\atlas-cli.exe plugin sign D:\atlas-demo\demo.atlas --key D:\atlas-demo\demo.key --output D:\atlas-demo\demo.signed.atlas
+target\debug\atlas-cli.exe --developer-mode plugin sign D:\atlas-demo\demo.atlas --key D:\atlas-demo\demo.key --output D:\atlas-demo\demo.signed.atlas
 
 # 把输出中的 `trust entry: trusted <hex>` 一行原样写入信任根文件（每行一条 trusted/revoked）
 # 然后用 enforce 策略校验：
-target\debug\atlas-cli.exe plugin validate D:\atlas-demo\demo.signed.atlas --trust D:\atlas-demo\trust.txt --policy enforce
+target\debug\atlas-cli.exe --developer-mode plugin validate D:\atlas-demo\demo.signed.atlas --trust D:\atlas-demo\trust.txt --policy enforce
 #   → signature: trusted (...) [policy=enforce]；exit 0
 ```
 
