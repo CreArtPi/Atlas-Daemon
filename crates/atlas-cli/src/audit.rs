@@ -16,7 +16,9 @@
 //!   校验：`atlas-cli audit verify`；查看：`atlas-cli audit tail [--n N]`。
 //!
 //! 说明：远程动作载荷当前不含模块用户 ID，`actor` 记为 `module`、`principal` 记为 `atlas:module`；
-//! 远程动作在受理时记入审计（`result=accepted`），执行结果另经 `node.result@v1` 上报（原型限制）。
+//! 普通远程动作在受理时记入审计（`result=accepted`），执行结果另经 `node.result@v1` 上报（原型限制）；
+//! 文件接口动作（`remote.file.read`/`remote.file.write`/`remote.file.upload`，FR-XS-12/FR-XS-25）
+//! 每个请求只记一条最终审计：`ok`/`error`/`denied`（越权/敏感/超限拒绝记 `denied`），不另记 `accepted`。
 
 use atlas_core::config::{Config, ConfigValue};
 use sha2::{Digest, Sha256};
@@ -734,6 +736,24 @@ pub fn describe_inbound(action: &InboundAction) -> (&'static str, String, String
             message.chars().take(120).collect(),
             event_id.clone(),
             trace_id.clone().unwrap_or_else(|| event_id.clone()),
+        ),
+        InboundAction::FileRead { event_id, payload } => (
+            "remote.file.read",
+            crate::file_interface::describe_payload_target(payload, "read"),
+            event_id.clone(),
+            event_id.clone(),
+        ),
+        InboundAction::FileWrite { event_id, payload } => (
+            "remote.file.write",
+            crate::file_interface::describe_payload_target(payload, "write"),
+            event_id.clone(),
+            event_id.clone(),
+        ),
+        InboundAction::FileUpload { event_id, payload } => (
+            "remote.file.upload",
+            crate::file_interface::describe_payload_target(payload, "upload"),
+            event_id.clone(),
+            event_id.clone(),
         ),
     }
 }

@@ -1066,9 +1066,10 @@ atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo.atlas 
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
 - **健康/就绪探针（FR-OPS-07）**：`run` 可选启用独立回环端口 `GET /healthz`（存活）与 `/readyz`（就绪，含服务端/插件状态）；默认关闭；无鉴权、无写操作。
 - **链路追踪（FR-OPS-08）**：模块下发 `event.bridge@v1` 可带 `trace_id`；节点在 `logs/MCDR.log`（`[bridge] ... (trace_id=...)`）与审计 `trace_id` 中记录同一 ID；本地插件收到的 `atlas.bridge_message` 事件载荷仍为消息文本（暂不含 trace）。
+- **受限目录文件接口（FR-XS-12 M1 / FR-XS-25，P37）**：模块侧 `file.read@v1`/`file.write@v1`/`file.upload@v1` 与插件 `atlas.file_*` 是两套独立通道：前者由节点侧 `file_interface.allowed_roots` 白名单与敏感分级约束、记 `remote.file.*` 审计并受 `remote_limits` 限流；插件文件 API 仍按插件权限（`files.read`/`files.write`/`files.external`）+ `file_allowed_roots` + 数据配额。原生插件回调不直接访问文件接口。
 - **服务端目录（P35）**：Minecraft 服务端文件位于 `<workdir>/server/`（默认 `working_directory: server`）；插件配置/数据仍在根目录 `config/`、`data/`；`server/` 不是插件扫描目录，也不属于插件数据配额/清理范围。
 - **自治模式（FR-XS-23 节点侧）**：模块不可达超阈值进入自治（日志+指标）；`autonomy.heartbeat_*` 配置心跳阈值；`perm.apply@v1` 写入失败延后补写（最新快照覆盖、撤销优先）；插件运行不受影响。
-- **远程指令滥用防护（FR-XS-25）**：模块下行动作受 `remote_limits` 限流（来源维度；超限回 `node.result@v1` 失败 `NP.limit.*` 并写审计 `denied`）；插件 `atlas.file_*` 属沙箱权限/配额，不受该限流器管理。
+- **远程指令滥用防护（FR-XS-25）**：模块下行动作受 `remote_limits` 限流（来源维度；超限回 `node.result@v1` 失败 `NP.limit.*` 并写审计 `denied`）；文件接口请求（`file.read/write/upload@v1`，P37）复用同一限流器（读请求超限回 `query.answer` 失败），每条文件请求审计只记最终 `ok/error/denied`；插件 `atlas.file_*` 属沙箱权限/配额，不受该限流器管理。
 - **节点自监控（FR-CAP-04）**：`self_monitor.*` 周期采样内存/句柄/磁盘/队列深度，超阈值写日志并上报 `node.resources@v1`（P2）；与插件无直接接口（插件可用 `atlas.sysinfo` 与自身配额/失败策略）。
 - **开发者模式（P30/P31）**：`plugin pack/sign/validate`、`migrate scan` 与 `debug_http_*` 默认隐藏，需 `--developer-mode`/`ATLAS_DEVELOPER_MODE=1`/`config.yml developer_mode: true`；生产环境保持关闭。**只控制可用性**：不授予权限、不改变 `--as-player`、不降低 `signature_policy`/token/回环/审计等安全要求。
 - **原生插件 API 版本化（FR-EVO-05）**：API 版本 `1.0`（`PLUGIN_API_MAJOR=1`/`PLUGIN_API_MINOR=0`；SDK `ATLAS_PLUGIN_API_VERSION`）；manifest `api_version: "1.0"`（缺失按 1.0）；兼容承诺：主版本 1 内只做向后兼容增量，宿主接受 minor ≤ 宿主 minor；主版本不同/minor 更高拒绝加载；`migrate scan` 报 high。弃用流程：`atlas.register_command`/`atlas.set_command_args` 自 1.0 弃用、计划 2.0 移除，仍可加载但记录 warn 弃用告警；新代码请用 `register_command_with_prefix`/`set_command_args_with_prefix`。
@@ -1076,7 +1077,7 @@ atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo.atlas 
 - **审计日志（FR-SEC-01）**：节点在 `logs/audit.log` 记录控制台命令与模块下发远程动作（JSONL + SHA-256 哈希链；`atlas-cli audit verify|export|tail`）；插件权限违规/失败当前记入失败记录与指标，尚未写入审计。
 - **指标导出（FR-OPS-06）**：`run` 可选启用 Prometheus `GET /metrics`（`metrics_enabled`/`metrics_bind`/`metrics_token`），包含插件回调耗时、trap/重建/失败计数；与日志上报独立；默认关闭。
 - **迁移预检（FR-EVO-03）**：`atlas-cli --developer-mode migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` 静态扫描插件目录（不加载插件/不启动服务端），报告未映射 host API、缺失依赖、旧 ABI、未签名与 Python 插件风险等级；发布前可作检查清单补充（不替代测试节点验证）。
-- **剩余（按需求文档）：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-EVO-03 迁移预检；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
+- **剩余（按需求文档）：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-EVO-03 迁移预检；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
 
 ---
 

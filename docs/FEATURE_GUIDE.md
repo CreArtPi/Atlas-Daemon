@@ -1,6 +1,6 @@
 # Atlas 功能使用指南（当前全部可用功能）
 
-> 适用范围：本仓库当前 `main`（2026-12-20，P0–P36 批次，`cargo test --workspace` **393 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P37 批次，`cargo test --workspace` **402 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
 > 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
 > 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
 
@@ -30,7 +30,7 @@
 
 ```powershell
 cargo build --workspace --offline
-cargo test --workspace --offline     # 当前 393 通过
+cargo test --workspace --offline     # 当前 402 通过
 python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 ```
 
@@ -254,6 +254,13 @@ atlas-cli upgrade backup --dir D:\mc-atlas --output D:\backups\before-upgrade --
 | `remote_limits.rate_per_second` | `20` | 每来源每秒令牌数（0=关闭速率限制） |
 | `remote_limits.burst` | `40` | 每来源令牌桶容量（0=关闭速率限制） |
 | `remote_limits.max_concurrent` | `32` | 每来源并发上限（当前动作 + 排队待执行；0=关闭） |
+| `file_interface.enabled` | `true` | 受限目录文件接口（FR-XS-12 M1 / FR-XS-25）：启用且白名单非空才上报 `file.*@1` 能力；`false` 关闭 |
+| `file_interface.allowed_roots` | `[]` | 节点侧白名单根目录（绝对路径或相对 `<workdir>`；规范化后匹配；空=全部拒绝） |
+| `file_interface.max_read_bytes` / `max_write_bytes` | `524288` / `524288` | 单次读取/写入上限（字节；夹取 1–512 KiB） |
+| `file_interface.chunk_size` | `262144` | 分片大小上限（字节；夹取 1–512 KiB） |
+| `file_interface.max_upload_bytes` | `67108864` | 分片上传总大小上限（字节） |
+| `file_interface.max_concurrent` | `2` | 活跃上传会话上限（0=不限） |
+| `file_interface.upload_idle_timeout_seconds` | `600` | 上传会话空闲超时（秒） |
 | `autonomy.enabled` | `true` | 模块长期不可达时的自治模式（FR-XS-23）：心跳感知 + 超阈值进入自治；`false` 关闭 |
 | `autonomy.offline_downgrade_seconds` | `300` | 不可达累计达该秒数后进入自治（0=不进入） |
 | `autonomy.heartbeat_interval_seconds` | `10` | 心跳间隔（秒；传给链路心跳状态机） |
@@ -529,7 +536,11 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 | `player.observe@v1` | `action=list|uuid|online` 等、`player`/`uuid` | 只读观察（不处置玩家）→ `query.answer@v1` |
 | `event.bridge@v1` | `message`（非空 ≤8192 字节）+ 可选 `trace_id` | 派发 `atlas.bridge_message`；`[bridge] ... (trace_id=...)` 写运行日志；审计记录 trace |
 | `perm.apply@v1` | `version` + 五等级列表 | 原子写 `permission.yml`；`node.result@v1`/日志回报（待加载生效） |
+| `file.read@v1` | `op=list|read`、`path`、可选 `offset`/`length` | 白名单内列目录/读取（敏感分级）→ `query.answer@v1`（`component=file`，`kind=file_list|file_read`）；越权/敏感/超限拒绝并审计 |
+| `file.write@v1` | `path` + `data`（bytes）+ 可选 `create_dirs` | 白名单内原子写（临时文件 + `sync_all` + `rename`）→ `node.result@v1`；覆盖已有文件 |
+| `file.upload@v1` | `op=begin|chunk|finish|abort`、`upload_id`（模块提供）、`path`/`total_size`/`offset`/`data` | 白名单内分片上传；顺序 offset 校验、并发会话上限、`finish` 原子替换 → `node.result@v1` |
 
+- 文件接口（FR-XS-12 M1 / FR-XS-25 文件部分）：`file_interface.*` 配置白名单与上限；仅启用且白名单非空时 Hello 上报 `file.read@1`/`file.write@1`/`file.upload@1`；路径规范化（`..` + 符号链接）后必须落在白名单根内（`NP.file.outside_whitelist`）；敏感分级（`secret` 拒绝、`sensitive` 标记）；读/列目录回 `query.answer@v1`，写/上传回 `node.result@v1`；写入/上传 `finish` 原子替换；文件请求复用 `remote_limits`（来源 `module`；超限 `NP.limit.*` + 审计 `denied`）并有上传会话上限；每条文件请求只记一条最终审计（`remote.file.read|write|upload`，`ok|error|denied`）；不提供删除/重命名/移动；崩溃可能残留 `.atlas-upload-*.part`/`.atlas-write-*`；详见 USAGE §11.38。
 - 节点上报：`log.entry@v1`（日志条目，受 `log_report.*` 控制）、`node.result@v1`、`query.answer@v1`、`node.error@v1`、`node.status@v1`、`gate.requested@v1`/`gate.decided@v1` 等；未识别动作/非法参数回报失败，不静默丢弃。
 - 跨服追踪：`event.bridge@v1` 的 `trace_id`（缺省下行 `event_id`）同时写入节点日志与审计；远程动作审计 `trace_id`：跨服取载荷 trace，其余取 `event_id`；模块可据此从模块侧串到节点侧。
 - 限制：模块侧身份/用户 ID 尚未接入（远程动作审计 `actor=module`、`principal=atlas:module` 为占位）；`log.report@1` 需在模块 Hello 中协商；详细消息格式见 `USAGE.md` §6 与 `docs/atlas/架构实现.md`。
@@ -724,10 +735,11 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 按需求文档，以下功能**当前不可用**或仅为原型：
 
+- **受限目录文件接口（P37）**：FR-XS-12 M1 读写/分片上传与敏感分级、FR-XS-25 文件限流已落地（`file.read/write/upload@v1`；白名单硬边界；原子写；`remote_limits` 复用；最终审计）；不提供删除/重命名/移动；模块侧权限组交集/用户身份仍在模块侧；节点崩溃可能残留隐藏临时文件；能力在 Hello 时确定（改配置需重启）。
 - **异步事件监听器（P36）**：事件层 `EventBus` 异步监听器已实现（注册/阻塞型等待/非阻塞 fire-and-forget/panic 隔离/`DispatchReport` 异步统计）；Python `async def` 映射依赖未实现的 Python 运行时；原生插件回调仍同步；阻塞型事件仍只走 gate。
-- **FR-XS-25 文件接口限流**：依赖 M1 文件接口（`file.read@1`/`file.write@1`/`file.upload@1` 未实现）；远程指令限流已落地 P33，`remote_limits` 按来源通用，文件接口落地时复用同一限流器与审计。
+- **FR-XS-25 文件接口限流（已随 P37 落地）**：远程指令限流 P33 + 文件接口复用 `remote_limits`（超限 `NP.limit.*` + 审计 `denied`，读回 `query.answer` 失败）；详见 §9 与 USAGE §11.38。
 - **服务端目录（P35）**：`server/` 只是默认 `working_directory` 与用户 Minecraft 文件存放处；Atlas 不自动下载/安装/解压服务端、不修改 `eula.txt`；`server/` 不纳入插件扫描/数据配额/清理/升级备份；旧配置空/缺失 `working_directory` 不迁移。
-- **未实现的功能项**：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作（`atlas-python-compat` 仍为骨架）；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；FR-EVO-04 回滚到 MCDR 2.16.x 的完整兼容/清理清单；FR-CAP-04 自监控；`!!atlas preference` 子命令；Python 插件加载。
+- **未实现的功能项**：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作（`atlas-python-compat` 仍为骨架）；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-EVO-04 回滚到 MCDR 2.16.x 的完整兼容/清理清单；FR-CAP-04 自监控；`!!atlas preference` 子命令；Python 插件加载。
 - **按需求文档不实现**：玩家处置（FR-EVT-07 / 架构 §7.1；`player.observe@v1` 仅只读观察；远程动作无 kick/ban/tellraw 等处置）。
 - **原型/占位行为**：
   - 远程动作审计 `actor=module`、`principal=atlas:module`（模块用户 ID 未接入）；远程动作审计记 `accepted`，执行结果看 `node.result@v1`/`node.error@v1`；仅控制台/远程动作/`cmd` 已接入审计，插件权限违规/失败尚未写入审计。
@@ -744,7 +756,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 ## 15. 验证与文档索引
 
-- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**393 通过**：core 98、link 67、plugin 104、plugin-sdk 2、cli 122 = 51 单元 + 71 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**402 通过**：core 98、link 67、plugin 104、plugin-sdk 2、cli 131 = 57 单元 + 74 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 - 本文与以下文档配合使用：
   - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
   - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。

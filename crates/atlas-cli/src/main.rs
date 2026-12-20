@@ -44,6 +44,7 @@ mod audit;
 mod autonomy;
 mod debug_http;
 mod developer;
+mod file_interface;
 mod health;
 mod link;
 mod log_report;
@@ -358,6 +359,11 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         .unwrap_or("vanilla")
         .to_owned();
     let log_report_options = LogReportOptions::from_config(&runtime.config);
+    // 受限目录文件接口（FR-XS-12 M1 / FR-XS-25）：配置白名单与读写/上传上限；能力随 Hello 上报。
+    let file_interface_options = file_interface::FileInterfaceOptions::from_config(
+        &runtime.config,
+        runtime.layout.workdir(),
+    );
     let log_collector: Arc<Mutex<Vec<LogDraft>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let collector = Arc::clone(&log_collector);
@@ -417,6 +423,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             default_allow: true,
             gate_timeout_ms: default_gate_timeout_ms(),
             log_report: log_report_options,
+            file_capabilities: file_interface_options.capabilities(),
             status_snapshot: snapshot,
             heartbeat: autonomy_options.heartbeat_config(),
         };
@@ -586,6 +593,11 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
     // 远程指令滥用防护（FR-XS-25）：按来源（当前统一 `module`）的速率 + 并发上限；超限拒绝并写审计。
     let mut remote_limiter =
         remote_limits::RemoteLimiter::from_config(&controller.runtime().config);
+    // 分片上传会话（FR-XS-12 M1）：内存会话 + 目标同目录临时文件；每轮清理超时会话。
+    let mut file_uploads = file_interface::UploadManager::new(
+        file_interface_options.clone(),
+        controller.runtime().layout.workdir().to_path_buf(),
+    );
     // 自治模式监视（FR-XS-23）与权限待应用队列（最新覆盖、恢复后补写、撤销优先）。
     let mut autonomy_monitor = autonomy::AutonomyMonitor::new(autonomy_options);
     let mut pending_permissions = autonomy::PendingPermissions::default();
@@ -597,6 +609,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
     let metrics_started_sec = unix_now();
     loop {
         let now = now_ms();
+        file_uploads.cleanup_expired(now);
         if last_usercache_refresh
             .map(|last| last.elapsed() >= std::time::Duration::from_millis(1000))
             .unwrap_or(true)
@@ -1008,26 +1021,49 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                         &audit_event_id,
                         &audit_trace_id,
                     );
-                    handle.report_result(ResultReport {
-                        component: "limit".to_owned(),
-                        related_event_id: audit_event_id.clone(),
-                        ok: false,
-                        summary: format!("远程指令被拒绝：{label}"),
-                        failure_reason: Some(format!("{label}（source=module；{error_code}）")),
-                        error_code: Some(error_code.to_owned()),
-                    });
+                    if matches!(action, InboundAction::FileRead { .. }) {
+                        handle.report_query_answer(QueryAnswer {
+                            component: "file".to_owned(),
+                            related_event_id: audit_event_id.clone(),
+                            kind: "file_read".to_owned(),
+                            ok: false,
+                            data: Vec::new(),
+                            summary: format!("文件请求被拒绝：{label}"),
+                            failure_reason: Some(format!("{label}（source=module；{error_code}）")),
+                            error_code: Some(error_code.to_owned()),
+                            answered_at_ms: ts_event,
+                        });
+                    } else {
+                        handle.report_result(ResultReport {
+                            component: "limit".to_owned(),
+                            related_event_id: audit_event_id.clone(),
+                            ok: false,
+                            summary: format!("远程指令被拒绝：{label}"),
+                            failure_reason: Some(format!("{label}（source=module；{error_code}）")),
+                            error_code: Some(error_code.to_owned()),
+                        });
+                    }
                     continue;
                 }
-                audit_log.record_traced(
-                    "remote",
-                    "module",
-                    "atlas:module",
-                    audit_action,
-                    &audit_target,
-                    "accepted",
-                    &audit_event_id,
-                    &audit_trace_id,
+                // 文件接口动作只记最终结果（ok/error/denied）；其余远程动作仍在受理时记 accepted。
+                let is_file_action = matches!(
+                    action,
+                    InboundAction::FileRead { .. }
+                        | InboundAction::FileWrite { .. }
+                        | InboundAction::FileUpload { .. }
                 );
+                if !is_file_action {
+                    audit_log.record_traced(
+                        "remote",
+                        "module",
+                        "atlas:module",
+                        audit_action,
+                        &audit_target,
+                        "accepted",
+                        &audit_event_id,
+                        &audit_trace_id,
+                    );
+                }
                 match action {
                     InboundAction::ConsoleCommand { event_id, command } => {
                         if command.is_empty()
@@ -1299,6 +1335,98 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                                     format!("权限文件落盘失败：{reason}"),
                                 ));
                             }
+                        }
+                    }
+                    InboundAction::FileRead { event_id, payload } => {
+                        let workdir = controller.runtime().layout.workdir().to_path_buf();
+                        let outcome = file_interface::execute_read(
+                            &file_interface_options,
+                            &workdir,
+                            &payload,
+                            &event_id,
+                            now,
+                        );
+                        if let Some(note) = &outcome.note {
+                            println!("{note}");
+                            node_log.write_line(ts_event, note);
+                            handle.report_log(LogDraft::from_node_message(
+                                &note,
+                                &handler_name,
+                                ts_event,
+                            ));
+                        }
+                        audit_log.record_traced(
+                            "remote",
+                            "module",
+                            "atlas:module",
+                            audit_action,
+                            &outcome.audit_target,
+                            outcome.audit_result,
+                            &event_id,
+                            &event_id,
+                        );
+                        if let file_interface::FileReply::Answer(answer) = outcome.reply {
+                            handle.report_query_answer(answer);
+                        }
+                    }
+                    InboundAction::FileWrite { event_id, payload } => {
+                        let workdir = controller.runtime().layout.workdir().to_path_buf();
+                        let outcome = file_interface::execute_write(
+                            &file_interface_options,
+                            &workdir,
+                            &payload,
+                            &event_id,
+                            now,
+                        );
+                        if let Some(note) = &outcome.note {
+                            println!("{note}");
+                            node_log.write_line(ts_event, note);
+                            handle.report_log(LogDraft::from_node_message(
+                                &note,
+                                &handler_name,
+                                ts_event,
+                            ));
+                        }
+                        audit_log.record_traced(
+                            "remote",
+                            "module",
+                            "atlas:module",
+                            audit_action,
+                            &outcome.audit_target,
+                            outcome.audit_result,
+                            &event_id,
+                            &event_id,
+                        );
+                        if let file_interface::FileReply::Result(report) = outcome.reply {
+                            handle.report_result(report);
+                        }
+                    }
+                    InboundAction::FileUpload { event_id, payload } => {
+                        let workdir = controller.runtime().layout.workdir().to_path_buf();
+                        // 用同一 workdir 构造/复用 manager；execute 接受 payload。
+                        let _ = workdir;
+                        let outcome = file_uploads.execute(&payload, &event_id, now);
+                        if let Some(note) = &outcome.note {
+                            println!("{note}");
+                            node_log.write_line(ts_event, note);
+                            handle.report_log(LogDraft::from_node_message(
+                                &note,
+                                &handler_name,
+                                ts_event,
+                            ));
+                        }
+                        audit_log.record_traced(
+                            "remote",
+                            "module",
+                            "atlas:module",
+                            audit_action,
+                            &outcome.audit_target,
+                            outcome.audit_result,
+                            &event_id,
+                            &event_id,
+                        );
+                        if let file_interface::FileReply::Result(report) = outcome.reply {
+                            handle.report_result(report);
                         }
                     }
                 }

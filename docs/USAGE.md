@@ -190,6 +190,14 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `remote_limits.rate_per_second` | `20` | 每来源每秒令牌数（令牌桶；0=关闭速率限制） |
 | `remote_limits.burst` | `40` | 每来源令牌桶容量（突发上限；0=关闭速率限制） |
 | `remote_limits.max_concurrent` | `32` | 每来源并发上限：当前动作 + 队列中待执行动作数（0=关闭并发限制） |
+| `file_interface.enabled` | `true` | 受限目录文件接口（FR-XS-12 M1 / FR-XS-25）：启用后仍需 `allowed_roots` 非空才会在 Hello 上报 `file.read@1`/`file.write@1`/`file.upload@1`；`false` 关闭（全部拒绝、不上报能力） |
+| `file_interface.allowed_roots` | `[]` | 节点侧白名单根目录（绝对路径或相对 `<workdir>`；规范化后匹配；空=全部拒绝）；仅存在且为目录的根生效 |
+| `file_interface.max_read_bytes` | `524288` | 单次读取上限（字节；夹取 1–512 KiB，适配 1 MB 帧） |
+| `file_interface.max_write_bytes` | `524288` | 单次写入上限（字节；夹取 1–512 KiB） |
+| `file_interface.chunk_size` | `262144` | 分片大小上限（字节；夹取 1–512 KiB） |
+| `file_interface.max_upload_bytes` | `67108864` | 分片上传总大小上限（字节；默认 64 MiB） |
+| `file_interface.max_concurrent` | `2` | 同时活跃分片上传会话上限（0=不限；超限 `NP.file.upload_limit`） |
+| `file_interface.upload_idle_timeout_seconds` | `600` | 上传会话空闲超时（秒；主循环清理临时文件） |
 | `autonomy.enabled` | `true` | 模块长期不可达时的自治模式（FR-XS-23）：心跳阈值感知 + 不可达超阈值进入自治；`false` 关闭本机制 |
 | `autonomy.offline_downgrade_seconds` | `300` | 模块不可达累计达到该秒数后进入自治模式（0=不进入；≤86400） |
 | `autonomy.heartbeat_interval_seconds` | `10` | 心跳间隔（秒；同时传给链路心跳状态机） |
@@ -619,7 +627,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - 节点身份：Ed25519 私钥 `.atlas\keys\node.key`（首次自动生成并打印 `[link] generated node key:`；存在则复用；损坏会报错不重生）；公钥打印 `[link] node public key: <hex>` 并随 Register 上报。**请备份 `.atlas\keys\`**（丢失需重新审批注册）。
 - 连接/握手：Register → Hello → Challenge → Signed → SessionOk；重连按退避（指数 + 抖动，上限 60 s）；会话有效时 SessionResume，恢复被拒退回完整握手并重新注册。
 - 心跳：10 s 间隔；首跳随会话建立立即发送；30 s 无心跳判降级、90 s 判离线并重连（`atlas-link` 默认值）。**心跳状态载荷（FR-MGR-02 原型）**：每跳携带状态快照（`node_pid`、`server_running`、`server_pid`、`players_online`、`plugins_loaded`、`plugins_installed`、`version`）与日志累计计数（`log_sent`/`log_dropped`/`log_filtered`/`log_errors`；丢弃计数上报随心跳，状态按 10 s 周期刷新；状态变更仍走 `node.status@v1` 推送）。
-- 能力清单：Hello 上报 `console.command@1`、`console.server@1`、`console.reload@1`、`event.report@1`、`event.bridge@1`、`player.observe@1`、`gate.request@1`、`query.answer@1`、`log.report@1`（`log_report.enabled=true` 时）；当前 9/10，缺 `file.read@1`（`file.write@1`/`file.upload@1` 属 M1，不上报）。
+- 能力清单：Hello 上报 `console.command@1`、`console.server@1`、`console.reload@1`、`event.report@1`、`event.bridge@1`、`player.observe@1`、`gate.request@1`、`query.answer@1`（上述基础上 `log.report@1` 随 `log_report.enabled`；`file.read@1`/`file.write@1`/`file.upload@1` 随 `file_interface` 启用且白名单非空）、`log.report@1`（`log_report.enabled=true` 时）；当前 9/10，缺 `file.read@1`（`file.write@1`/`file.upload@1` 属 M1，不上报）。
 - 阻塞型事件裁决：`mcdr.server_start_pre`、`mcdr.server_stop`、`mcdr.mcdr_stop` 走模块同步裁决（`--link` 时由 `LinkGate` 转发）；模块不可达/超时（默认 5000 ms）按本地默认策略**放行**，不阻塞启动；启动前最多等 1.2 s 首次连接结论；`gate.decided` 通知进入 outbox。
   - 输出：`[gate] mcdr.server_start_pre -> allow (source=module; deciders=[...])` 或 `source=local_default`（stderr）。
   - 裁决拒绝时：`server_start_pre` 拒绝 → 服务端不启动并退出 1；`server_stop` 拒绝 → 服务端继续运行；`mcdr_stop` 拒绝 → 节点继续运行。
@@ -663,7 +671,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
   - UUID 解析自**服务端工作目录**的 `usercache.json`（`working_directory` 配置；留空时按节点工作目录解析）；名称大小写不敏感、UUID 比较忽略大小写与连字符，返回 usercache 中的规范记录；不访问网络、不推导离线 UUID；
   - 失败：`NP.bus.invalid_player_observe`（缺 `player`/`uuid`）、`NP.bus.player_not_found`（usercache 中未找到）、`NP.bus.player_uuid_unavailable`（`usercache.json` 缺失/不可读）、`NP.bus.unknown_player_action`（未知 action，`kind=player_observe`）。
 - **跨服消息桥接（`event.bridge@v1` → 本地事件 `atlas.bridge_message`，原型；FR-EVT-05 / `event.bridge@1`）**：模块下发 EVENT `event.bridge@v1`（载荷 `{"message": "..."}`；非空且 ≤8192 字节，否则忽略并写 stderr 警告）；节点经事件总线派发 Atlas 自有事件 `atlas.bridge_message`（载荷 `text:<message>`；不在 `mcdr.*` 内置集，登记在 `events::ATLAS_EVENTS`），本地插件可订阅 `atlas.bridge_message`/`atlas.*`；CLI 打印 `[event] atlas.bridge_message | <message>`，本地运行日志写 `[bridge] <message>`；该事件**不对外上报**。
-- 模块下发剩余能力（`file.read@1` 受限目录只读 + 敏感分级 + 审计；`file.write@1`/`file.upload@1` 属 M1）**尚未实现**；未知下行事件打印 `[link] event <type>` 后忽略。
+- 模块下发文件接口（FR-XS-12 M1）：`file.read@v1`（列目录/读取 + 敏感分级）、`file.write@v1`（原子写）、`file.upload@v1`（分片上传）；白名单/敏感/限流/审计见 §11.38；未知下行事件打印 `[link] event <type>` 后忽略。
 - 本地验证 `--link`：仓库测试 `crates/atlas-cli/tests/cli.rs` 内置基于真实 `ModuleHandshake` + Ed25519 验签的 mock 模块，可参考其协议交互；至少需实现 §5.1 六步握手与裁决应答。
 
 ---
@@ -688,6 +696,12 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 
 | 现象 | 可能原因与处理 |
 |-|-|
+| 模块提示文件接口不可用/能力缺失 | `file_interface.enabled` 为 false，或 `allowed_roots` 为空/根目录不存在/不是目录 → 节点不上报 `file.read@1`/`file.write@1`/`file.upload@1`（看启动 stderr `[file-interface]` 告警与配置）；修好后重启 `run`（能力在 Hello 时上报） |
+| 文件请求返回 `NP.file.outside_whitelist` | 路径（`..`/符号链接解析后）不在白名单根内；检查 `file_interface.allowed_roots` 与请求路径（相对路径基于 `<workdir>`） |
+| 文件请求返回 `NP.file.sensitive_denied` | 命中 secret 分级（`.atlas/keys/`、`node.key`、`.env*`、`id_rsa*`/`id_ed25519*`、密钥扩展名或名称含 secret/credential/password/token）；不应经文件接口读写密钥 |
+| 文件请求返回 `NP.file.disabled` | 文件接口未启用或白名单为空（默认配置 `allowed_roots: []`） |
+| 文件请求返回 `NP.file.too_large` / `NP.file.invalid_chunk` / `NP.file.upload_limit` | 读/写/分片超过配置上限（读/写/分片夹取至 512 KiB）；分片 offset 未按已接收字节顺序；活跃上传会话达到 `max_concurrent`；或未 `begin`/`finish` 前已超时被清理 |
+| 文件上传/写入残留 `.atlas-upload-*.part` / `.atlas-write-*` | 正常 `finish`/`abort`/超时清理会删除；节点崩溃等异常可能残留，可人工删除（隐藏临时文件不参与列目录） |
 | `atlas-cli run` 立即退出 1 | `config.yml` 缺 `server_start_command` 或为空；服务端文件不在 `working_directory`（默认 `<workdir>/server/`）或命令误写 `server/server.jar`（应为 `java -Xmx2G -jar server.jar nogui`，文件放 `server/`）；旧配置 `working_directory: ""` 仍在节点进程 cwd 找文件（需显式改 `server` 或绝对路径）；命令无法启动；`--trust` 文件读取失败；`--signature-policy enforce` 下插件被拒（但插件被拒不会导致节点退出，仅加载失败）；`server_start_pre` 被模块拒绝 |
 | 插件显示 `[未加载]` | 未加载（`!!atlas plugin load <file>` 或 `reloadall`）；被自动禁用（看 `plugin info` 的失败记录）；被禁用（`.disabled`）；manifest 错误 |
 | 插件加载失败 | 看 `plugin info` 的 `最近错误`：manifest 校验（未知字段/权限/ID/entry）、依赖缺失/版本不符/循环、签名策略、缺少 `atlas_on_event` 与 `atlas_on_command`、WASM 编译/实例化失败（`OutOfFuel` 构造器、trap） |
@@ -717,7 +731,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **服务端目录**：`server/` 仅作为 `working_directory`（默认）与用户 Minecraft 服务端文件存放处；Atlas 不自动下载/安装/解压服务端、不修改 `eula.txt`；`server/` 不纳入插件扫描/插件数据配额/`storage prune --data-orphans`/升级清理；旧配置 `working_directory: ""`/缺失保持继承进程 cwd，不迁移到 `server/`。
 - **Python 插件兼容**未实现（`atlas-python-compat` 为骨架）：暂不支持 `.py` 插件、MCDR 插件 API 与 `mcdr` 模块；`plugins/` 中的 `.py` 文件被忽略。
 - **命令系统**：内置根为 `!!atlas`；旧根 `!!MCDR` 已停用且默认无兼容/迁移开关（`!!MCDR`/`!!mcdr`/`!!MCDRfoo` 均按未知命令，`!!MCDR*`/`!!mcdr*` 为保留命名空间）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、任意非空白/非控制字符；名称 `[a-z][a-z0-9_]*`），支持 `!!`、`@`、`@@` 等；`!!` 前缀下只保留 `!!atlas*`/`!!help`/旧根（其余内置顶层名不再保留）；`!!help` 列出全部插件命令的完整触发词但不按调用者权限过滤；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；命令意图行判定：行首 `!!`/`@`、匹配已注册非字母数字前缀或首个 token 命中已注册触发词，其余控制台输入转发服务端（未知的非 `!!`/`@` 前缀不保证给未知命令提示）。
-- **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
+- **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`/`file.write`/`file.upload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
 - **异步事件监听器（FR-EVT-06，事件层）**：`EventBus::register_async`/`register_fallback_async` 注册；阻塞型事件（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）会等待异步监听器完成后再放行/返回（经 `dispatch` 或 `dispatch_blocking`），非阻塞事件异步监听器 fire-and-forget；原生插件回调仍同步，阻塞型事件仍走 gate（插件收不到总线阻塞事件，见 PLUGIN_DEV §7.1）；Python `async def` 映射依赖 FR-HOST-02/FR-PLG-12 运行时（未实现）。
@@ -735,7 +749,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 393 个）
+# 工作区测试（当前 402 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1214,5 +1228,31 @@ cargo test -p atlas-cli --test cli
   - 原生 WASM 插件回调仍为同步（插件转发监听器仍同步注册，P8 事件修改/取消语义不变）；
   - 阻塞型事件在节点插件路径仍只走 gate（`atlas_on_gate`；不进总线，插件收不到，见 PLUGIN_DEV §7.1）；本能力不会把阻塞事件广播给插件；未来 Python 映射层可将 `async def` 监听器注册为异步监听器，并在阻塞型事件释放前经 `dispatch_blocking`/gate 流程等待完成；
   - 非阻塞事件的异步监听器不参与同步监听器的顺序保证（不等待）；如需顺序/修改可见请使用阻塞型事件或 `dispatch_blocking`；
-  - **FR-XS-25 文件接口部分仍未实现**：节点尚无 M1 文件接口（`file.read@1`/`file.write@1`/`file.upload@1`）；`remote_limits` 已按来源通用（`RemoteLimiter::admit(source, now, pending)`），文件接口落地时按来源复用同一限流器并写审计 `denied`，不得另立限流/字段集。
+  - **FR-XS-25 文件接口部分（已随 P37 落地）**：节点 M1 文件接口（`file.read@1`/`file.write@1`/`file.upload@1`）复用 `remote_limits` 按来源限流/并发，超限拒绝并写审计 `denied`；不得另立限流/字段集；详见 §11.38。
 - 测试：`crates/atlas-core/tests/event.rs` 新增 5 个（阻塞型异步监听器被等待且修改载荷对后续可见、阻塞型异步取消后续监听器、非阻塞异步不等待、异步 panic 隔离/记录、异步兜底监听器与 owner 注销）；既有事件测试更新 `DispatchReport` 字段。
+
+### 11.38 P37 批次新增：受限目录文件接口（FR-XS-12 M1 读写/分片上传 + FR-XS-25 文件限流）
+
+- 背景：FR-XS-12 要求节点提供受限目录文件接口（模块在主机无 SSH/主机能力不足时的降级通道），节点侧白名单为硬边界；M0 只读 + 敏感分级，M1 补读写与分片上传；写入必须原子写（先临时文件再替换，不得半写）；FR-XS-25 要求文件接口也按来源限速/并发、超限拒绝并写审计。架构未定义下行字段，以下为**节点侧原型协议**（后续按架构定稿同步）。
+- 配置（`config.yml` → `file_interface.*`）：
+  - `enabled`（默认 true）、`allowed_roots`（默认 `[]`；绝对路径或相对 `<workdir>`；规范化后匹配；**空=全部拒绝**；不存在的根目录启动时告警忽略）；
+  - `max_read_bytes`（默认 512 KiB）、`max_write_bytes`（默认 512 KiB）、`chunk_size`（默认 256 KiB）——配置值夹取到 1–512 KiB（单帧上限 1 MB 内留信封余量）；`max_upload_bytes`（默认 64 MiB）；`max_concurrent`（活跃上传会话上限，默认 2；0=不限）；`upload_idle_timeout_seconds`（默认 600）。
+- 能力（AC-XS-14）：仅 `enabled && allowed_roots 非空（至少一个有效目录）` 时，Hello 上报 `file.read@1`、`file.write@1`、`file.upload@1`；否则省略（模块隐藏入口）。能力在启动握手时确定，改配置后需重启 `run`。
+- 协议（下行 → 响应；回执均带 `related_event_id` 与 `source.component=file`）：
+  - `file.read@v1`（需 `file.read@1`）：载荷 `{ "op": "list" | "read", "path": "...", "offset"?: u64, "length"?: u64 }` → `query.answer@v1`：
+    - `list`：`kind=file_list`；`data = { path, entries: [{name, kind:"file"|"dir"|"other", size?, sensitivity}], truncated }`；按名排序；跳过 `.atlas-upload-*`/`.atlas-write-*`；最多 1000 项（超出 `truncated=true`）。
+    - `read`：`kind=file_read`；`data = { path, offset, length, size, eof, sensitivity, data }`（`data` 为 CBOR bytes）；`length` 缺省 `min(max_read_bytes, size-offset)`，显式 `length` 超上限 → `NP.file.too_large`；`offset > size` → `NP.file.invalid_request`。
+    - 失败：`ok=false`，带 `failure_reason` 与 `error_code`（`NP.file.*`）。
+  - `file.write@v1`（需 `file.write@1`）：载荷 `{ "path": "...", "data": <bytes>, "create_dirs"?: bool（默认 true） }` → `node.result@v1`（`result=success|failed`）。原子写：同目录 `.atlas-write-*` 临时文件 → `write_all` + `sync_all` → `rename` 覆盖目标；失败清理临时文件；`data` 超 `max_write_bytes` → `NP.file.too_large`；目标为目录 → `NP.file.is_directory`。
+  - `file.upload@v1`（需 `file.upload@1`）：载荷 `{ "op": "begin"|"chunk"|"finish"|"abort", "upload_id": "<[A-Za-z0-9_-]{1,64}>", ... }` → `node.result@v1`：
+    - `begin`：`path` + `total_size`（≤ `max_upload_bytes`）；创建同目录 `.atlas-upload-<upload_id>.part`；活跃会话达 `max_concurrent` → `NP.file.upload_limit`；`upload_id` 已存在/非法 → `NP.file.invalid_request`；
+    - `chunk`：`offset`（必须等于已接收字节数，顺序写）+ `data`（≤ `chunk_size`）；不匹配 → `NP.file.invalid_chunk`；越界 → `NP.file.too_large`；
+    - `finish`：已接收必须等于 `total_size`（否则 `NP.file.invalid_chunk`）；`sync_all` + `rename` 原子替换；成功后清会话；
+    - `abort`：删除临时文件与会话；未知 `upload_id` → `NP.file.upload_not_found`；
+    - 超时会话由主循环按 `upload_idle_timeout_seconds` 清理。
+- 白名单与路径规范化：相对路径基于 `<workdir>`，绝对路径按绝对；先词法规范化（处理 `.`/`..`，越根拒绝），再对最长已存在前缀 `canonicalize`（解析符号链接）并拼接不存在后缀；最终路径必须等于/位于某个规范化白名单根内，否则 `NP.file.outside_whitelist`。白名单是节点硬边界；模块侧权限组授权根目录与节点白名单的交集由模块侧 + 节点白名单共同保证（节点不感知模块用户/权限组）。
+- 敏感分级（`sensitivity`）：`secret` = `.atlas/keys/` 下任意文件、`node.key`、`.env`/`.env.*`、`id_rsa*`/`id_ed25519*`、扩展名 `key/pem/p12/pfx/jks/keystore/secret` 或文件名含 `secret`/`credential`/`password`/`token` → 读/写/上传一律拒绝（`NP.file.sensitive_denied`，审计 `denied`）；`sensitive` = `yml/yaml/properties/json/toml/ini/conf/cfg/xml` → 允许读写，响应/列表标记 `sensitive`；其余 `normal`。`list` 会列出 secret 条目的名称与分级（不返回内容）。
+- 滥用防护（FR-XS-25）：文件请求与其他远程动作共用 `remote_limits`（来源 `module` 的令牌桶 + 并发上限）；超限在受理前拒绝、审计 `denied`、读请求回 `query.answer` 失败 / 写与上传回 `node.result` 失败（`NP.limit.rate_limited` / `NP.limit.concurrency_exceeded`）；上传会话另有 `file_interface.max_concurrent` 上限。
+- 审计（FR-XS-12 / AC-XS-07 / AC-XS-27）：文件请求每个只记一条最终审计，`action` 为 `remote.file.read`/`remote.file.write`/`remote.file.upload`，`target` 为 `op:path`（上传含 `upload_id`），`result` 为 `ok`/`error`/`denied`（越权、敏感、上传会话上限、限流拒绝均 `denied`），不记 `accepted`；`trace_id` 取 `event_id`；控制台/节点日志对拒绝输出 `[MCDR] 文件读取/写入/上传被拒绝：...（NP.file.*：...）`。
+- 限制（当前原型）：不提供删除/重命名/移动/目录创建操作（操作集合仅列目录、读取、写入、分片上传；写/上传会原子覆盖已有文件）；写入/上传不保留旧文件版本；节点崩溃可能残留隐藏临时文件（正常 finish/abort/超时清理）；不自动创建白名单根目录；模块授权交集与用户身份在模块侧，节点只强制白名单/敏感/限额/审计。
+- 测试：`file_interface` 单元 5 个（配置/能力/路径规范化 + 符号链接逃逸、读/列目录/限制/敏感、原子写/越权/敏感/大小、上传会话顺序/并发/超时/中止/敏感、审计目标格式）；`atlas-cli` e2e 3 个（读/列目录/写/分片上传/越权/敏感 + 审计 verify；文件限流复用 `remote_limits`；默认空白名单全部拒绝）；`atlas-link` 能力清单单测 1 个（仅配置后出现 file.*）。

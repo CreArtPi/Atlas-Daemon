@@ -72,6 +72,17 @@ remote_limits:
   rate_per_second: 20
   burst: 40
   max_concurrent: 32
+# 受限目录文件接口（FR-XS-12 M1 / FR-XS-25）：模块访问节点白名单目录的降级通道（读/列目录/原子写/分片上传）。
+# 白名单为空 = 全部拒绝且不上报 file.read@1/file.write@1/file.upload@1 能力；文件请求同时受 remote_limits 限流。
+file_interface:
+  enabled: true
+  allowed_roots: []          # 节点侧白名单根目录（绝对路径或相对 <workdir>；空 = 全部拒绝）
+  max_read_bytes: 524288     # 单次读取上限（字节；默认 512 KiB）
+  max_write_bytes: 524288    # 单次写入上限（字节；默认 512 KiB）
+  chunk_size: 262144         # 分片大小上限（字节；默认 256 KiB）
+  max_upload_bytes: 67108864 # 分片上传总大小上限（字节；默认 64 MiB）
+  max_concurrent: 2          # 同时活跃分片上传会话上限（0 = 不限）
+  upload_idle_timeout_seconds: 600
 # 模块长期不可达时的自治模式（FR-XS-23）：心跳阈值 + 不可达超过阈值后进入自治模式（0=不进入）。
 autonomy:
   enabled: true

@@ -88,6 +88,8 @@ pub struct LinkOptions {
     pub gate_timeout_ms: u64,
     /// 日志上报配置（`log_report:` 段；`enabled` 同时决定 `log.report@1` 能力）。
     pub log_report: LogReportOptions,
+    /// 文件接口能力增量（`file.read@1`/`file.write@1`/`file.upload@1`；仅 `file_interface` 启用且白名单非空时非空）。
+    pub file_capabilities: Vec<String>,
     /// 节点状态快照（主循环每轮刷新；链路线程在状态变更时读取并写入 `node.status@v1` 载荷）。
     pub status_snapshot: Arc<Mutex<NodeStatusSnapshot>>,
     /// 心跳状态机配置（FR-XS-23：来自 `autonomy.heartbeat_*`；判降级/判离线阈值感知）。
@@ -178,7 +180,8 @@ impl NodeStatusSnapshot {
 }
 
 /// 模块下发的受控动作 / 查询（原型；均携带下行事件 ID，回填 `related_event_id`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 注：文件接口动作携带任意 CBOR 载荷（`Cbor` 不实现 `Eq`），因此仅派生 `PartialEq`。
+#[derive(Debug, Clone, PartialEq)]
 pub enum InboundAction {
     /// `console.command@v1`：原始控制台命令（写入服务端 stdin）。
     ConsoleCommand { event_id: String, command: String },
@@ -211,6 +214,12 @@ pub enum InboundAction {
         message: String,
         trace_id: Option<String>,
     },
+    /// `file.read@v1`：受限目录列目录/读取（FR-XS-12 M1；响应 `query.answer@v1`，`component=file`）。
+    FileRead { event_id: String, payload: Cbor },
+    /// `file.write@v1`：受限目录原子写入（响应 `node.result@v1`，`component=file`）。
+    FileWrite { event_id: String, payload: Cbor },
+    /// `file.upload@v1`：受限目录分片上传（`begin`/`chunk`/`finish`/`abort`；响应 `node.result@v1`）。
+    FileUpload { event_id: String, payload: Cbor },
 }
 
 /// 动作执行结果（主循环 → 链路线程 → `node.result@v1`）。
@@ -701,6 +710,25 @@ fn mark_ready(ready: &Arc<(Mutex<bool>, Condvar)>) {
     cvar.notify_all();
 }
 
+/// 构造 Hello 能力清单（AC-XS-14 / FR-XS-12 M1）：基础十项 + 可选 `log.report@1` + 文件接口三项。
+fn node_capabilities(options: &LinkOptions) -> Vec<String> {
+    let mut capabilities = vec![
+        "console.command@1".to_owned(),
+        "console.server@1".to_owned(),
+        "console.reload@1".to_owned(),
+        "event.report@1".to_owned(),
+        "event.bridge@1".to_owned(),
+        "player.observe@1".to_owned(),
+        "gate.request@1".to_owned(),
+        "query.answer@1".to_owned(),
+    ];
+    if options.log_report.enabled {
+        capabilities.push("log.report@1".to_owned());
+    }
+    capabilities.extend(options.file_capabilities.iter().cloned());
+    capabilities
+}
+
 fn run_link_thread(
     options: LinkOptions,
     rx: Receiver<GateAsk>,
@@ -716,20 +744,9 @@ fn run_link_thread(
     ready: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<Mutex<LinkMetrics>>,
 ) {
-    // 能力清单：仅上报节点实际具备且启用的能力（AC-XS-14）；`log.report@1` 随日志上报开关。
-    let mut capabilities = vec![
-        "console.command@1".to_owned(),
-        "console.server@1".to_owned(),
-        "console.reload@1".to_owned(),
-        "event.report@1".to_owned(),
-        "event.bridge@1".to_owned(),
-        "player.observe@1".to_owned(),
-        "gate.request@1".to_owned(),
-        "query.answer@1".to_owned(),
-    ];
-    if options.log_report.enabled {
-        capabilities.push("log.report@1".to_owned());
-    }
+    // 能力清单：仅上报节点实际具备且启用的能力（AC-XS-14）；`log.report@1` 随日志上报开关，
+    // `file.read@1`/`file.write@1`/`file.upload@1` 随文件接口启用且白名单非空（FR-XS-12 M1）。
+    let capabilities = node_capabilities(&options);
     let config = LinkConfig {
         addr: options.addr.clone(),
         node_id: options.node_id.clone(),
@@ -957,6 +974,18 @@ fn run_link_thread(
                         })
                     }
                 }
+                "file.read@v1" => Some(InboundAction::FileRead {
+                    event_id: event_id.clone(),
+                    payload: envelope.payload.clone(),
+                }),
+                "file.write@v1" => Some(InboundAction::FileWrite {
+                    event_id: event_id.clone(),
+                    payload: envelope.payload.clone(),
+                }),
+                "file.upload@v1" => Some(InboundAction::FileUpload {
+                    event_id: event_id.clone(),
+                    payload: envelope.payload.clone(),
+                }),
                 "perm.apply@v1" => match parse_permission_payload(&envelope.payload) {
                     Ok(payload) => Some(InboundAction::PermApply {
                         event_id: event_id.clone(),
@@ -1658,8 +1687,29 @@ mod tests {
             default_allow: true,
             gate_timeout_ms: 5_000,
             log_report,
+            file_capabilities: Vec::new(),
             status_snapshot: Arc::new(Mutex::new(NodeStatusSnapshot::default())),
             heartbeat: HeartbeatConfig::default(),
+        }
+    }
+
+    #[test]
+    fn node_capabilities_include_file_interface_only_when_configured() {
+        let mut options = test_options(LogReportOptions::default());
+        let base = node_capabilities(&options);
+        assert!(!base.iter().any(|cap| cap.starts_with("file.")), "{base:?}");
+        assert!(base.contains(&"event.report@1".to_owned()));
+        options.file_capabilities = vec![
+            "file.read@1".to_owned(),
+            "file.write@1".to_owned(),
+            "file.upload@1".to_owned(),
+        ];
+        let with_files = node_capabilities(&options);
+        for capability in ["file.read@1", "file.write@1", "file.upload@1"] {
+            assert!(
+                with_files.contains(&capability.to_owned()),
+                "{capability} missing: {with_files:?}"
+            );
         }
     }
 

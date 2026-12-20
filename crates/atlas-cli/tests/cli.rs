@@ -7471,3 +7471,474 @@ exit 0\n";
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn run_file_interface_read_list_write_upload_and_audit() {
+    // FR-XS-12 M1：白名单内列目录/读取/原子写/分片上传；越权与敏感文件拒绝并写审计。
+    let mock = spawn_cli_mock(true);
+    let state = Arc::clone(&mock.state);
+    let read_req = |op: &str, path: &str| {
+        (
+            "file.read@v1".to_owned(),
+            Cbor::map([
+                ("op", Cbor::text(op.to_owned())),
+                ("path", Cbor::text(path.to_owned())),
+            ]),
+        )
+    };
+    let write_req = |path: &str, data: &[u8]| {
+        (
+            "file.write@v1".to_owned(),
+            Cbor::map([
+                ("path", Cbor::text(path.to_owned())),
+                ("data", Cbor::Bytes(data.to_vec())),
+            ]),
+        )
+    };
+    let upload_req = |fields: Vec<(&str, Cbor)>| ("file.upload@v1".to_owned(), Cbor::map(fields));
+    let events = vec![
+        write_req("server/hello.txt", b"hello"),
+        read_req("read", "server/hello.txt"),
+        read_req("list", "server"),
+        upload_req(vec![
+            ("op", Cbor::text("begin")),
+            ("upload_id", Cbor::text("up1")),
+            ("path", Cbor::text("server/world/level.dat")),
+            ("total_size", Cbor::UInt(11)),
+        ]),
+        upload_req(vec![
+            ("op", Cbor::text("chunk")),
+            ("upload_id", Cbor::text("up1")),
+            ("offset", Cbor::UInt(0)),
+            ("data", Cbor::Bytes(b"hello ".to_vec())),
+        ]),
+        upload_req(vec![
+            ("op", Cbor::text("chunk")),
+            ("upload_id", Cbor::text("up1")),
+            ("offset", Cbor::UInt(6)),
+            ("data", Cbor::Bytes(b"world".to_vec())),
+        ]),
+        upload_req(vec![
+            ("op", Cbor::text("finish")),
+            ("upload_id", Cbor::text("up1")),
+        ]),
+        read_req("read", "server/../config.yml"),
+        write_req("server/node.key", b"secret"),
+    ];
+    mock.state.lock().unwrap().inject_events = events;
+    let dir = temp_dir("file-interface-ok");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n\
+remote_limits:\n  enabled: true\n  rate_per_second: 100\n  burst: 100\n  max_concurrent: 32\n\
+file_interface:\n  enabled: true\n  allowed_roots:\n    - server\n  chunk_size: 262144\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2800));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    mock.finish();
+    let envelopes = state.lock().unwrap().envelopes.clone();
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    // 控制台可见越权/敏感拒绝日志（FR-XS-12 / AC-XS-07）。
+    assert!(
+        stdout.contains("[MCDR] 文件读取被拒绝：server/../config.yml（NP.file.outside_whitelist"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 文件写入被拒绝：server/node.key（NP.file.sensitive_denied"),
+        "stdout={stdout}"
+    );
+    // 磁盘结果：写入、分片上传原子落盘；无临时文件；敏感/越权未落盘。
+    assert_eq!(
+        fs::read(dir.join("server").join("hello.txt")).unwrap(),
+        b"hello"
+    );
+    assert_eq!(
+        fs::read(dir.join("server").join("world").join("level.dat")).unwrap(),
+        b"hello world"
+    );
+    assert!(!dir.join("server").join("node.key").exists());
+    let leftovers: Vec<String> = fs::read_dir(dir.join("server").join("world"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".atlas-"))
+        .collect();
+    assert!(leftovers.is_empty(), "临时文件未清理：{leftovers:?}");
+
+    // 响应：读/列目录走 query.answer@v1（component=file），写/上传走 node.result@v1。
+    let answers: Vec<&EventEnvelope> = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "query.answer@v1")
+        .collect();
+    assert_eq!(answers.len(), 3, "读成功 + 列目录 + 越权失败：{answers:?}");
+    let read_ok = answers
+        .iter()
+        .find(|envelope| {
+            envelope.payload.get("kind").and_then(Cbor::as_text) == Some("file_read")
+                && envelope.payload.get("ok").and_then(Cbor::as_bool) == Some(true)
+        })
+        .expect("file_read ok");
+    let read_data = read_ok
+        .payload
+        .get("data")
+        .and_then(Cbor::as_map)
+        .expect("data map");
+    let field = |map: &[(Cbor, Cbor)], key: &str| -> Option<Cbor> {
+        map.iter()
+            .find(|(k, _)| k.as_text() == Some(key))
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        field(read_data, "data").and_then(|value| value.as_bytes().map(|bytes| bytes.to_vec())),
+        Some(b"hello".to_vec())
+    );
+    assert_eq!(
+        field(read_data, "sensitivity").and_then(|value| value.as_text().map(str::to_owned)),
+        Some("normal".to_owned())
+    );
+    assert_eq!(read_ok.source.component.as_deref(), Some("file"));
+    let list_ok = answers
+        .iter()
+        .find(|envelope| {
+            envelope.payload.get("kind").and_then(Cbor::as_text) == Some("file_list")
+                && envelope.payload.get("ok").and_then(Cbor::as_bool) == Some(true)
+        })
+        .expect("file_list ok");
+    let list_data = list_ok
+        .payload
+        .get("data")
+        .and_then(Cbor::as_map)
+        .expect("list data");
+    let entries = field(list_data, "entries")
+        .and_then(|value| value.as_array().map(|items| items.to_vec()))
+        .expect("entries");
+    let entry_names: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(Cbor::as_text).map(str::to_owned))
+        .collect();
+    assert!(
+        entry_names.contains(&"hello.txt".to_owned()),
+        "list 在写入后、上传前执行：{entry_names:?}"
+    );
+    let denied_read = answers
+        .iter()
+        .find(|envelope| envelope.payload.get("ok").and_then(Cbor::as_bool) == Some(false))
+        .expect("denied read answer");
+    assert_eq!(
+        denied_read
+            .payload
+            .get("error_code")
+            .and_then(Cbor::as_text),
+        Some("NP.file.outside_whitelist")
+    );
+    assert_eq!(denied_read.source.component.as_deref(), Some("file"));
+
+    let results: Vec<&EventEnvelope> = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "node.result@v1")
+        .collect();
+    // 写成功 1 + begin 1 + chunk 2 + finish 1 + 敏感写失败 1 = 6。
+    assert_eq!(results.len(), 6, "results={results:?}");
+    let result_counts = |ok: bool| {
+        results
+            .iter()
+            .filter(|envelope| {
+                envelope.payload.get("result").and_then(Cbor::as_text)
+                    == Some(if ok { "success" } else { "failed" })
+            })
+            .count()
+    };
+    assert_eq!(result_counts(true), 5);
+    assert_eq!(result_counts(false), 1);
+    for envelope in &results {
+        assert_eq!(envelope.source.component.as_deref(), Some("file"));
+        assert!(envelope
+            .payload
+            .get("related_event_id")
+            .and_then(Cbor::as_text)
+            .is_some());
+    }
+    let denied_write = results
+        .iter()
+        .find(|envelope| {
+            envelope.payload.get("error_code").and_then(Cbor::as_text)
+                == Some("NP.file.sensitive_denied")
+        })
+        .expect("sensitive write rejected");
+    assert_eq!(
+        denied_write.payload.get("result").and_then(Cbor::as_text),
+        Some("failed")
+    );
+
+    // 审计：文件请求只记最终结果（ok/error/denied），不记 accepted；越权/敏感记 denied。
+    assert_eq!(audit_result_counts(&dir, "remote.file.read", "ok"), 2);
+    assert_eq!(audit_result_counts(&dir, "remote.file.read", "denied"), 1);
+    assert_eq!(audit_result_counts(&dir, "remote.file.read", "accepted"), 0);
+    assert_eq!(audit_result_counts(&dir, "remote.file.write", "ok"), 1);
+    assert_eq!(audit_result_counts(&dir, "remote.file.write", "denied"), 1);
+    assert_eq!(
+        audit_result_counts(&dir, "remote.file.write", "accepted"),
+        0
+    );
+    assert_eq!(audit_result_counts(&dir, "remote.file.upload", "ok"), 4);
+    assert_eq!(
+        audit_result_counts(&dir, "remote.file.upload", "accepted"),
+        0
+    );
+    let verify = Command::new(bin())
+        .args(["audit", "verify", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "audit verify failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_file_interface_rate_limit_reuses_remote_limiter_and_audits() {
+    // FR-XS-25：文件请求复用 remote_limits（按来源令牌桶）；超限拒绝、写审计、读请求回 query.answer 失败。
+    let mock = spawn_cli_mock(true);
+    let state = Arc::clone(&mock.state);
+    let read = |path: &str| {
+        (
+            "file.read@v1".to_owned(),
+            Cbor::map([
+                ("op", Cbor::text("read")),
+                ("path", Cbor::text(path.to_owned())),
+            ]),
+        )
+    };
+    mock.state.lock().unwrap().inject_events = vec![
+        read("server/a.txt"),
+        read("server/a.txt"),
+        read("server/a.txt"),
+    ];
+    let dir = temp_dir("file-interface-limit");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fs::write(dir.join("server").join("a.txt"), b"abc").unwrap();
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n\
+remote_limits:\n  enabled: true\n  rate_per_second: 1\n  burst: 2\n  max_concurrent: 32\n\
+file_interface:\n  enabled: true\n  allowed_roots:\n    - server\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2800));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    mock.finish();
+    let envelopes = state.lock().unwrap().envelopes.clone();
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("[MCDR] 远程指令被拒绝：remote.file.read（速率超限；source=module；error_code=NP.limit.rate_limited）"),
+        "stdout={stdout}"
+    );
+    let answers: Vec<&EventEnvelope> = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "query.answer@v1")
+        .collect();
+    assert_eq!(answers.len(), 3, "2 成功 + 1 限流失败：{answers:?}");
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|envelope| envelope.payload.get("ok").and_then(Cbor::as_bool) == Some(true))
+            .count(),
+        2
+    );
+    let limited = answers
+        .iter()
+        .find(|envelope| envelope.payload.get("ok").and_then(Cbor::as_bool) == Some(false))
+        .expect("rate-limited answer");
+    assert_eq!(
+        limited.payload.get("error_code").and_then(Cbor::as_text),
+        Some("NP.limit.rate_limited")
+    );
+    assert_eq!(
+        limited.payload.get("kind").and_then(Cbor::as_text),
+        Some("file_read")
+    );
+    assert_eq!(limited.source.component.as_deref(), Some("file"));
+    // 文件请求只记最终审计：2 ok + 1 denied；被限流的请求没有 accepted。
+    assert_eq!(audit_result_counts(&dir, "remote.file.read", "ok"), 2);
+    assert_eq!(audit_result_counts(&dir, "remote.file.read", "denied"), 1);
+    assert_eq!(audit_result_counts(&dir, "remote.file.read", "accepted"), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_file_interface_disabled_by_default_with_empty_whitelist() {
+    // 默认配置 allowed_roots 为空：全部拒绝（NP.file.disabled），不落盘、审计 denied。
+    let mock = spawn_cli_mock(true);
+    let state = Arc::clone(&mock.state);
+    mock.state.lock().unwrap().inject_events = vec![
+        (
+            "file.read@v1".to_owned(),
+            Cbor::map([
+                ("op", Cbor::text("read")),
+                ("path", Cbor::text("server/a.txt")),
+            ]),
+        ),
+        (
+            "file.write@v1".to_owned(),
+            Cbor::map([
+                ("path", Cbor::text("server/b.txt")),
+                ("data", Cbor::Bytes(b"x".to_vec())),
+            ]),
+        ),
+    ];
+    let dir = temp_dir("file-interface-default");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fs::write(dir.join("server").join("a.txt"), b"abc").unwrap();
+    // 保留 init 默认配置（含 file_interface.allowed_roots: []），仅补启动命令。
+    let default_config = fs::read_to_string(dir.join("config.yml")).unwrap();
+    assert!(
+        default_config.contains("file_interface:"),
+        "{default_config}"
+    );
+    assert!(
+        default_config.contains("allowed_roots: []"),
+        "{default_config}"
+    );
+    let server_command = write_fake_server(&dir);
+    let updated = default_config.replacen(
+        "server_start_command: \"\"",
+        &format!("server_start_command: {server_command}"),
+        1,
+    );
+    fs::write(dir.join("config.yml"), updated).unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2800));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    mock.finish();
+    let envelopes = state.lock().unwrap().envelopes.clone();
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    let answers: Vec<&EventEnvelope> = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "query.answer@v1")
+        .collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(
+        answers[0].payload.get("error_code").and_then(Cbor::as_text),
+        Some("NP.file.disabled")
+    );
+    let results: Vec<&EventEnvelope> = envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "node.result@v1")
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0].payload.get("error_code").and_then(Cbor::as_text),
+        Some("NP.file.disabled")
+    );
+    assert!(!dir.join("server").join("b.txt").exists());
+    assert_eq!(audit_result_counts(&dir, "remote.file.read", "denied"), 1);
+    assert_eq!(audit_result_counts(&dir, "remote.file.write", "denied"), 1);
+    assert_eq!(audit_result_counts(&dir, "remote.file.read", "ok"), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
