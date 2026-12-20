@@ -720,6 +720,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
 - **日志处理器**仅 `vanilla` 风格；其余 MCDR 内置处理器（beta18/bukkit/forge/velocity/…）未实现。
 - **偏好设置**（`preference`）未实现；**玩家观察**已实现只读原型（在线列表/名称↔UUID；UUID 依赖服务端 `usercache.json`，无文件时 UUID 查询失败、在线列表不含 uuid；不含任何玩家处置）；`watchdog_threshold` 为占位；`.atlas/node.yml` 当前仅 `node_logs:` 段生效。
+- **异步事件监听器（FR-EVT-06，事件层）**：`EventBus::register_async`/`register_fallback_async` 注册；阻塞型事件（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）会等待异步监听器完成后再放行/返回（经 `dispatch` 或 `dispatch_blocking`），非阻塞事件异步监听器 fire-and-forget；原生插件回调仍同步，阻塞型事件仍走 gate（插件收不到总线阻塞事件，见 PLUGIN_DEV §7.1）；Python `async def` 映射依赖 FR-HOST-02/FR-PLG-12 运行时（未实现）。
 - **插件 host API**：事件回调/订阅/修改/全局取消（`event_set_payload`/`event_set_info_message`/`event_cancel`）、自定义事件注册/派发（`register_event`/`emit_event` + 总线兜底监听）、权限变更事件（`atlas.permission_changed`）、失败策略（时间窗/退避，宿主配置）、命令注册（自声明前缀/旧 ABI 默认 `!!`）/回复、命令参数规格/动态补全、配置读写（标量 + JSON 对象/数组 + 删除）、插件私有 KV（`store_*`）、沙箱文件（`file_*`）与沙箱外文件（`file_*_external`，允许根目录）、HTTP/HTTPS/异步 HTTP（`http_request`/`http_request_async`，允许列表；HTTPS 经 curl）、插件间 RPC（`rpc_export`/`call_plugin`/`atlas_on_rpc`/`atlas.rpc_reply`）、库插件热重载、权限查询/写入、`server.write`、一次性与周期定时任务（`schedule`/`schedule_every`/`cancel` + `atlas_on_timer`）、阻塞型事件裁决（`gate.decide`）、时钟（`now_ms`）、事件时间（`event_time_ms`）、运行时快照（`server_status`/`online_players`/`player_info`）、结构化事件字段（`event_field`）、生命周期事件派发、失败记录持久化、`atlas-plugin-sdk` 薄封装已可用；**未做**（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-EVO-03 迁移预检；FR-XS-23 自治模式；FR-XS-25 滥用防护；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 - **失败策略**：`FailurePolicy` 的 `window_ms`/`backoff_ms` 默认 0（关闭）；CLI 当前不暴露配置入口（嵌入宿主可设）；自动禁用退避期内显式 `load`/`reload`/`reloadall` 会被拒，需等退避到期（或重启节点）；命令回调失败仍不计入连续失败。
 - **事件载荷**为文本格式（`info:`/`player:` 等）原型；自定义事件载荷为 `EventPayload::Text`（`text:<payload>`）或 `EventPayload::Cbor`（`cbor:<hex>`，P15）；插件可修改生效载荷（`event_set_payload`/`event_set_info_message`）并全局取消（`event_cancel`）；插件转发优先级 500（先于默认 1000 内置监听器）；已执行监听器/模块上报不回滚；阻塞型事件裁决仅发生在 `run` 的组合 gate 中（模块拒绝不可被插件覆盖）；生命周期事件已派发（`plugin_loaded`/`plugin_unloaded`/`mcdr_start`），但插件不能自定义事件/修改事件；`!!help` 会列插件命令的完整触发词，但 `!!atlas` 根帮助不动态列插件命令；`!!atlas status` 不显示实时服务端 PID/状态（见 `run` 启动输出；插件可用 `server_status`）。
@@ -734,7 +735,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 388 个）
+# 工作区测试（当前 393 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1196,3 +1197,22 @@ cargo test -p atlas-cli --test cli
 - 指标清单新增：`atlas_autonomy_mode`（0/1）、`atlas_autonomy_offline_seconds`。
 - 边界：`--link` 未启用时不产生自治事件；模块侧在节点离线期间的权限变更排队与跨服消息重发由模块负责；节点侧不新增第二套远程指令/跨服消息缓冲。
 - 测试：`autonomy.rs` 单元（4：配置/心跳映射与夹取、心跳感知与进入/恢复退出/降级转离线、禁用与 0 阈值、权限待应用最新覆盖与撤销补写）；CLI e2e `run_autonomy_mode_enters_after_unreachable_threshold`（不可达 1 秒 → 心跳离线 + 进入自治日志）、`run_perm_apply_latest_snapshot_wins_and_revokes`（连续 v1/v2 → 最终 v2；Alice/Bob 被撤销、Carol 保留；两次 written 回报）；`metrics.rs` 渲染测试补充自治指标。
+
+### 11.37 P36 批次新增：异步事件监听器（FR-EVT-06，事件层；阻塞型事件等待）
+
+- 背景：FR-EVT-04/06 要求监听器按优先级升序执行，阻塞型事件等待全部回调（含异步监听器）完成，不因回调为异步而提前放行；FR-EVT-06 属映射层语义（Python `async def` 监听器），Python 运行时（FR-HOST-02/FR-PLG-12）当前未实现。本批次先落地**事件层原语**，供映射层/嵌入方接入。
+- API（`atlas_core::event::EventBus`）：
+  - `register_async(event, priority, owner, handler) -> Result<u64, EventError>`：注册异步监听器（`Handler` 在独立工作线程执行）；
+  - `register_fallback_async(priority, owner, handler) -> u64`：异步自定义事件兜底监听器；
+  - `async_listener_count(event) -> usize`：诊断/测试用；
+  - 优先级（默认 1000）/注册顺序 / `owner` 批量注销与同步监听器一致；`unregister`/`unregister_owner` 不强制中止已启动的异步任务。
+- 派发语义：
+  - **阻塞型事件**（事件名属于 `mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）：`dispatch` 自动等待；`dispatch_blocking` 强制等待（即使事件名非阻塞，用于映射层显式语义）。按 `(priority, id)` 升序执行；遇到异步监听器启动工作线程并 `join` 等待其完成后再执行后续监听器/返回；异步监听器对 `set_payload`/`cancel` 的修改对后续监听器可见；panic 被隔离并计入 `failed`；
+  - **非阻塞事件**：同步监听器内联执行；异步监听器启动后**不等待**（fire-and-forget），`dispatch` 立即返回；其修改/取消不保证影响后续监听器；panic 仍被隔离并记录到后台错误列表；
+  - `DispatchReport` 新增：`async_started`（启动数）、`async_awaited`（已等待数）、`async_pending`（未等待数）；`failed` 计同步 panic + 被等待的异步 panic/启动失败；非阻塞异步 panic 通过 `pending_errors()`/`take_errors()` 合并读取（`pending_errors` 现返回 `Vec<ListenerError>`）。
+- 边界与兼容：
+  - 原生 WASM 插件回调仍为同步（插件转发监听器仍同步注册，P8 事件修改/取消语义不变）；
+  - 阻塞型事件在节点插件路径仍只走 gate（`atlas_on_gate`；不进总线，插件收不到，见 PLUGIN_DEV §7.1）；本能力不会把阻塞事件广播给插件；未来 Python 映射层可将 `async def` 监听器注册为异步监听器，并在阻塞型事件释放前经 `dispatch_blocking`/gate 流程等待完成；
+  - 非阻塞事件的异步监听器不参与同步监听器的顺序保证（不等待）；如需顺序/修改可见请使用阻塞型事件或 `dispatch_blocking`；
+  - **FR-XS-25 文件接口部分仍未实现**：节点尚无 M1 文件接口（`file.read@1`/`file.write@1`/`file.upload@1`）；`remote_limits` 已按来源通用（`RemoteLimiter::admit(source, now, pending)`），文件接口落地时按来源复用同一限流器并写审计 `denied`，不得另立限流/字段集。
+- 测试：`crates/atlas-core/tests/event.rs` 新增 5 个（阻塞型异步监听器被等待且修改载荷对后续可见、阻塞型异步取消后续监听器、非阻塞异步不等待、异步 panic 隔离/记录、异步兜底监听器与 owner 注销）；既有事件测试更新 `DispatchReport` 字段。

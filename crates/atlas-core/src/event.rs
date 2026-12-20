@@ -10,8 +10,19 @@
 //!   触发该监听器后停止后续监听器）；插件转发监听器优先级 500，先于默认 1000 监听器执行，
 //!   因此插件可修改/取消 CLI 打印与日志采集等内置监听器所见的事件。
 //!
-//! 当前 `dispatch` 为同步执行，因此阻塞型事件天然等待全部回调；异步监听器（FR-EVT-06，P1）
-//! 尚未实现，后续增量再补。
+//! **异步事件监听器（FR-EVT-06，P1）**：
+//! - `EventBus::register_async` / `register_fallback_async` 注册异步监听器（`Handler` 在独立工作线程执行，
+//!   与同步监听器共用优先级/注册顺序排序，默认优先级仍为 1000）；
+//! - **阻塞型事件（`mcdr.server_start_pre` / `mcdr.server_stop` / `mcdr.mcdr_stop`）**
+//!   （无论经 `dispatch` 还是显式 `dispatch_blocking`）：按优先级顺序执行，遇到异步监听器会
+//!   **等待其完成**再继续后续监听器/返回；因此异步监听器对载荷的修改与取消对后续监听器可见，
+//!   **不会因回调为异步而提前放行**（FR-EVT-04/06）。异步监听器的 panic 被隔离并记录；
+//! - **非阻塞型事件**：同步监听器按优先级内联执行；异步监听器被启动后**不等待**（fire-and-forget），
+//!   因此 `dispatch` 不因异步回调阻塞；非阻塞事件上异步监听器的修改/取消不保证影响后续监听器，
+//!   其 panic 仍被隔离并记录到异步错误列表（`pending_errors`/`take_errors` 可见）；
+//! - 异步监听器可在派发过程中被注销（`unregister`/`unregister_owner`），已启动的异步任务不强制中止；
+//! - 说明：原生 WASM 插件回调仍为同步（其转发监听器仍同步注册）；本能力是事件层/映射层原语，
+//!   供 `atlas-python-compat`（MCDR `async def` 监听器）等异步扩展接入。
 
 use std::collections::HashMap;
 use std::fmt;
@@ -246,22 +257,32 @@ impl Event {
 /// 监听器：接收事件引用；返回 `()`。错误由 panic 隔离机制记录。
 pub type Handler = Arc<dyn Fn(&Event) + Send + Sync + 'static>;
 
+#[derive(Clone)]
 struct ListenerEntry {
     id: u64,
     priority: i32,
     owner: Option<String>,
     handler: Handler,
+    /// 异步监听器（FR-EVT-06）：在独立工作线程执行；阻塞型事件派发时被等待完成。
+    is_async: bool,
 }
 
 /// 一次 dispatch 的结果。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DispatchReport {
-    /// 触达的监听器数（含 panic 的）。
+    /// 触达的监听器数（含 panic 的；异步监听器按“已启动”计入）。
     pub delivered: usize,
-    /// 执行 panic 的监听器数。
+    /// 执行 panic / 无法启动的监听器数（同步监听器 + 被等待的异步监听器；
+    /// 非阻塞事件的 fire-and-forget 异步监听器失败不在此计，见 `async_pending` 与错误列表）。
     pub failed: usize,
     /// 事件被监听器全局取消（`Event::cancel`），后续监听器未执行。
     pub cancelled: bool,
+    /// 本次派发启动的异步监听器数（FR-EVT-06）。
+    pub async_started: usize,
+    /// 本次派发已等待完成的异步监听器数（阻塞型事件/`dispatch_blocking` 下等于已启动数）。
+    pub async_awaited: usize,
+    /// 本次派发启动但未等待的异步监听器数（非阻塞事件 fire-and-forget）。
+    pub async_pending: usize,
 }
 
 /// 被隔离的监听器异常。
@@ -284,6 +305,8 @@ pub struct EventBus {
     fallback_listeners: Vec<ListenerEntry>,
     next_id: u64,
     errors: Vec<ListenerError>,
+    /// fire-and-forget 异步监听器 panic 记录（后台线程写入；`pending_errors`/`take_errors` 合并读取）。
+    async_errors: Arc<Mutex<Vec<ListenerError>>>,
     dispatch_count: u64,
     dispatch_sum_us: u64,
     dispatch_latency_us: Vec<u64>,
@@ -309,17 +332,23 @@ impl EventBus {
         Self::default()
     }
 
-    /// 注册监听器。`priority` 缺省为 1000；`owner` 为所属插件 ID（用于按插件注销）。
-    pub fn register(
+    /// 校验事件名（注册监听器/兜底监听器共用）：非空且不含空白。
+    fn validate_event_name(event: &str) -> Result<(), EventError> {
+        if event.trim().is_empty() || event.chars().any(char::is_whitespace) {
+            return Err(EventError::InvalidName(event.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn push_listener(
         &mut self,
         event: &str,
         priority: Option<i32>,
         owner: Option<&str>,
         handler: Handler,
+        is_async: bool,
     ) -> Result<u64, EventError> {
-        if event.trim().is_empty() || event.chars().any(char::is_whitespace) {
-            return Err(EventError::InvalidName(event.to_owned()));
-        }
+        Self::validate_event_name(event)?;
         self.next_id += 1;
         let id = self.next_id;
         self.listeners
@@ -330,17 +359,43 @@ impl EventBus {
                 priority: priority.unwrap_or(1000),
                 owner: owner.map(str::to_owned),
                 handler,
+                is_async,
             });
         Ok(id)
     }
 
-    /// 注册自定义事件兜底监听器（仅对非内置/非 Atlas 自有事件生效；如插件的自定义事件转发器）。
-    /// `priority` 缺省 1000；`owner` 用于按 owner 批量注销。返回监听器 ID。
-    pub fn register_fallback(
+    /// 注册同步监听器。`priority` 缺省为 1000；`owner` 为所属插件 ID（用于按插件注销）。
+    pub fn register(
+        &mut self,
+        event: &str,
+        priority: Option<i32>,
+        owner: Option<&str>,
+        handler: Handler,
+    ) -> Result<u64, EventError> {
+        self.push_listener(event, priority, owner, handler, false)
+    }
+
+    /// 注册**异步**监听器（FR-EVT-06）：`handler` 在独立工作线程执行。
+    ///
+    /// - 阻塞型事件（或 `dispatch_blocking`）：按优先级顺序等待该监听器完成后才继续/返回；
+    /// - 非阻塞型事件：启动后不等待（fire-and-forget）；
+    /// - 优先级/注册顺序/owner 注销语义与同步监听器一致。
+    pub fn register_async(
+        &mut self,
+        event: &str,
+        priority: Option<i32>,
+        owner: Option<&str>,
+        handler: Handler,
+    ) -> Result<u64, EventError> {
+        self.push_listener(event, priority, owner, handler, true)
+    }
+
+    fn push_fallback(
         &mut self,
         priority: Option<i32>,
         owner: Option<&str>,
         handler: Handler,
+        is_async: bool,
     ) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
@@ -349,8 +404,49 @@ impl EventBus {
             priority: priority.unwrap_or(1000),
             owner: owner.map(str::to_owned),
             handler,
+            is_async,
         });
         id
+    }
+
+    /// 注册同步的自定义事件兜底监听器（仅对非内置/非 Atlas 自有事件生效；如插件的自定义事件转发器）。
+    /// `priority` 缺省 1000；`owner` 用于按 owner 批量注销。返回监听器 ID。
+    pub fn register_fallback(
+        &mut self,
+        priority: Option<i32>,
+        owner: Option<&str>,
+        handler: Handler,
+    ) -> u64 {
+        self.push_fallback(priority, owner, handler, false)
+    }
+
+    /// 注册**异步**的自定义事件兜底监听器（FR-EVT-06；语义同 [`EventBus::register_async`]）。
+    pub fn register_fallback_async(
+        &mut self,
+        priority: Option<i32>,
+        owner: Option<&str>,
+        handler: Handler,
+    ) -> u64 {
+        self.push_fallback(priority, owner, handler, true)
+    }
+
+    /// 某事件的异步监听器数量（诊断/测试用；自定义事件含异步兜底监听器）。
+    pub fn async_listener_count(&self, event: &str) -> usize {
+        let named = self
+            .listeners
+            .get(event)
+            .map(|entries| entries.iter().filter(|e| e.is_async).count())
+            .unwrap_or(0);
+        if is_custom_event(event) {
+            named
+                + self
+                    .fallback_listeners
+                    .iter()
+                    .filter(|e| e.is_async)
+                    .count()
+        } else {
+            named
+        }
     }
 
     /// 注销单个监听器（含兜底监听器）。
@@ -410,15 +506,38 @@ impl EventBus {
         entries.iter().map(|e| e.id).collect()
     }
 
-    /// 同步派发事件：按优先级升序调用全部监听器；返回触达数与失败数。
+    fn listener_error(event: &str, entry: &ListenerEntry, message: &str) -> ListenerError {
+        ListenerError {
+            event: event.to_owned(),
+            listener_id: entry.id,
+            owner: entry.owner.clone(),
+            message: message.to_owned(),
+        }
+    }
+
+    /// 派发事件：按优先级升序执行监听器；返回触达/失败/取消与异步统计。
     ///
-    /// 阻塞型事件与非阻塞型事件共用本入口：同步实现下阻塞型事件天然等待全部回调完成。
-    /// 监听器 panic 会被隔离、记录到错误列表，不中断后续监听器。
+    /// - 阻塞型事件（`event.is_blocking()`）：等待全部同步与异步监听器完成后再返回
+    ///   （FR-EVT-04/06；异步监听器按优先级顺序逐一等待，修改/取消对后续监听器可见）；
+    /// - 非阻塞型事件：同步监听器内联执行；异步监听器启动后不等待（fire-and-forget）。
+    /// - 监听器 panic 被隔离并记录；不中断后续监听器。
     pub fn dispatch(&mut self, event: &Event) -> DispatchReport {
+        let wait_async = event.is_blocking();
+        self.dispatch_with_mode(event, wait_async)
+    }
+
+    /// 阻塞型事件派发入口：即使事件名不在阻塞清单中也强制等待全部异步监听器（显式语义）。
+    /// 供映射层/嵌入方在阻塞型事件释放前调用，确保“不因回调为异步而提前放行”。
+    pub fn dispatch_blocking(&mut self, event: &Event) -> DispatchReport {
+        self.dispatch_with_mode(event, true)
+    }
+
+    fn dispatch_with_mode(&mut self, event: &Event, wait_async: bool) -> DispatchReport {
         let started = std::time::Instant::now();
         let mut report = DispatchReport::default();
         let mut local_errors = Vec::new();
-        {
+        // 已注册条目按 (priority, id) 排序；克隆条目（handler 为 Arc，开销小）避免与 &mut self 借用冲突。
+        let ordered: Vec<ListenerEntry> = {
             let named = self
                 .listeners
                 .get(&event.name)
@@ -429,30 +548,104 @@ impl EventBus {
             } else {
                 &[]
             };
-            if named.is_empty() && fallbacks.is_empty() {
-                let elapsed = started.elapsed().as_micros() as u64;
-                self.record_dispatch_latency(elapsed);
-                return report;
-            }
-            let mut ordered: Vec<&ListenerEntry> = named.iter().chain(fallbacks.iter()).collect();
+            let mut ordered: Vec<ListenerEntry> =
+                named.iter().chain(fallbacks.iter()).cloned().collect();
             ordered.sort_by_key(|e| (e.priority, e.id));
-            for entry in ordered {
+            ordered
+        };
+        if ordered.is_empty() {
+            let elapsed = started.elapsed().as_micros() as u64;
+            self.record_dispatch_latency(elapsed);
+            return report;
+        }
+        for entry in ordered {
+            if entry.is_async {
                 report.delivered += 1;
-                let result = catch_unwind(AssertUnwindSafe(|| (entry.handler)(event)));
-                if result.is_err() {
-                    report.failed += 1;
-                    local_errors.push(ListenerError {
-                        event: event.name.clone(),
-                        listener_id: entry.id,
-                        owner: entry.owner.clone(),
-                        message: "listener panicked".to_owned(),
+                report.async_started += 1;
+                let handler = Arc::clone(&entry.handler);
+                let event_clone = event.clone();
+                let event_name = event.name.clone();
+                let owner = entry.owner.clone();
+                let listener_id = entry.id;
+                let async_errors = Arc::clone(&self.async_errors);
+                let spawn_result = std::thread::Builder::new()
+                    .name("atlas-async-listener".to_owned())
+                    .spawn(move || -> bool {
+                        // 返回 true 表示 panic（错误已记入共享异步错误列表）。
+                        let result = catch_unwind(AssertUnwindSafe(|| (handler)(&event_clone)));
+                        if result.is_err() {
+                            if let Ok(mut errors) = async_errors.lock() {
+                                errors.push(ListenerError {
+                                    event: event_name,
+                                    listener_id,
+                                    owner,
+                                    message: "async listener panicked".to_owned(),
+                                });
+                            } else {
+                                // 锁中毒（仅测试极端场景）：仍报告 panic。
+                            }
+                            return true;
+                        }
+                        false
                     });
+                match spawn_result {
+                    Ok(handle) => {
+                        if wait_async {
+                            match handle.join() {
+                                Ok(panicked) => {
+                                    if panicked {
+                                        report.failed += 1;
+                                    }
+                                }
+                                Err(_) => {
+                                    report.failed += 1;
+                                    local_errors.push(ListenerError {
+                                        event: event.name.clone(),
+                                        listener_id: entry.id,
+                                        owner: entry.owner.clone(),
+                                        message: "async listener thread panicked".to_owned(),
+                                    });
+                                }
+                            }
+                            report.async_awaited += 1;
+                        } else {
+                            // 非阻塞：不等待；panic 由线程内 catch_unwind 写入 async_errors。
+                            report.async_pending += 1;
+                            continue;
+                        }
+                    }
+                    Err(error) => {
+                        report.failed += 1;
+                        local_errors.push(ListenerError {
+                            event: event.name.clone(),
+                            listener_id: entry.id,
+                            owner: entry.owner.clone(),
+                            message: format!("async listener spawn failed: {error}"),
+                        });
+                        report.async_awaited += usize::from(wait_async);
+                    }
                 }
-                // 全局取消：监听器可置位 `event.cancel()`，后续监听器（含内置/兜底）不再执行。
+                // 阻塞型：异步监听器已完成；其修改/取消对后续监听器生效。
                 if event.is_cancelled() {
                     report.cancelled = true;
                     break;
                 }
+                continue;
+            }
+            report.delivered += 1;
+            let result = catch_unwind(AssertUnwindSafe(|| (entry.handler)(event)));
+            if result.is_err() {
+                report.failed += 1;
+                local_errors.push(Self::listener_error(
+                    &event.name,
+                    &entry,
+                    "listener panicked",
+                ));
+            }
+            // 全局取消：监听器可置位 `event.cancel()`，后续监听器（含内置/兜底）不再执行。
+            if event.is_cancelled() {
+                report.cancelled = true;
+                break;
             }
         }
         self.errors.extend(local_errors);
@@ -491,17 +684,22 @@ impl EventBus {
         }
     }
 
-    /// 阻塞型事件派发入口（语义与 `dispatch` 相同，显式标注用途）。
-    pub fn dispatch_blocking(&mut self, event: &Event) -> DispatchReport {
-        self.dispatch(event)
+    /// 当前全部监听器错误（同步错误 + 已完成/已记录的后台异步监听器错误；不清空）。
+    pub fn pending_errors(&self) -> Vec<ListenerError> {
+        let mut all = self.errors.clone();
+        if let Ok(async_errors) = self.async_errors.lock() {
+            all.extend(async_errors.iter().cloned());
+        }
+        all
     }
 
-    pub fn pending_errors(&self) -> &[ListenerError] {
-        &self.errors
-    }
-
+    /// 取走全部监听器错误（同步 + 异步；清空）。
     pub fn take_errors(&mut self) -> Vec<ListenerError> {
-        std::mem::take(&mut self.errors)
+        let mut all = std::mem::take(&mut self.errors);
+        if let Ok(mut async_errors) = self.async_errors.lock() {
+            all.extend(std::mem::take(&mut *async_errors));
+        }
+        all
     }
 }
 

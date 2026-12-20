@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P35 批次 + 开发者模式边界 + 节点自监控 + 远程限流 + 自治模式 + server/ 布局 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P36 批次 + 开发者模式边界 + 节点自监控 + 远程限流 + 自治模式 + server/ 布局 + 异步监听器 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **388 通过 / 0 失败**（core 93、link 67、plugin 104、plugin-sdk 2、cli 122 = 51 单元 + 71 集成）。
+- 测试：`cargo test --workspace` → **393 通过 / 0 失败**（core 98、link 67、plugin 104、plugin-sdk 2、cli 122 = 51 单元 + 71 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P36 异步事件监听器（FR-EVT-06 事件层）**：`event.rs` 新增 `ListenerEntry.is_async`、`register_async`/`register_fallback_async`/`async_listener_count`、`async_errors` 共享错误；`dispatch` 对阻塞型事件自动等待、`dispatch_blocking` 强制等待（按优先级逐一 join；修改/取消可见；panic 隔离计入 failed）；非阻塞事件异步监听器 fire-and-forget（`async_pending`；panic 后台记录）；`DispatchReport` 新增 `async_started`/`async_awaited`/`async_pending`；`pending_errors()->Vec`、`take_errors` 合并异步错误；原生插件仍同步、阻塞型事件仍只走 gate；测试 `tests/event.rs` +5（core 98）；FR-XS-25 文件接口限流仍依赖 M1 文件接口（`remote_limits` 通用限流器复用）。
 - **P35 服务端目录分离**：`<workdir>/server/` 为 Minecraft 服务端工作目录；`init` 创建（幂等/不覆盖/冲突报错/Unix 尽量 0755），只建目录不下载/不改 eula；新 `config.yml` 默认 `working_directory: server`（相对 `<workdir>`）+ 示例启动命令注释 `java -Xmx2G -jar server.jar nogui`（`server_start_command` 仍空）；`Layout::server_dir()`；`NodeError::Layout`；`fill_config_defaults` 保证旧配置缺失 `working_directory` 不被补成 `server`（`NodeRuntime::load` 与 `!!atlas reload config` 共用），空/缺失保持继承 cwd；`run`/`cmd` 共用 `NodeRuntime::server_process_config()`（相对 workdir、绝对不变）；`init` 输出加 `server:`；`server/` 不进插件扫描/data 配额/`storage prune --data-orphans`/upgrade 备份清理；`logs/`/`audit`/`plugins/`/`data/`/`.atlas/` 位置不变；`examples/minimal-node` 与 walkthrough 改用 `server/`。
 - **P34 自治模式（FR-XS-23 节点侧）**：`config.yml` `autonomy.*`（enabled 默认 true；offline_downgrade_seconds 300；heartbeat interval/degraded/offline 10/30/90 → `LinkOptions.heartbeat`）；不可达（非 online）累计超阈值 → `[MCDR] …进入自治模式` + 指标 `atlas_autonomy_mode`/`atlas_autonomy_offline_seconds`；恢复 online 退出；`[autonomy] 心跳降级/离线` 日志；`PendingPermissions` 仅保留最新 `perm.apply@v1`，写入失败约 500ms 重试补写，成功回报 `perm.written@v1`，整表覆盖→撤销优先；远程积压用 `remote_limits`、跨服/日志缓冲用 outbox/日志队列；测试 `autonomy` 单元（4）、CLI e2e `run_autonomy_mode_enters_after_unreachable_threshold` / `run_perm_apply_latest_snapshot_wins_and_revokes`；`metrics` 渲染测试补充指标。
 - **P33 远程指令滥用防护（FR-XS-25）**：`config.yml` `remote_limits.*`（enabled 默认 true；rate 20/s、burst 40、max_concurrent 32；0=关闭对应限制）；按来源（当前 `module`）令牌桶限速 + 并发上限（当前动作 + 队列待执行）；超限不执行：审计 `denied`、`[MCDR] 远程指令被拒绝：...`、`node.result@v1` 失败（`NP.limit.rate_limited`/`NP.limit.concurrency_exceeded`，`source.component=limit`）；`link.rs` 增加 `pending_actions` 计数；`remote_limits.rs`；测试 `remote_limits` 单元（3）、CLI e2e `run_remote_rate_limit_rejects_and_audits` / `run_remote_concurrency_limit_rejects_and_audits`。
@@ -69,7 +70,7 @@ docs/    FEATURE_GUIDE.md（全部功能使用指南）、USAGE.md（使用/ABI/
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 388 通过
+cargo test --workspace                      # 当前 393 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -105,13 +106,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍缺：剩余（按需求文档）：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 388，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 393，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -148,7 +149,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 
 > P0 批次（时钟/server_write/permission_set/一次性定时任务/动态补全/事件取消与裁决/配置 JSON/失败持久化）已落地；以下为剩余项按优先级：
 0. **FR-PLG-15 manifest 配额**：已落地（P17）；**FR-PLG-16 签名信任根/吊销拉取缓存**：已落地（P18，见 USAGE §11.22 / PLUGIN_DEV §10.3）；**FR-CAP-03 磁盘配额与清理**：已落地（P19，见 USAGE §11.23 / PLUGIN_DEV §13）；**FR-EVO-03 迁移预检**：已落地（P20，见 USAGE §11.24 / PLUGIN_DEV §13）；**FR-XS-14 节点调试口**：已落地（P21，见 USAGE §11.25）；**FR-OPS-06 指标导出**：已落地（P22，见 USAGE §11.26）；**FR-SEC-01 审计日志**：已落地（P23，见 USAGE §11.27）；**FR-EVO-02 配置 schema 迁移**：已落地（P24，见 USAGE §11.28）；**FR-EVO-01 升级路径与自检**：已落地（P25，见 USAGE §11.29）；**FR-OPS-08 链路追踪标识**：已落地（P26，见 USAGE §11.30）；**FR-OPS-07 健康与就绪探针**：已落地（P27，见 USAGE §11.31）；**FR-EVO-05 原生插件 API 版本化**：已落地（P28，见 USAGE §11.32）。
-1. **异步事件监听器（FR-EVT-06）**：当前插件回调同步；后台 HTTP 仅 `http_request_async` 专用；通用异步监听器未实现。
+1. **异步事件监听器（FR-EVT-06）**：事件层已落地（P36：`EventBus::register_async`/`register_fallback_async`，阻塞型事件等待异步监听器、非阻塞 fire-and-forget、panic 隔离、`DispatchReport` 异步统计）；原生插件回调仍同步、阻塞型事件仍只走 gate；Python `async def` 映射依赖 FR-HOST-02/FR-PLG-12 运行时（未实现）。
 2. **玩家能力**：玩家观察（FR-EVT-07）已实现（在线列表/UUID/`player_info`）与权限查询（`permission_level`）；按需求文档不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 3. **模块侧能力/系统信息**：按架构 §4/§7，系统信息与文件管理由模块经主机通道/SSH 完成；节点宿主提供 `atlas.sysinfo` 仅供插件读取宿主视角（P16）。
 4. **大 payload 边界（FR-PLG-09/AC-PLG-11）**：当前经句柄传递即满足文档要求（不得穿过 WASM 线性内存边界）；未使用共享内存。
@@ -180,6 +181,12 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P36 异步监听器易错点：
+  - 阻塞型判定：`dispatch` 用 `event.is_blocking()` 决定等待；`dispatch_blocking` 强制等待（用于非阻塞名但需等待的场景/映射层显式语义）；非阻塞事件不等待异步监听器，异步修改/取消不保证影响后续监听器。
+  - 顺序：阻塞型事件按 `(priority,id)` 升序，遇到异步监听器 join 后再继续；异步监听器里的 `set_payload`/`cancel` 对后续监听器可见；非阻塞事件异步监听器在后台线程跑，同步监听器继续执行。
+  - 错误：同步 panic + 被等待的异步 panic 计入 `failed` 并写入 `errors`/`async_errors`；非阻塞异步 panic 无法计入返回的 `failed`，通过 `pending_errors()`（现返回 Vec）/`take_errors()` 读取；`DispatchReport` 新字段需在所有字面量中补齐（测试用 `..DispatchReport::default()`）。
+  - 原生插件转发监听器仍同步注册（P8 修改/取消语义不变）；阻塞型事件仍只走 gate（插件收不到）；不要把阻塞事件改为总线派发给插件。
+  - FR-XS-25 文件接口部分：M1 文件接口（`file.read/write/upload@1`）未实现前无法端到端接入；`remote_limits` 已按来源通用（`RemoteLimiter::admit`），文件接口落地时复用并写审计 `denied`，不得另立限流。
 - P35 服务端目录易错点：
   - 旧配置兼容：`working_directory` 缺失时 `fill_config_defaults` 必须排除默认 `server`（`NodeRuntime::load` 与 `builtin::reload_config` 共用），否则旧工作目录被静默迁移；显式 `""` 保持空；仅新 `init` 模板写 `server`。
   - `init` 冲突预检在写任何文件之前（`fs::symlink_metadata(server).is_ok() && !server.is_dir()` → `NodeError::Layout`），避免部分初始化；`server/` 已存在目录保持原样（不改权限/不删文件），仅新建时 Unix 设 0755。
@@ -351,18 +358,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（388）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（393）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 388 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 393 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
 ## 10. 最近一次大改（P28/P27/P26/P25/P24/P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+
+**P36 异步事件监听器（FR-EVT-06 事件层，本轮）**：`EventBus` 异步监听器（`register_async`/`register_fallback_async`）；阻塞型事件按优先级等待异步完成、非阻塞 fire-and-forget；`DispatchReport` 异步统计；panic 隔离/异步错误合并；测试 +5（core 98；合计 393）；文档更新 README/USAGE §11.37/FEATURE_GUIDE §7/PLUGIN_DEV §7.1.1/HANDOFF；FR-XS-25 文件接口限流仍待 M1 文件接口。
 
 **P35 服务端目录分离（本轮）**：`init` 创建 `<workdir>/server/`（幂等/冲突报错/Unix 0755）、新配置 `working_directory: server` 与启动命令示例；`Layout::server_dir`/`NodeError::Layout`/`fill_config_defaults` 保留旧配置空/缺失继承 cwd；`run`/`cmd` 共用解析；`server/` 不入插件扫描/清理/备份；测试 +6（core 93、cli 122 = 51 单元 + 71 集成，合计 388）；文档/示例/walkthrough 同步。
 
@@ -535,7 +544,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `EventPayload::Cbor(Vec<u8>)`；新增 `cbor_from_json`/`cbor_to_json`/`emit_event_cbor`（无新增权限；`emit_event_cbor` 复用 `event.listen`）。
 - CBOR 子集编解码迁至 `atlas-core::cbor`；`atlas-link::cbor` re-export 兼容。
 - 测试：317 总计含 P15 增量；新增 `p15_features.rs`（2）、CLI e2e `run_cbor_custom_event_payload`、夹具 `p15_cbor`/`p15_reader`。
-- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 ---
 
@@ -544,7 +553,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 新增依赖：`sysinfo = 0.31.4`（`default-features = false, features = ["system"]`，离线缓存可用）。
 - 新增导入 `sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 18 项）；JSON：host/cpu/memory/uptime_seconds/load_average/processes/node；约 100ms 阻塞采样。
 - 测试：当前 317（core 86、link 67、plugin 94、sdk 2、cli 68）；新增 `p16_features.rs`（2）、CLI e2e `run_sysinfo_host_api`、夹具 `p16_sysinfo.wat`。
-- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 ---
 
@@ -720,3 +729,12 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 边界：`server/` 不进插件扫描、`data/` 配额/孤儿清理、upgrade 备份/清理；`logs/`/`audit.log`/`plugins/`/`data/`/`.atlas/` 位置不变。
 - 测试：当前 388（core 93、link 67、plugin 104、sdk 2、cli 122 = 51 单元 + 71 集成）；新增 core 测试（init 幂等/冲突/working_directory 解析与旧兼容）、CLI e2e（init server/ 与 idempotent/prune、冲突报错、run cwd=server/）；`examples/minimal-node` 与 `walkthrough.py` 同步（`WALKTHROUGH OK`）。
 - 文档：README、USAGE §2.1/§2.2/§3.1/§8/§9、FEATURE_GUIDE §1.2/§1.3/§2/§4.1/§6/§11.1/§11.3/§13/§14、PLUGIN_DEV、HANDOFF。
+
+---
+
+## 附：P36 批次变更（2026-12-20 追加）
+
+- FR-EVT-06（事件层）：`EventBus::register_async`/`register_fallback_async`/`async_listener_count`；异步监听器独立线程执行，优先级/注册顺序/owner 注销同同步；阻塞型事件（`dispatch` 自动/`dispatch_blocking` 强制）按优先级等待异步监听器完成（修改/取消可见、不提前放行）；非阻塞事件 fire-and-forget；panic 隔离，`async_errors` 经 `pending_errors`/`take_errors` 合并；`DispatchReport` 新增 `async_started`/`async_awaited`/`async_pending`。
+- 边界：原生 WASM 插件回调仍同步、阻塞型事件仍只走 gate；Python `async def` 映射依赖 FR-HOST-02/FR-PLG-12 运行时（未实现）；FR-XS-25 文件接口限流仍依赖 M1 文件接口（`file.read/write/upload@1` 未实现；`remote_limits` 通用限流器可复用）。
+- 测试：当前 393（core 98、link 67、plugin 104、sdk 2、cli 122 = 51 单元 + 71 集成）；新增 `crates/atlas-core/tests/event.rs` 5 个异步监听器测试；既有 `DispatchReport` 字面量更新。
+- 文档：README、USAGE §9/§11.37、FEATURE_GUIDE §7/§14/§15、PLUGIN_DEV §7.1.1、HANDOFF。

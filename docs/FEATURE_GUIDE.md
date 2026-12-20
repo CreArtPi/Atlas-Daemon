@@ -1,6 +1,6 @@
 # Atlas 功能使用指南（当前全部可用功能）
 
-> 适用范围：本仓库当前 `main`（2026-12-20，P0–P35 批次，`cargo test --workspace` **388 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P36 批次，`cargo test --workspace` **393 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
 > 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
 > 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
 
@@ -30,7 +30,7 @@
 
 ```powershell
 cargo build --workspace --offline
-cargo test --workspace --offline     # 当前 388 通过
+cargo test --workspace --offline     # 当前 393 通过
 python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 ```
 
@@ -401,7 +401,7 @@ manifest `permissions` 只能声明以下已知权限（未知权限导致 manif
 - 阻塞型事件：`mcdr.server_start_pre`、`mcdr.server_stop`、`mcdr.mcdr_stop`；`run` 中由模块裁决（`--link` 的 `LinkGate`）或本地默认（放行；超时默认 5000 ms，模块不可达也放行）；插件可通过 `gate.decide` + `atlas_on_gate` 追加裁决（任一拒绝即拒绝）。
 - 插件订阅：`atlas.subscribe`；插件转发优先级 500（早于内置监听器 1000），可 `event_set_payload` / `event_set_info_message` 修改或 `event_cancel` 取消后续分发。
 - 自定义事件：`atlas.register_event(name)` + `atlas.emit_event(name, payload)`（或 CBOR 版 `emit_event_cbor`），名称规则见 PLUGIN_DEV §7；不得使用 `mcdr.*` 或保留前缀。
-- 异步事件监听器（FR-EVT-06）**尚未实现**：插件回调为同步执行，请保持回调快速返回。
+- **异步事件监听器（FR-EVT-06，事件层已实现）**：`EventBus::register_async` / `register_fallback_async` 注册（`Handler` 在独立工作线程执行，优先级/注册顺序/owner 注销同同步监听器）。**阻塞型事件**（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`；经 `dispatch` 或显式 `dispatch_blocking`）会按优先级顺序**等待异步监听器完成**后再继续/返回（修改载荷与全局取消对后续监听器可见，不因异步而提前放行）；**非阻塞事件**异步监听器 fire-and-forget（不阻塞 `dispatch`，修改/取消不保证影响后续）。`DispatchReport` 新增 `async_started`/`async_awaited`/`async_pending`；异步 panic 隔离并记录（`pending_errors`/`take_errors`）。原生 WASM 插件回调仍同步，阻塞型事件仍只走 gate（插件收不到总线阻塞事件）；Python `async def` 映射依赖 FR-HOST-02/FR-PLG-12 运行时（未实现）。
 
 ---
 
@@ -724,8 +724,10 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 按需求文档，以下功能**当前不可用**或仅为原型：
 
+- **异步事件监听器（P36）**：事件层 `EventBus` 异步监听器已实现（注册/阻塞型等待/非阻塞 fire-and-forget/panic 隔离/`DispatchReport` 异步统计）；Python `async def` 映射依赖未实现的 Python 运行时；原生插件回调仍同步；阻塞型事件仍只走 gate。
+- **FR-XS-25 文件接口限流**：依赖 M1 文件接口（`file.read@1`/`file.write@1`/`file.upload@1` 未实现）；远程指令限流已落地 P33，`remote_limits` 按来源通用，文件接口落地时复用同一限流器与审计。
 - **服务端目录（P35）**：`server/` 只是默认 `working_directory` 与用户 Minecraft 文件存放处；Atlas 不自动下载/安装/解压服务端、不修改 `eula.txt`；`server/` 不纳入插件扫描/数据配额/清理/升级备份；旧配置空/缺失 `working_directory` 不迁移。
-- **未实现的功能项**：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作（`atlas-python-compat` 仍为骨架）；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；FR-EVO-04 回滚到 MCDR 2.16.x 的完整兼容/清理清单；FR-CAP-04 自监控；`!!atlas preference` 子命令；Python 插件加载。
+- **未实现的功能项**：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作（`atlas-python-compat` 仍为骨架）；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；FR-EVO-04 回滚到 MCDR 2.16.x 的完整兼容/清理清单；FR-CAP-04 自监控；`!!atlas preference` 子命令；Python 插件加载。
 - **按需求文档不实现**：玩家处置（FR-EVT-07 / 架构 §7.1；`player.observe@v1` 仅只读观察；远程动作无 kick/ban/tellraw 等处置）。
 - **原型/占位行为**：
   - 远程动作审计 `actor=module`、`principal=atlas:module`（模块用户 ID 未接入）；远程动作审计记 `accepted`，执行结果看 `node.result@v1`/`node.error@v1`；仅控制台/远程动作/`cmd` 已接入审计，插件权限违规/失败尚未写入审计。
@@ -742,7 +744,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 ## 15. 验证与文档索引
 
-- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**388 通过**：core 93、link 67、plugin 104、plugin-sdk 2、cli 122 = 51 单元 + 71 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**393 通过**：core 98、link 67、plugin 104、plugin-sdk 2、cli 122 = 51 单元 + 71 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 - 本文与以下文档配合使用：
   - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
   - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。

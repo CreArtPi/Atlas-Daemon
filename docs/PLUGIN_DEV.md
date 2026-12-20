@@ -718,6 +718,15 @@ extern "C" {
 
 > 订阅这些未派发/不进入总线的事件不会报错，只是收不到；不要用它们做启停拦截或加载逻辑。启停拦截由 gate 负责（--link 时由模块裁决，否则本地放行），插件当前无拦截入口。
 
+### 7.1.1 异步事件监听器（FR-EVT-06，事件层；原生插件仍同步）
+
+- 原生 WASM 插件回调（`atlas_on_event`/`atlas_on_gate` 等）仍为**同步**；阻塞型事件在节点插件路径仍只走 `atlas_on_gate`（不进事件总线，见 §7.1）。
+- 事件层 `atlas_core::event::EventBus` 提供 `register_async` / `register_fallback_async`（`Handler` 在独立工作线程执行）供映射层/嵌入方使用：
+  - 阻塞型事件（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）经 `dispatch` 或 `dispatch_blocking` 派发时，按优先级顺序**等待异步监听器完成**后再继续/返回；修改载荷/全局取消对后续监听器可见；
+  - 非阻塞事件异步监听器 fire-and-forget（不阻塞派发，修改/取消不保证影响后续）；
+  - panic 隔离并记录；`DispatchReport` 含 `async_started`/`async_awaited`/`async_pending`。
+- Python `async def` 监听器映射（FR-EVT-06 完整语义）依赖 FR-HOST-02/FR-PLG-12 Python 运行时；当前 Python 插件不加载。
+
 ### 7.2 载荷类型与兼容文本格式
 
 | 类型 | SDK | 兼容文本载荷 | 说明 |
@@ -1067,7 +1076,7 @@ atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo.atlas 
 - **审计日志（FR-SEC-01）**：节点在 `logs/audit.log` 记录控制台命令与模块下发远程动作（JSONL + SHA-256 哈希链；`atlas-cli audit verify|export|tail`）；插件权限违规/失败当前记入失败记录与指标，尚未写入审计。
 - **指标导出（FR-OPS-06）**：`run` 可选启用 Prometheus `GET /metrics`（`metrics_enabled`/`metrics_bind`/`metrics_token`），包含插件回调耗时、trap/重建/失败计数；与日志上报独立；默认关闭。
 - **迁移预检（FR-EVO-03）**：`atlas-cli --developer-mode migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` 静态扫描插件目录（不加载插件/不启动服务端），报告未映射 host API、缺失依赖、旧 ABI、未签名与 Python 插件风险等级；发布前可作检查清单补充（不替代测试节点验证）。
-- **剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-EVO-03 迁移预检；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
+- **剩余（按需求文档）：FR-EVT-06 Python async def 映射（事件层异步监听器已落地 P36；Python 运行时 FR-HOST-02/FR-PLG-12 未实现）；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-EVO-03 迁移预检；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。**
 
 ---
 
