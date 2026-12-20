@@ -54,8 +54,20 @@ fn init_creates_layout_and_default_files() {
     assert!(dir.join(".atlas").join("node.yml").is_file());
     assert!(dir.join("plugins").is_dir());
     assert!(dir.join("logs").is_dir());
+    // 新增：Minecraft 服务端目录 + 默认 working_directory: server；初始化输出包含 server/。
+    assert!(dir.join("server").is_dir());
+    let init_out = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        init_out.contains("server:") && init_out.contains("server"),
+        "stdout={init_out}"
+    );
     let cfg = fs::read_to_string(dir.join("config.yml")).unwrap();
     assert!(cfg.contains("handler: vanilla"));
+    assert!(cfg.contains("working_directory: server"), "{cfg}");
+    assert!(
+        cfg.contains("java -Xmx2G -jar server.jar nogui"),
+        "config 示例启动命令缺失：{cfg}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -7292,5 +7304,170 @@ fn run_perm_apply_latest_snapshot_wins_and_revokes() {
         })
         .count();
     assert_eq!(accepted, 2, "audit={audit}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_creates_server_dir_idempotently_and_prunes_without_touching_server() {
+    let dir = init_dir("server-layout");
+    let server = dir.join("server");
+    assert!(server.is_dir(), "init 必须创建 server/");
+    // 用户把 Minecraft 服务端文件放入 server/。
+    fs::write(server.join("server.jar"), b"jar-content").unwrap();
+    fs::write(server.join("eula.txt"), "eula=true\n").unwrap();
+    fs::create_dir_all(server.join("world")).unwrap();
+    fs::write(server.join("world").join("level.dat"), b"world-content").unwrap();
+    // 根目录自定义配置/权限：重复 init 不得覆盖。
+    let custom_config =
+        "handler: paper\nworking_directory: \"\"\nserver_start_command: echo custom\n";
+    let custom_permission = "default_level: helper\n";
+    fs::write(dir.join("config.yml"), custom_config).unwrap();
+    fs::write(dir.join("permission.yml"), custom_permission).unwrap();
+
+    let again = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("config.yml")).unwrap(),
+        custom_config
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("permission.yml")).unwrap(),
+        custom_permission
+    );
+    assert_eq!(fs::read(server.join("server.jar")).unwrap(), b"jar-content");
+    assert_eq!(
+        fs::read_to_string(server.join("eula.txt")).unwrap(),
+        "eula=true\n"
+    );
+    assert_eq!(
+        fs::read(server.join("world").join("level.dat")).unwrap(),
+        b"world-content"
+    );
+
+    // storage prune --data-orphans 只处理 data/ 下的孤目录：不得删除/误判 server/。
+    fs::create_dir_all(dir.join("data").join("orphan")).unwrap();
+    fs::write(dir.join("data").join("orphan").join("x.json"), b"{}").unwrap();
+    let prune = Command::new(bin())
+        .args(["storage", "prune", "--dir"])
+        .arg(&dir)
+        .arg("--data-orphans")
+        .output()
+        .unwrap();
+    assert!(
+        prune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prune.stderr)
+    );
+    assert!(
+        !dir.join("data").join("orphan").exists(),
+        "孤数据目录应被清理"
+    );
+    assert!(
+        server.join("server.jar").is_file(),
+        "server/server.jar 不得被清理"
+    );
+    assert!(server.join("eula.txt").is_file());
+    assert!(server.join("world").join("level.dat").is_file());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_rejects_server_path_that_is_not_directory() {
+    let dir = temp_dir("init-server-conflict");
+    fs::write(dir.join("server"), b"user-file-not-dir").unwrap();
+    let out = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("不是目录"), "stderr={stderr}");
+    assert!(stderr.contains("server"), "stderr={stderr}");
+    assert_eq!(fs::read(dir.join("server")).unwrap(), b"user-file-not-dir");
+    assert!(!dir.join("config.yml").exists(), "冲突时不得部分初始化");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_service_uses_server_working_directory() {
+    let dir = init_dir("run-server-cwd");
+    let server_dir = dir.join("server");
+    assert!(server_dir.is_dir());
+    // 在 server/ 内放置假服务端；启动命令用相对脚本名，只有 cwd 为 <workdir>/server 才能启动。
+    #[cfg(windows)]
+    let command = {
+        let script = "Set-Content -Path cwd_marker.txt -Value 'server-cwd'\n\
+Write-Output '[12:00:00] [Server thread/INFO]: Custom server started'\n\
+while ($true) {\n\
+    $line = [Console]::In.ReadLine()\n\
+    if ($line -eq $null) { break }\n\
+    if ($line -eq 'stop') { Write-Output '[12:00:00] [Server thread/INFO]: Stopping server'; exit 0 }\n\
+    Write-Output ('[12:00:00] [Server thread/INFO]: echo ' + $line)\n\
+}\n";
+        fs::write(server_dir.join("fake_server.ps1"), script).unwrap();
+        "powershell -NoProfile -ExecutionPolicy Bypass -File fake_server.ps1".to_owned()
+    };
+    #[cfg(not(windows))]
+    let command = {
+        let script = "echo server-cwd > cwd_marker.txt\n\
+echo '[12:00:00] [Server thread/INFO]: Custom server started'\n\
+while IFS= read -r line; do\n\
+  if [ \"$line\" = \"stop\" ]; then echo '[12:00:00] [Server thread/INFO]: Stopping server'; exit 0; fi\n\
+  echo \"[12:00:00] [Server thread/INFO]: echo $line\"\n\
+done\n\
+exit 0\n";
+        fs::write(server_dir.join("fake_server.sh"), script).unwrap();
+        "sh fake_server.sh".to_owned()
+    };
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nworking_directory: server\nserver_start_command: {command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("服务端已启动"), "stdout={stdout}");
+    // 子进程 cwd 必须是 <workdir>/server：相对脚本可执行，且标记文件写到 server/ 而非根目录。
+    assert!(
+        server_dir.join("cwd_marker.txt").is_file(),
+        "工作目录未指向 server/：stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        !dir.join("cwd_marker.txt").exists(),
+        "服务端进程不应在节点根目录运行"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

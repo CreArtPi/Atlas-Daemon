@@ -1057,6 +1057,7 @@ atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo.atlas 
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
 - **健康/就绪探针（FR-OPS-07）**：`run` 可选启用独立回环端口 `GET /healthz`（存活）与 `/readyz`（就绪，含服务端/插件状态）；默认关闭；无鉴权、无写操作。
 - **链路追踪（FR-OPS-08）**：模块下发 `event.bridge@v1` 可带 `trace_id`；节点在 `logs/MCDR.log`（`[bridge] ... (trace_id=...)`）与审计 `trace_id` 中记录同一 ID；本地插件收到的 `atlas.bridge_message` 事件载荷仍为消息文本（暂不含 trace）。
+- **服务端目录（P35）**：Minecraft 服务端文件位于 `<workdir>/server/`（默认 `working_directory: server`）；插件配置/数据仍在根目录 `config/`、`data/`；`server/` 不是插件扫描目录，也不属于插件数据配额/清理范围。
 - **自治模式（FR-XS-23 节点侧）**：模块不可达超阈值进入自治（日志+指标）；`autonomy.heartbeat_*` 配置心跳阈值；`perm.apply@v1` 写入失败延后补写（最新快照覆盖、撤销优先）；插件运行不受影响。
 - **远程指令滥用防护（FR-XS-25）**：模块下行动作受 `remote_limits` 限流（来源维度；超限回 `node.result@v1` 失败 `NP.limit.*` 并写审计 `denied`）；插件 `atlas.file_*` 属沙箱权限/配额，不受该限流器管理。
 - **节点自监控（FR-CAP-04）**：`self_monitor.*` 周期采样内存/句柄/磁盘/队列深度，超阈值写日志并上报 `node.resources@v1`（P2）；与插件无直接接口（插件可用 `atlas.sysinfo` 与自身配额/失败策略）。

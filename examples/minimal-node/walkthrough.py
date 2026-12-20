@@ -92,10 +92,21 @@ def main() -> int:
     print("== 1. 初始化工作目录与复制示例文件 ==")
     code, out, err = run_cli(cli, ["init", "--dir", workdir])
     check(code == 0 and (workdir / "config.yml").exists(), "atlas-cli init", failures, out + err)
+    # 新布局：初始化创建 server/；默认 config.yml 的 working_directory 为 server，并给出启动命令示例。
+    check((workdir / "server").is_dir(), "init 创建 server/ 目录", failures, out + err)
+    default_cfg = (workdir / "config.yml").read_text(encoding="utf-8")
+    check(
+        "working_directory: server" in default_cfg
+        and "java -Xmx2G -jar server.jar nogui" in default_cfg,
+        "init 默认 working_directory: server 与启动命令示例",
+        failures,
+        default_cfg,
+    )
     config_src = EXAMPLE_DIR / ("config.windows.yml" if IS_WINDOWS else "config.unix.yml")
     shutil.copy2(config_src, workdir / "config.yml")
+    # Minecraft 服务端文件（示例为假服务端）放入 server/；配置中的启动命令在 server/ 下执行。
     server_src = EXAMPLE_DIR / ("fake-server.ps1" if IS_WINDOWS else "fake-server.sh")
-    shutil.copy2(server_src, workdir / server_src.name)
+    shutil.copy2(server_src, workdir / "server" / server_src.name)
     shutil.copytree(EXAMPLE_DIR / "plugins", workdir / "plugins", dirs_exist_ok=True)
     print(f"  workdir: {workdir}")
 

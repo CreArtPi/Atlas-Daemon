@@ -27,7 +27,7 @@ use crate::command::{
     CommandContext, CommandError, CommandNode, CommandSource, CommandTree, PermissionResolver,
 };
 use crate::config::Config;
-use crate::node::{NodeRuntime, DEFAULT_CONFIG_YAML};
+use crate::node::NodeRuntime;
 use crate::permission::{PermissionFile, PermissionLevel};
 use crate::plugin::{PluginCommandInfo, PluginControl, PluginControlOutcome};
 
@@ -806,8 +806,8 @@ fn reload_config(runtime: &mut NodeRuntime) -> Result<String, String> {
     let path = runtime.layout.config_yml();
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut config = Config::parse(&text).map_err(|e| e.to_string())?;
-    let defaults = Config::parse(DEFAULT_CONFIG_YAML).map_err(|e| e.to_string())?;
-    if config.fill_defaults(&defaults) {
+    // 旧配置缺失 working_directory 时保持“继承进程 cwd”，不补入新默认 server。
+    if crate::node::fill_config_defaults(&mut config).map_err(|e| e.to_string())? {
         std::fs::write(&path, config.to_yaml()).map_err(|e| e.to_string())?;
     }
     runtime.config = config;

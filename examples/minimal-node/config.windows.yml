@@ -1,10 +1,11 @@
 # Atlas 最小示例节点配置（Windows）——复制为工作目录中的 config.yml。
-# 服务端工作目录：`.` 表示节点工作目录本身（fake-server.ps1 与 config.yml 同目录）。
+# 布局：Atlas 节点配置在根目录；Minecraft（示例为假服务端）文件放在 server/ 子目录。
+# 服务端工作目录：server = <workdir>/server（fake-server.ps1 放在 server/ 下，启动命令在 server/ 下执行）。
 schema_version: 1
 handler: vanilla
 server_start_command: powershell -NoProfile -ExecutionPolicy Bypass -File fake-server.ps1
 server_stop_command: stop
-working_directory: .
+working_directory: server
 plugin_directories:
   - plugins
 watchdog_threshold: 10

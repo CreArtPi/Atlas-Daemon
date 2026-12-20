@@ -9,7 +9,7 @@
 | 文件 | 用途 |
 |-|-|
 | `fake-server.ps1` / `fake-server.sh` | 示例用「最小服务端」：启动打印 vanilla `Done (...)` 行；读 stdin：`stop` 退出，`println <文本>` 回显一行（模拟游戏内聊天/日志），其他行回显 `echo <行>` |
-| `config.windows.yml` / `config.unix.yml` | 示例节点配置（复制为工作目录的 `config.yml`）；`working_directory: .` 使服务端以节点工作目录为 cwd 启动 |
+| `config.windows.yml` / `config.unix.yml` | 示例节点配置（复制为工作目录的 `config.yml`）；`working_directory: server` 使服务端以 `<workdir>/server` 为 cwd 启动（`fake-server.*` 需放入 `server/`） |
 | `plugins/demo/manifest.yml` | 示例插件清单（权限：`event.listen`、`command.register`、`config.read`、`config.write`） |
 | `plugins/demo/plugin.wat` | 示例插件源码（WAT，可直接阅读；演示配置读写、命令注册/回复、事件日志） |
 | `plugins/demo/plugin.wasm` | 由 `plugin.wat` 编译出的 WASM（579 字节；已提交，无需自己编译） |
@@ -35,12 +35,12 @@ python examples/minimal-node/walkthrough.py
 > 假设仓库根目录为当前目录；示例工作目录用 `D:\atlas-demo`（可换成任意路径）。
 
 ```powershell
-# 1) 初始化（生成 config.yml / permission.yml / plugins/ / config/ / logs/ / .atlas/）
+# 1) 初始化（生成 config.yml / permission.yml / plugins/ / config/ / logs/ / .atlas/ 与 server/）
 target\debug\atlas-cli.exe init --dir D:\atlas-demo
 
 # 2) 放入示例配置、假服务端与示例插件
 Copy-Item examples\minimal-node\config.windows.yml D:\atlas-demo\config.yml
-Copy-Item examples\minimal-node\fake-server.ps1 D:\atlas-demo\fake-server.ps1
+Copy-Item examples\minimal-node\fake-server.ps1 D:\atlas-demo\server\fake-server.ps1
 Copy-Item examples\minimal-node\plugins\demo D:\atlas-demo\plugins\demo -Recurse
 
 # 3) 启动前校验插件（manifest/权限/签名）
@@ -48,7 +48,7 @@ target\debug\atlas-cli.exe --developer-mode plugin validate D:\atlas-demo\plugin
 #   → valid: ... (id=demo, version=1.0.0, ...) / permissions: event.listen, command.register, config.read, config.write
 #   → signature: unsigned [policy=warn]（未签名告警但仍加载；签名见「可选：打包与签名」）
 
-# 4) 启动节点（会自动启动假服务端并加载插件；在任意 cwd 执行均可，working_directory=. 按节点工作目录解析）
+# 4) 启动节点（会自动启动假服务端并加载插件；在任意 cwd 执行均可，working_directory=server 解析为 <workdir>/server）
 target\debug\atlas-cli.exe run --dir D:\atlas-demo
 ```
 
@@ -121,7 +121,7 @@ target\debug\atlas-cli.exe --developer-mode plugin validate D:\atlas-demo\demo.s
 
 ## 换成真实 Minecraft 服务端
 
-1. 编辑 `config.yml`：`handler: vanilla`（当前原型仅 vanilla 风格日志解析）；`server_start_command` 改成真实启动命令（如 `java -Xmx2G -jar server.jar nogui`）；`server_stop_command: stop`；`working_directory` 指向服务端目录（相对节点工作目录或绝对路径；留空则继承节点进程当前目录）。
+1. 把 Minecraft 服务端文件（`server.jar`、`eula.txt`、`world/` 等）放入 `<workdir>/server/`；编辑 `config.yml`：`handler: vanilla`（当前原型仅 vanilla 风格日志解析）；`server_start_command` 改成真实启动命令（如 `java -Xmx2G -jar server.jar nogui`，在 `server/` 下执行，不要写 `server/server.jar`）；`server_stop_command: stop`；`working_directory` 指向服务端目录（相对节点工作目录或绝对路径；留空则继承节点进程当前目录）。
 2. 插件放到 `plugins/`（`.atlas` 或开发目录）。
 3. 真实服务端需支持 `tell <player> ...`（游戏内命令回复原型使用 `tell`，不是 MCDR 的 `tellraw`）与 vanilla 日志格式（`<player> message`、`Done (...)` 等）。
 

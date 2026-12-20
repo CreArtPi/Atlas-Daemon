@@ -229,6 +229,7 @@ fn cmd_init(dir: &str) -> i32 {
             println!("  config: {}", layout.config_yml().display());
             println!("  permission: {}", layout.permission_yml().display());
             println!("  node config: {}", layout.node_yml().display());
+            println!("  server: {}", layout.server_dir().display());
             0
         }
         Err(e) => {

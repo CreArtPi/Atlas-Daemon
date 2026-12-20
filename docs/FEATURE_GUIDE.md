@@ -1,6 +1,6 @@
 # Atlas 功能使用指南（当前全部可用功能）
 
-> 适用范围：本仓库当前 `main`（2026-12-20，P0–P34 批次，`cargo test --workspace` **382 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P35 批次，`cargo test --workspace` **388 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
 > 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
 > 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
 
@@ -30,7 +30,7 @@
 
 ```powershell
 cargo build --workspace --offline
-cargo test --workspace --offline     # 当前 382 通过
+cargo test --workspace --offline     # 当前 388 通过
 python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 ```
 
@@ -42,20 +42,27 @@ python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 atlas-cli init --dir D:\mc-atlas
 ```
 
-生成（不覆盖已有文件）：`config.yml`、`permission.yml`、`plugins/`、`config/`、`logs/`、`.atlas/node.yml`、`.atlas/keys/`、`.atlas/state/`、`.atlas/cache/`。
+生成（不覆盖已有文件）：`config.yml`、`permission.yml`、`plugins/`、`config/`、`data/`、`logs/`、`.atlas/node.yml`、`.atlas/keys/`、`.atlas/state/`、`.atlas/cache/` 与 **`server/`**（Minecraft 服务端工作目录）。
+
+- `server/` 只创建目录：**不下载/不安装/不解压 Minecraft 服务端，不修改 `eula.txt`**；重复 `init` 不覆盖 `config.yml`/`permission.yml` 与 `server/` 内任何文件；若 `server` 已存在但不是目录，`init` 明确报错且不做部分初始化（不覆盖）。
+- `init` 输出新增 `server: <workdir>/server` 一行；新建 `server/` 在 Unix 下尽量 0755。
 
 ### 1.3 配置服务端启动命令
 
-编辑 `D:\mc-atlas\config.yml`：
+把 Minecraft 服务端文件（`server.jar`、`eula.txt`、`world/` 等）放入 `D:\mc-atlas\server\`，再编辑 `D:\mc-atlas\config.yml`：
 
 ```yaml
 schema_version: 1
 handler: vanilla
 server_start_command: "java -Xmx2G -jar server.jar nogui"
 server_stop_command: stop
+working_directory: server      # 新 init 默认值：相对 <workdir> → <workdir>/server
 plugin_directories:
   - plugins
 ```
+
+- 启动命令在 `working_directory`（默认 `<workdir>/server/`）下执行：直接写 `server.jar`，**不要写 `server/server.jar`**。
+- 新 `init` 生成的 `config.yml` 已含 `working_directory: server` 与示例启动命令（注释形式；`server_start_command` 实际值仍留空，需你填写后才启动服务端，不会自动启动/下载）。
 
 ### 1.4 启动节点
 
@@ -91,8 +98,8 @@ atlas-cli run --dir D:\mc-atlas
 ## 2. 工作目录与文件布局
 
 ```text
-<workdir>/
-├─ config.yml               # 节点/服务端配置（MCDR 兼容键名；schema_version）
+<workdir>/                  # Atlas 节点根目录（config.yml 所在）
+├─ config.yml               # 节点/服务端配置（MCDR 兼容键名；schema_version；默认 working_directory: server）
 ├─ permission.yml           # 权限文件（MCDR 兼容；default_level + 五等级列表）
 ├─ plugins/                 # 原生插件：*.atlas 包 / 含 manifest.yml 的开发目录 / *.disabled
 ├─ config/<plugin_id>/      # 插件配置（config.yml；由宿主原子写入）
@@ -101,16 +108,25 @@ atlas-cli run --dir D:\mc-atlas
 │  ├─ MCDR.log              # 节点本地运行日志（按 UTC 日期；MCDR-<日期>[-N].log 轮转）
 │  ├─ audit.log             # 审计日志（JSONL + 哈希链；audit-<首ts>-<末ts>.log 轮转）
 │  └─ audit.anchor          # 审计锚点（保留期清理后链校验用）
-└─ .atlas/
-   ├─ node.yml              # 节点侧配置（schema_version、node_logs.*）
-   ├─ keys/node.key         # Ed25519 节点私钥（--link 首次生成；请备份）
-   ├─ state/                # outbox.cbor 等持久状态
-   └─ cache/                # 信任根/吊销拉取缓存等（可清理重建）
+├─ .atlas/
+│  ├─ node.yml              # 节点侧配置（schema_version、node_logs.*）
+│  ├─ keys/node.key         # Ed25519 节点私钥（--link 首次生成；请备份）
+│  ├─ state/                # outbox.cbor 等持久状态
+│  └─ cache/                # 信任根/吊销拉取缓存等（可清理重建）
+└─ server/                  # Minecraft 服务端工作目录（用户自行放入服务端文件；init 仅创建目录）
+   ├─ server.jar            # 用户自行放置（Atlas 不下载/不安装/不解压）
+   ├─ eula.txt              # 用户自行准备（Atlas 不修改）
+   ├─ world/
+   └─ ...
 ```
 
 说明：
 
-- `config.yml`、`permission.yml`、`plugins/`、`config/` 与 `logs/MCDR.log` 保持 MCDR 原位，`.atlas/` 只放节点侧 Atlas 自有文件。
+- **Atlas 节点软件/配置在根目录，Minecraft 服务端在 `server/`**：`atlas-cli` 可执行文件可在根目录或 PATH；`config.yml`、`permission.yml`、`plugins/`、`config/`、`data/`、`logs/`、`.atlas/` 均保持根目录原位（不随服务端移入 `server/`）。
+- 服务端启动命令在 `working_directory` 指定的目录下执行：新 `init` 默认 `server` → `<workdir>/server/`；因此命令直接写 `java -Xmx2G -jar server.jar nogui`，**不要写 `server/server.jar`**。
+- 旧配置兼容：`working_directory` 留空 `""` 或缺失该键时保持旧行为（继承节点进程当前目录），不自动迁移到 `server/`；`!!atlas reload config` 也不会把缺失键补成 `server`。
+- `init` 幂等且非破坏：已存在的 `config.yml`、`permission.yml`、`server/` 内文件（`server.jar`、`eula.txt`、`world/` 等）不会被覆盖/删除；`server` 存在但不是目录时明确报错、不覆盖、不做部分初始化。
+- `server/` 不加入插件扫描目录（`plugin_directories` 仍默认 `plugins`），不作为插件数据目录；`storage prune --data-orphans` 只处理 `data/` 下孤目录，不会删除/误判 `server/`；升级备份/清理清单也不包含 `server/`（用户数据）。
 - `logs/` 下三类日志：节点运行日志、审计日志、跨服追踪（当前跨服消息以 `[bridge] ...` 写入运行日志）；`.atlas/cache/` 可按配额/年龄清理。
 - 首次运行会补齐缺失默认值；配置 schema 版本见 §4.5。
 
@@ -181,9 +197,9 @@ atlas-cli upgrade backup --dir D:\mc-atlas --output D:\backups\before-upgrade --
 |-|-|-|
 | `schema_version` | `1` | 配置 schema 版本（缺失=0 旧配置，加载时自动迁移并备份，见 §4.5） |
 | `handler` | `vanilla` | 日志解析处理器；当前仅 `vanilla` |
-| `server_start_command` | `""` | 服务端启动命令（必填才能启动） |
+| `server_start_command` | `""` | 服务端启动命令（必填才能启动）；在 `working_directory` 下执行（默认 `server/`）；示例 `java -Xmx2G -jar server.jar nogui`，不要写 `server/server.jar` |
 | `server_stop_command` | `stop` | 优雅停止命令（写入服务端 stdin） |
-| `working_directory` | `""` | 服务端工作目录（相对节点目录或绝对路径；空=继承进程 cwd） |
+| `working_directory` | 新 `init` 为 `server`（旧配置缺省 `""`） | 服务端工作目录：相对路径基于 `<workdir>`（`server` → `<workdir>/server`），绝对路径按绝对；**旧配置空/缺失 = 继承进程 cwd（兼容，不自动迁移）** |
 | `plugin_directories` | `["plugins"]` | 插件扫描目录（改动需重启） |
 | `watchdog_threshold` | `10` | 占位键（未使用） |
 
@@ -348,7 +364,7 @@ manifest `permissions` 只能声明以下已知权限（未知权限导致 manif
 | `!!atlas plugin (plg) reload <id>` | 重载插件及已加载依赖闭包 |
 | `!!atlas plugin (plg) unload <id>` | 卸载（有已加载依赖者拒绝） |
 | `!!atlas plugin (plg) reloadall (ra)` | 加载/重载/卸载全部未禁用插件 |
-| `!!atlas server start` | 启动服务端（先经 `mcdr.server_start_pre` 裁决） |
+| `!!atlas server start` | 启动服务端（先经 `mcdr.server_start_pre` 裁决；子进程 cwd 为解析后的 `working_directory`，默认 `<workdir>/server/`） |
 | `!!atlas server stop` | 优雅停止服务端（`mcdr.server_stop` 裁决），节点继续运行 |
 | `!!atlas server stop_exit` | 停止服务端并退出节点 |
 | `!!atlas server exit` | 退出节点（服务端须已停止；`mcdr.mcdr_stop` 裁决） |
@@ -625,7 +641,7 @@ atlas-cli storage prune --dir D:\mc-atlas                 # 清理缓存（年�
 atlas-cli storage prune --dir D:\mc-atlas --data-orphans  # 另删无对应插件的数据目录（先列出）
 ```
 
-- 插件数据：`data/<id>/`（KV + 沙箱文件）受 `plugin_data_quota_mb` 限制；不自动删除插件数据。
+- 插件数据：`data/<id>/`（KV + 沙箱文件）受 `plugin_data_quota_mb` 限制；不自动删除插件数据。`storage prune --data-orphans` 只扫描 `data/` 下无对应插件的目录，**不会触碰 `server/`**（Minecraft 服务端文件）。
 - 缓存：`.atlas/cache/` 按 `cache_max_age_seconds` 与 `cache_quota_mb` 清理；启动时 `cache_cleanup_on_start` 自动执行。
 
 ### 11.2 迁移预检（FR-EVO-03，P20）
@@ -653,7 +669,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 - `check` 项：`config_schema`（待迁移 warn / 未来版本 block）、`plugins`（复用 `migrate scan`：high block / medium warn）、`protocol`（节点协议 1.0；`--target-protocol` 主版本不符 block、次版本差异 warn）、`node_layout`；block → 退出 1，`--strict` 下 warn 也 → 1。
 - `plan`：输出升级步骤、回滚步骤与**迁移期文件清理清单**（`config.yml.bak.*`、`node.yml.bak.*`、`plugins.before-rollback.*`、`.atlas/cache/*`、审计日志保留建议等）。
-- `backup`：目标目录不存在或为空；备份 `config.yml`、`permission.yml`、`.atlas/node.yml`（存在才备份；`--with-plugins` 另备 `plugins/`）并写 `backup.json`。
+- `backup`：目标目录不存在或为空；备份 `config.yml`、`permission.yml`、`.atlas/node.yml`（存在才备份；`--with-plugins` 另备 `plugins/`）并写 `backup.json`；**不备份/不清理 `server/`**（Minecraft 服务端文件由用户自行备份，且不属于迁移期产生文件）。
 - `rollback`：按清单原子恢复配置（临时文件 + rename）；`--with-plugins` 时先将当前 `plugins/` 重命名为 `plugins.before-rollback.<ts>` 再恢复备份插件；备份未含 plugins 时报错。
 
 ### 11.4 配置迁移（FR-EVO-02）
@@ -681,7 +697,11 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 | 现象 | 排查与处理 |
 |-|-|
-| `run` 立即退出并提示 `server_start_command` 为空 | 在 `config.yml` 填写 `server_start_command` |
+| `run` 立即退出并提示 `server_start_command` 为空 | 在 `config.yml` 填写 `server_start_command`（如 `java -Xmx2G -jar server.jar nogui`，在 `server/` 下执行） |
+| 服务端启动失败：找不到 `server.jar`/脚本 | 确认 Minecraft 服务端文件放在 `<workdir>/server/`，且命令**不要写** `server/server.jar`（默认 `working_directory: server` 时直接写 `server.jar`）；旧配置若 `working_directory` 为空/缺失会继承节点进程 cwd（需显式改 `server` 或绝对路径） |
+| 旧工作目录 `working_directory: ""` 仍按旧行为运行 | 预期兼容：空/缺失 = 继承节点进程当前目录，不自动迁移为 `server`；新布局请显式设 `working_directory: server` 并把服务端文件放入 `server/` |
+| `init` 报 `server 已存在但不是目录` | 目标路径下已有名为 `server` 的普通文件/链接；先移走该文件或改用其他 `--dir`（`init` 不会覆盖它，也不会做部分初始化） |
+| 重复 `init` 后 `server/` 文件不见了/被改 | 不应发生：`init` 幂等且不覆盖/不删除 `server/` 内任何文件；请检查是否用了不同 `--dir` 或人工清理 |
 | `config migration error` / 未来版本 | 检查 `schema_version`；当前最高 1；不要用更高版本配置启动旧程序；`migrate config --dry-run` 查看计划 |
 | 插件不加载：`manifest` 错误 | 检查 `id`/`version`/`entry`/`permissions`/`api_version`/`limits`；未知权限或非法 `api_version` 会拒绝；`atlas-cli --developer-mode plugin validate` |
 | 插件加载失败：主版本不兼容 / 高于当前宿主 | manifest `api_version` 与宿主 1.0 不匹配；改用 `api_version: "1.0"` 或升级宿主 |
@@ -704,6 +724,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 按需求文档，以下功能**当前不可用**或仅为原型：
 
+- **服务端目录（P35）**：`server/` 只是默认 `working_directory` 与用户 Minecraft 文件存放处；Atlas 不自动下载/安装/解压服务端、不修改 `eula.txt`；`server/` 不纳入插件扫描/数据配额/清理/升级备份；旧配置空/缺失 `working_directory` 不迁移。
 - **未实现的功能项**：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作（`atlas-python-compat` 仍为骨架）；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；FR-EVO-04 回滚到 MCDR 2.16.x 的完整兼容/清理清单；FR-CAP-04 自监控；`!!atlas preference` 子命令；Python 插件加载。
 - **按需求文档不实现**：玩家处置（FR-EVT-07 / 架构 §7.1；`player.observe@v1` 仅只读观察；远程动作无 kick/ban/tellraw 等处置）。
 - **原型/占位行为**：
@@ -721,7 +742,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 ## 15. 验证与文档索引
 
-- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**382 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 119 = 51 单元 + 68 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**388 通过**：core 93、link 67、plugin 104、plugin-sdk 2、cli 122 = 51 单元 + 71 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 - 本文与以下文档配合使用：
   - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
   - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。

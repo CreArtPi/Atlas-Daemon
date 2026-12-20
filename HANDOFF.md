@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P34 批次 + 开发者模式边界 + 节点自监控 + 远程限流 + 自治模式 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P35 批次 + 开发者模式边界 + 节点自监控 + 远程限流 + 自治模式 + server/ 布局 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **382 通过 / 0 失败**（core 90、link 67、plugin 104、plugin-sdk 2、cli 119 = 51 单元 + 68 集成）。
+- 测试：`cargo test --workspace` → **388 通过 / 0 失败**（core 93、link 67、plugin 104、plugin-sdk 2、cli 122 = 51 单元 + 71 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P35 服务端目录分离**：`<workdir>/server/` 为 Minecraft 服务端工作目录；`init` 创建（幂等/不覆盖/冲突报错/Unix 尽量 0755），只建目录不下载/不改 eula；新 `config.yml` 默认 `working_directory: server`（相对 `<workdir>`）+ 示例启动命令注释 `java -Xmx2G -jar server.jar nogui`（`server_start_command` 仍空）；`Layout::server_dir()`；`NodeError::Layout`；`fill_config_defaults` 保证旧配置缺失 `working_directory` 不被补成 `server`（`NodeRuntime::load` 与 `!!atlas reload config` 共用），空/缺失保持继承 cwd；`run`/`cmd` 共用 `NodeRuntime::server_process_config()`（相对 workdir、绝对不变）；`init` 输出加 `server:`；`server/` 不进插件扫描/data 配额/`storage prune --data-orphans`/upgrade 备份清理；`logs/`/`audit`/`plugins/`/`data/`/`.atlas/` 位置不变；`examples/minimal-node` 与 walkthrough 改用 `server/`。
 - **P34 自治模式（FR-XS-23 节点侧）**：`config.yml` `autonomy.*`（enabled 默认 true；offline_downgrade_seconds 300；heartbeat interval/degraded/offline 10/30/90 → `LinkOptions.heartbeat`）；不可达（非 online）累计超阈值 → `[MCDR] …进入自治模式` + 指标 `atlas_autonomy_mode`/`atlas_autonomy_offline_seconds`；恢复 online 退出；`[autonomy] 心跳降级/离线` 日志；`PendingPermissions` 仅保留最新 `perm.apply@v1`，写入失败约 500ms 重试补写，成功回报 `perm.written@v1`，整表覆盖→撤销优先；远程积压用 `remote_limits`、跨服/日志缓冲用 outbox/日志队列；测试 `autonomy` 单元（4）、CLI e2e `run_autonomy_mode_enters_after_unreachable_threshold` / `run_perm_apply_latest_snapshot_wins_and_revokes`；`metrics` 渲染测试补充指标。
 - **P33 远程指令滥用防护（FR-XS-25）**：`config.yml` `remote_limits.*`（enabled 默认 true；rate 20/s、burst 40、max_concurrent 32；0=关闭对应限制）；按来源（当前 `module`）令牌桶限速 + 并发上限（当前动作 + 队列待执行）；超限不执行：审计 `denied`、`[MCDR] 远程指令被拒绝：...`、`node.result@v1` 失败（`NP.limit.rate_limited`/`NP.limit.concurrency_exceeded`，`source.component=limit`）；`link.rs` 增加 `pending_actions` 计数；`remote_limits.rs`；测试 `remote_limits` 单元（3）、CLI e2e `run_remote_rate_limit_rejects_and_audits` / `run_remote_concurrency_limit_rejects_and_audits`。
 - **P32 节点自监控（FR-CAP-04）**：`config.yml` `self_monitor.*`（默认启用；interval 10s、memory 512MB、handles 4096、disk 2048MB、queue 800；0=关闭）；采样 `memory_rss_bytes`/`handle_count`/`disk_used_bytes`/`log_report_queue_depth`/`link_outbox_depth`（沿用 FR-MGR-02 资源字段）；超阈值写控制台 + `logs/MCDR.log`（`[self-monitor] 资源超阈值：...`）并上报 `node.resources@v1`（P2，可丢弃；`idempotency_key=node.resources:<event_id>`；字段+`exceeded`+`summary`+`sampled_at`+`node_pid`）；新增 `self_monitor.rs`、link `ResourceReport` 通道/信封；测试 `self_monitor` 单元（3）、`link` 信封单元（1）、CLI e2e `run_self_monitor_logs_and_reports_resources_when_exceeded`；既有链路测试允许列表加 `node.resources@v1`。
@@ -68,7 +69,7 @@ docs/    FEATURE_GUIDE.md（全部功能使用指南）、USAGE.md（使用/ABI/
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 382 通过
+cargo test --workspace                      # 当前 388 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -110,7 +111,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 382，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 388，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -179,6 +180,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P35 服务端目录易错点：
+  - 旧配置兼容：`working_directory` 缺失时 `fill_config_defaults` 必须排除默认 `server`（`NodeRuntime::load` 与 `builtin::reload_config` 共用），否则旧工作目录被静默迁移；显式 `""` 保持空；仅新 `init` 模板写 `server`。
+  - `init` 冲突预检在写任何文件之前（`fs::symlink_metadata(server).is_ok() && !server.is_dir()` → `NodeError::Layout`），避免部分初始化；`server/` 已存在目录保持原样（不改权限/不删文件），仅新建时 Unix 设 0755。
+  - `server_process_config()` 已是统一解析点（run/`NodeRuntime::start`/cmd 共用）；相对路径按 `<workdir>` 解析、绝对路径原样；空/缺失用 `ProcessConfig` 默认（继承 cwd）。
+  - Windows 测试里 YAML 绝对路径不要用双引号（反斜杠转义）；用未加引号的标量或单引号。
+  - `server/` 不加入 `plugin_directories`、`data/` 配额/孤儿清理、upgrade 备份/清理清单；`self_monitor.disk_used_bytes` 仅统计 `logs/+data/+.atlas/`（不含 `server/`）。
+  - walkthrough 示例：`fake-server.*` 放 `server/`，配置 `working_directory: server`，启动命令用相对脚本名（验证 cwd）。
 - P34 自治模式易错点：
   - `autonomy.heartbeat_*` 同时驱动链路 `HeartbeatConfig`（`LinkOptions.heartbeat`）与自治监视器；配置夹取保证 `interval ≤ degraded ≤ offline`；测试用短阈值（1/2/2 秒）触发。
   - 不可达计时从首次观察到非 `online`（degraded/offline）开始累计；`offline_downgrade_seconds=0` 不进入自治；`enabled=false` 无事件；无 `--link` 不产生事件；链路 metrics `state` 空串按 `offline` 处理。
@@ -343,18 +351,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（382）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（388）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 382 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 388 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
 ## 10. 最近一次大改（P28/P27/P26/P25/P24/P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+
+**P35 服务端目录分离（本轮）**：`init` 创建 `<workdir>/server/`（幂等/冲突报错/Unix 0755）、新配置 `working_directory: server` 与启动命令示例；`Layout::server_dir`/`NodeError::Layout`/`fill_config_defaults` 保留旧配置空/缺失继承 cwd；`run`/`cmd` 共用解析；`server/` 不入插件扫描/清理/备份；测试 +6（core 93、cli 122 = 51 单元 + 71 集成，合计 388）；文档/示例/walkthrough 同步。
 
 **P34 自治模式（FR-XS-23 节点侧，本轮）**：`autonomy.*` 心跳阈值 + 不可达超阈值进入自治（日志+指标）与恢复退出；`perm.apply@v1` 待应用最新覆盖/撤销优先/恢复补写；测试 +6（cli 119 = 51 单元 + 68 集成；合计 382）；文档更新 README/USAGE §3.1/§11.36/FEATURE_GUIDE §10.8/PLUGIN_DEV/HANDOFF。
 
@@ -698,3 +708,15 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 范围映射：远程指令积压/丢弃 → `remote_limits`（P33）；跨服消息缓冲/溢出 → outbox（P0/P1/P2）与日志队列；节点不另设第二套缓冲；模块侧离线排队/最终一致性不在本仓库。
 - 测试：当前 382（core 90、link 67、plugin 104、sdk 2、cli 119 = 51 单元 + 68 集成）；新增 `autonomy` 单元（4）、CLI e2e `run_autonomy_mode_enters_after_unreachable_threshold` / `run_perm_apply_latest_snapshot_wins_and_revokes`；`metrics` 渲染测试补充自治指标。
 - 文档：README、USAGE §3.1/§6/§11.36、FEATURE_GUIDE §3.1/§9/§10.8/§15、PLUGIN_DEV、HANDOFF。
+
+---
+
+## 附：P35 批次变更（2026-12-20 追加）
+
+- 布局：`<workdir>/server/` 为 Minecraft 服务端工作目录；Atlas 配置/插件/日志/数据仍在根目录。
+- `init`：创建 `server/`（幂等、不覆盖/不删文件、`server` 为文件时明确报错且不部分初始化、Unix 新建尽量 0755）；输出清单加 `server:`；不下载/不安装/不改 `eula.txt`。
+- 配置：`DEFAULT_CONFIG_YAML` 默认 `working_directory: server` + 示例启动命令注释 `java -Xmx2G -jar server.jar nogui`；`server_start_command` 仍默认空；`fill_config_defaults` 保留旧配置缺失 `working_directory` 不迁移（`NodeRuntime::load` 与 `!!atlas reload config` 共用）；空/缺失保持继承 cwd。
+- 服务端启动：`run`/`cmd` 共用 `NodeRuntime::server_process_config()`（相对 `<workdir>`、绝对原样）；子进程 cwd 默认 `<workdir>/server/`；stdin 停止命令行为不变。
+- 边界：`server/` 不进插件扫描、`data/` 配额/孤儿清理、upgrade 备份/清理；`logs/`/`audit.log`/`plugins/`/`data/`/`.atlas/` 位置不变。
+- 测试：当前 388（core 93、link 67、plugin 104、sdk 2、cli 122 = 51 单元 + 71 集成）；新增 core 测试（init 幂等/冲突/working_directory 解析与旧兼容）、CLI e2e（init server/ 与 idempotent/prune、冲突报错、run cwd=server/）；`examples/minimal-node` 与 `walkthrough.py` 同步（`WALKTHROUGH OK`）。
+- 文档：README、USAGE §2.1/§2.2/§3.1/§8/§9、FEATURE_GUIDE §1.2/§1.3/§2/§4.1/§6/§11.1/§11.3/§13/§14、PLUGIN_DEV、HANDOFF。

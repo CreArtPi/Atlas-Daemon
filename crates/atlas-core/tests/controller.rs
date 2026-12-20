@@ -741,10 +741,28 @@ fn working_directory_resolves_relative_to_workdir() {
     assert!(!controller.is_running());
     let _ = fs::remove_dir_all(&dir);
 
-    // `working_directory` 留空/缺失：不设置 cwd（继承节点进程当前目录，保持既有行为）。
+    // 旧配置 `working_directory` 留空/缺失：不设置 cwd（继承节点进程当前目录，保持既有行为）。
     let dir = temp_dir("working-dir-empty");
+    fs::write(
+        dir.join("config.yml"),
+        "handler: vanilla\nworking_directory: \"\"\nserver_start_command: echo ok\n",
+    )
+    .unwrap();
     let runtime = NodeRuntime::load(&dir).unwrap();
     assert!(runtime.server_process_config().cwd.is_none());
+    let _ = fs::remove_dir_all(&dir);
+
+    let dir = temp_dir("working-dir-missing");
+    fs::write(
+        dir.join("config.yml"),
+        "handler: vanilla\nserver_start_command: echo ok\n",
+    )
+    .unwrap();
+    let runtime = NodeRuntime::load(&dir).unwrap();
+    assert!(
+        runtime.server_process_config().cwd.is_none(),
+        "旧配置缺失 working_directory 不得迁移为 server"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

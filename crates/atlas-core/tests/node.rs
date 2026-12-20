@@ -34,6 +34,21 @@ fn init_layout_creates_mcdr_files_and_atlas_dirs() {
     assert!(dir.join("plugins").is_dir());
     assert!(dir.join("config").is_dir());
     assert!(dir.join("logs").is_dir());
+    // Minecraft 服务端目录 + 新默认配置（working_directory: server；示例启动命令在注释中）。
+    assert!(dir.join("server").is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join("server"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755, "新建 server/ 应尽量为 0755");
+    }
+    let cfg = fs::read_to_string(dir.join("config.yml")).unwrap();
+    assert!(cfg.contains("working_directory: server"), "{cfg}");
+    assert!(cfg.contains("java -Xmx2G -jar server.jar nogui"), "{cfg}");
     // Atlas 节点侧配置根。
     assert!(dir.join(".atlas").join("node.yml").is_file());
     assert!(dir.join(".atlas").join("keys").is_dir());
@@ -396,5 +411,136 @@ fn check_blocking_covers_stop_events_and_rejects_non_blocking_names() {
         other => panic!("unexpected error: {other:?}"),
     }
     assert_eq!(calls.lock().unwrap().len(), before);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_is_idempotent_and_preserves_server_files_and_config() {
+    let dir = temp_dir("init-idempotent");
+    let layout = init_layout(&dir).unwrap();
+    // 用户自备的 Minecraft 服务端文件与根配置文件。
+    let server = layout.server_dir();
+    fs::write(server.join("server.jar"), b"jar-bytes").unwrap();
+    fs::write(server.join("eula.txt"), "eula=true\n").unwrap();
+    fs::create_dir_all(server.join("world")).unwrap();
+    fs::write(server.join("world").join("level.dat"), b"world-bytes").unwrap();
+    let custom_config =
+        "handler: vanilla\nworking_directory: \"\"\nserver_start_command: echo custom\n";
+    let custom_permission = "default_level: guest\n";
+    fs::write(dir.join("config.yml"), custom_config).unwrap();
+    fs::write(dir.join("permission.yml"), custom_permission).unwrap();
+
+    // 重复 init：不覆盖 config.yml / permission.yml / server/ 内任何文件。
+    let layout2 = init_layout(&dir).unwrap();
+    assert_eq!(layout2.server_dir(), server);
+    assert_eq!(
+        fs::read_to_string(dir.join("config.yml")).unwrap(),
+        custom_config
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("permission.yml")).unwrap(),
+        custom_permission
+    );
+    assert_eq!(fs::read(server.join("server.jar")).unwrap(), b"jar-bytes");
+    assert_eq!(
+        fs::read_to_string(server.join("eula.txt")).unwrap(),
+        "eula=true\n"
+    );
+    assert_eq!(
+        fs::read(server.join("world").join("level.dat")).unwrap(),
+        b"world-bytes"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_rejects_server_path_that_is_not_directory() {
+    let dir = temp_dir("init-server-conflict");
+    fs::write(dir.join("server"), b"not-a-directory").unwrap();
+    let error = init_layout(&dir)
+        .expect_err("server 文件冲突必须明确报错")
+        .to_string();
+    assert!(error.contains("layout error"), "{error}");
+    assert!(error.contains("server"), "{error}");
+    assert!(error.contains("不是目录"), "{error}");
+    // 不覆盖、不做部分初始化。
+    assert_eq!(fs::read(dir.join("server")).unwrap(), b"not-a-directory");
+    assert!(!dir.join("config.yml").exists());
+    assert!(!dir.join("permission.yml").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn working_directory_defaults_relative_absolute_and_legacy_compat() {
+    // 1) 新 init 默认：server/（相对 <workdir> 解析）。
+    let dir = temp_dir("wd-default");
+    let runtime = NodeRuntime::load(&dir).unwrap();
+    assert_eq!(
+        runtime.server_process_config().cwd.as_deref(),
+        Some(dir.join("server").as_path())
+    );
+    assert!(dir.join("server").is_dir());
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2) 旧配置缺失 working_directory：不补入 server，保持继承进程 cwd；写回也不新增该键。
+    let dir = temp_dir("wd-legacy-missing");
+    fs::write(
+        dir.join("config.yml"),
+        "handler: vanilla\nserver_start_command: echo ok\n",
+    )
+    .unwrap();
+    let runtime = NodeRuntime::load(&dir).unwrap();
+    assert!(
+        runtime.server_process_config().cwd.is_none(),
+        "旧配置缺失 working_directory 应保持继承进程 cwd"
+    );
+    let written = fs::read_to_string(dir.join("config.yml")).unwrap();
+    assert!(
+        !written.contains("working_directory"),
+        "不得把旧配置迁移为 server：{written}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // 3) 旧配置显式 working_directory: ""：保持继承进程 cwd。
+    let dir = temp_dir("wd-legacy-empty");
+    fs::write(
+        dir.join("config.yml"),
+        "handler: vanilla\nworking_directory: \"\"\nserver_start_command: echo ok\n",
+    )
+    .unwrap();
+    let runtime = NodeRuntime::load(&dir).unwrap();
+    assert!(runtime.server_process_config().cwd.is_none());
+    let _ = fs::remove_dir_all(&dir);
+
+    // 4) 显式相对路径：基于 <workdir> 解析。
+    let dir = temp_dir("wd-relative");
+    fs::write(
+        dir.join("config.yml"),
+        "handler: vanilla\nworking_directory: custom_server\nserver_start_command: echo ok\n",
+    )
+    .unwrap();
+    let runtime = NodeRuntime::load(&dir).unwrap();
+    assert_eq!(
+        runtime.server_process_config().cwd.as_deref(),
+        Some(dir.join("custom_server").as_path())
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // 5) 显式绝对路径：按绝对路径解析（不拼 workdir）。
+    let dir = temp_dir("wd-absolute");
+    let absolute = dir.join("somewhere").join("mc");
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "handler: vanilla\nworking_directory: {}\nserver_start_command: echo ok\n",
+            absolute.display()
+        ),
+    )
+    .unwrap();
+    let runtime = NodeRuntime::load(&dir).unwrap();
+    assert_eq!(
+        runtime.server_process_config().cwd.as_deref(),
+        Some(absolute.as_path())
+    );
     let _ = fs::remove_dir_all(&dir);
 }

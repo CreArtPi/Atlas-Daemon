@@ -34,36 +34,50 @@ atlas-cli init --dir D:\mc-atlas
 生成（不覆盖已有文件）：
 
 ```text
-D:\mc-atlas\
-├─ config.yml          # 节点/服务端配置（MCDR 兼容键名）
+D:\mc-atlas\                   # Atlas 节点根目录（config.yml 所在）
+├─ config.yml          # 节点/服务端配置（MCDR 兼容键名；默认 working_directory: server）
 ├─ permission.yml      # 权限文件（MCDR 兼容格式）
 ├─ plugins\            # 插件目录（.atlas 文件 / 开发形态目录 / .disabled）
-├─ config\             # 预留：插件配置目录
+├─ config\             # 插件配置目录（config/<plugin_id>/config.yml）
+├─ data\               # 插件私有数据（data/<plugin_id>/；不计入 server/）
 ├─ logs\               # 日志目录：MCDR.log 本地运行日志（轮转 MCDR-<日期>.log 等）
-└─ .atlas\             # 节点侧自有文件
-   ├─ node.yml         # 节点侧配置（当前含 node_logs: 本地日志保留参数）
-   ├─ keys\            # node.key（--link 首次生成 Ed25519 私钥）
-   ├─ state\           # outbox.cbor 等持久状态
-   └─ cache\           # 预留缓存
+├─ .atlas\             # 节点侧自有文件
+│  ├─ node.yml         # 节点侧配置（schema_version、node_logs 等）
+│  ├─ keys\            # node.key（--link 首次生成 Ed25519 私钥）
+│  ├─ state\           # outbox.cbor 等持久状态
+│  └─ cache\           # 缓存
+└─ server\             # 新增：Minecraft 服务端工作目录（用户自行放入服务端文件）
+   ├─ server.jar       # 用户自行放置（Atlas 不下载/不安装/不解压）
+   ├─ eula.txt
+   ├─ world\
+   └─ ...
 ```
+
+- `init` 幂等：已存在的 `config.yml`、`permission.yml`、`server/` 及其内文件一律不覆盖/不删除；`server` 已存在但不是目录时 `init` 报明确错误（`layout error: ... 已存在但不是目录`）且不做部分初始化；新建 `server/` 在 Unix 下尽量设为 0755。
+- `init` 只创建 `server/` 目录：**不自动下载、不自动安装、不自动解压 Minecraft 服务端，也不修改 `eula.txt`**；重复 `init` 不会动 `server/server.jar`、`server/eula.txt`、`server/world/`。
+- Atlas 的 `logs/`、`plugins/`、`config/`、`data/`、`.atlas/` 仍在根目录，**不随服务端移入 `server/`**；`server/` 不加入插件扫描目录、不按插件数据目录处理、`storage prune --data-orphans` 不会触碰它。
 
 ### 2.2 配置服务端启动命令
 
 编辑 `config.yml`：
 
+把 Minecraft 服务端文件放入 `<workdir>/server/`（`server.jar`、`eula.txt`、`world/` 等），再编辑 `config.yml`：
+
 ```yaml
 handler: vanilla
 server_start_command: java -Xmx2G -jar server.jar nogui
 server_stop_command: stop
-working_directory: .          # 可选：服务端工作目录（相对节点工作目录，或绝对路径；留空继承节点进程当前目录）
+working_directory: server      # 默认值（新 init 自动写入）；相对 <workdir> → <workdir>/server
 plugin_directories:
   - plugins
 watchdog_threshold: 10
 ```
 
-- `server_start_command`：必填（留空时 `run` 会报错退出 1）；支持 shell 形式（整条命令串）与直接可执行文件形式。
-- `server_stop_command`：停止服务端时写入服务端 stdin 的命令（默认 `stop`）。
-- `working_directory`：可选；服务端进程的工作目录（相对路径按节点工作目录解析；留空/缺失时继承节点进程当前目录，保持既有行为）。配置了它之后，`server_start_command` 里的相对脚本/路径按该目录解析。
+> `working_directory: server` 表示启动命令在 `<workdir>/server/` 下执行：上面的命令直接引用 `server.jar`，**不要写 `server/server.jar`**（否则会找 `server/server/server.jar`）。`init` 生成的默认 `config.yml` 已包含 `working_directory: server` 与示例启动命令注释。
+
+- `server_start_command`：必填（留空时 `run` 会报错退出 1）；支持 shell 形式（整条命令串）与直接可执行文件形式；在 `working_directory` 下执行（默认 `<workdir>/server/`）。
+- `server_stop_command`：停止服务端时写入服务端 stdin 的命令（默认 `stop`）；写 stdin 行为不变。
+- `working_directory`：服务端进程的工作目录。解析规则：**相对路径基于 `<workdir>`**；**绝对路径按绝对路径**；**留空 `""` 或缺失该键 = 继承节点进程当前目录**（旧配置兼容行为；不会自动迁移为 `server`，`!!atlas reload config` 写回时也不会补入该键）。仅新 `init` 默认写 `server`。配置了它之后，`server_start_command` 里的相对脚本/路径按该目录解析。
 - `handler`：日志处理器，**当前仅 `vanilla` 风格**（识别玩家进出、`Done (...)` 启动完成、`<player> message` 聊天）。
 - `plugin_directories`：扫描原生插件的目录（相对工作目录或绝对路径）；改动后需重启 `run` 才生效。
 - `watchdog_threshold`：占位键，当前未使用。
@@ -124,8 +138,8 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | 键 | 默认 | 说明 |
 |-|-|-|
 | `handler` | `vanilla` | 日志处理器；当前仅 `vanilla` 风格解析 |
-| `working_directory` | `""` | 服务端工作目录（相对节点工作目录或绝对路径；留空 = 继承节点进程当前目录） |
-| `server_start_command` | `""` | 启动命令（必填才能 `run`） |
+| `working_directory` | 新 `init` 为 `server`；旧配置缺省 `""` | 服务端工作目录：相对路径基于 `<workdir>`，绝对路径按绝对；新 `init` 写 `server`（→ `<workdir>/server`）；**旧配置留空/缺失 = 继承节点进程当前目录（兼容，不自动迁移）** |
+| `server_start_command` | `""` | 启动命令（必填才能 `run`）；在 `working_directory` 下执行（默认 `server/`）；示例 `java -Xmx2G -jar server.jar nogui`，不要写 `server/server.jar` |
 | `server_stop_command` | `stop` | 优雅停止命令（写入服务端 stdin） |
 | `plugin_directories` | `["plugins"]` | 原生插件扫描目录（改动需重启） |
 | `log_report.enabled` | `true` | 是否上报节点日志条目（`log.entry@v1`，P1）；同时决定 Hello 是否上报 `log.report@1` |
@@ -136,7 +150,7 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `log_report.batch_size` | `16` | 单批最多条数（1–64）：同一轮多条日志合并为一个 `BATCH` 批次帧直发；发送失败回退逐条入 outbox；=1 时逐条发送 |
 | `watchdog_threshold` | `10` | 占位键（未使用） |
 
-`!!atlas reload config` 从磁盘重读 `config.yml` 并补齐缺失键（`plugin_directories` 的变更仍以重启为准）。
+`!!atlas reload config` 从磁盘重读 `config.yml` 并补齐缺失键（`plugin_directories` 的变更仍以重启为准）；**旧配置缺失 `working_directory` 时不会补入 `server`**（保持继承进程 cwd）。
 
 **节点侧日志保留（`.atlas/node.yml`，CAP-02 原型）**：写入 `logs/MCDR.log`，按 UTC 日期切分；配置键为节点侧 `node_logs.*`，**不与模块侧 `log.*` 复用**，两侧保留互不影响：
 
@@ -674,7 +688,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 
 | 现象 | 可能原因与处理 |
 |-|-|
-| `atlas-cli run` 立即退出 1 | `config.yml` 缺 `server_start_command` 或为空；命令无法启动；`--trust` 文件读取失败；`--signature-policy enforce` 下插件被拒（但插件被拒不会导致节点退出，仅加载失败）；`server_start_pre` 被模块拒绝 |
+| `atlas-cli run` 立即退出 1 | `config.yml` 缺 `server_start_command` 或为空；服务端文件不在 `working_directory`（默认 `<workdir>/server/`）或命令误写 `server/server.jar`（应为 `java -Xmx2G -jar server.jar nogui`，文件放 `server/`）；旧配置 `working_directory: ""` 仍在节点进程 cwd 找文件（需显式改 `server` 或绝对路径）；命令无法启动；`--trust` 文件读取失败；`--signature-policy enforce` 下插件被拒（但插件被拒不会导致节点退出，仅加载失败）；`server_start_pre` 被模块拒绝 |
 | 插件显示 `[未加载]` | 未加载（`!!atlas plugin load <file>` 或 `reloadall`）；被自动禁用（看 `plugin info` 的失败记录）；被禁用（`.disabled`）；manifest 错误 |
 | 插件加载失败 | 看 `plugin info` 的 `最近错误`：manifest 校验（未知字段/权限/ID/entry）、依赖缺失/版本不符/循环、签名策略、缺少 `atlas_on_event` 与 `atlas_on_command`、WASM 编译/实例化失败（`OutOfFuel` 构造器、trap） |
 | 插件命令不生效 / 当成未知命令 | 插件未加载（用 `run` 而非 `cmd`；或先 `reloadall`）；manifest 未声明 `command.register`；前缀/名称非法；完整触发词命中保留命名空间（`!!atlas*`、旧根 `!!MCDR*`/`!!mcdr*`、`!!help`）或与已有触发词重复；用错触发形式（`!!atlas <name>` 不会执行插件命令，需用完整触发词如 `!!ping`、`@foo`）；`!!help` 查看完整触发词；`plugin info` 看 `失败记录：N`/`最近错误` |
@@ -700,6 +714,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 
 ## 9. 已知限制（当前原型）
 
+- **服务端目录**：`server/` 仅作为 `working_directory`（默认）与用户 Minecraft 服务端文件存放处；Atlas 不自动下载/安装/解压服务端、不修改 `eula.txt`；`server/` 不纳入插件扫描/插件数据配额/`storage prune --data-orphans`/升级清理；旧配置 `working_directory: ""`/缺失保持继承进程 cwd，不迁移到 `server/`。
 - **Python 插件兼容**未实现（`atlas-python-compat` 为骨架）：暂不支持 `.py` 插件、MCDR 插件 API 与 `mcdr` 模块；`plugins/` 中的 `.py` 文件被忽略。
 - **命令系统**：内置根为 `!!atlas`；旧根 `!!MCDR` 已停用且默认无兼容/迁移开关（`!!MCDR`/`!!mcdr`/`!!MCDRfoo` 均按未知命令，`!!MCDR*`/`!!mcdr*` 为保留命名空间）；`!!atlas ...` 只走内置树、永不 fallback 插件；插件命令自声明前缀（`prefix + name`，前缀 1–16 字节、任意非空白/非控制字符；名称 `[a-z][a-z0-9_]*`），支持 `!!`、`@`、`@@` 等；`!!` 前缀下只保留 `!!atlas*`/`!!help`/旧根（其余内置顶层名不再保留）；`!!help` 列出全部插件命令的完整触发词但不按调用者权限过滤；`!!atlas` 根帮助不动态列插件命令；`atlas-cli cmd` 不加载插件（插件命令需 `run`）；参数按空白分隔、不支持引号/转义；候选仅建议不强制；CLI 无交互式 Tab 补全；命令意图行判定：行首 `!!`/`@`、匹配已注册非字母数字前缀或首个 token 命中已注册触发词，其余控制台输入转发服务端（未知的非 `!!`/`@` 前缀不保证给未知命令提示）。
 - **模块↔节点协议**：已实现握手/会话/心跳/裁决/outbox、`node.error@v1`、`node.result@v1`（`console.command`/`console.server`/`console.reload`；未知动作/无效命令回失败）、`query.answer@v1`（runtime/startup_config/plugins/plugin_config/players；未知 kind 回失败）、`player.observe@v1`（在线列表/名称↔UUID；usercache；只读）、`event.bridge@v1`（→ 本地事件 `atlas.bridge_message`）、`node.status@v1`（上线/降级/离线）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`（权限下发 `perm.apply@v1` 原型；节点不自动重载）、`log.entry@v1` 原型（同轮多条走 `BATCH` 批次帧、失败回退 outbox；丢弃/过滤计数随心跳；节点 `[link]`/`[gate]` 日志未纳入）、心跳状态载荷与 10 s 状态刷新（状态快照+日志计数）、本地运行日志 `logs/MCDR.log`（CAP-02 原型：双阈值 + 硬容量降级；跨服追踪/审计日志未落盘、无后台清理）、能力清单 9/10；`file.read@1`、通用自定义事件、链路自身错误 `node.error` 与查询超时上报、心跳状态字段补资源占用未做。
@@ -719,7 +734,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 382 个）
+# 工作区测试（当前 388 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试

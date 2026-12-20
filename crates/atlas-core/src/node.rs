@@ -30,16 +30,22 @@ use crate::permission::{PermissionError, PermissionFile};
 use crate::process::{ProcessConfig, ProcessSession};
 
 /// 默认 config.yml（MCDR 兼容键名；`server_start_command` 留空，需运维配置后才可启动服务端）。
+///
+/// 目录布局：Atlas 节点配置在 `<workdir>` 根目录，Minecraft 服务端文件放在 `<workdir>/server/`；
+/// 新配置默认 `working_directory: server`，服务端启动命令在 `<workdir>/server/` 下执行。
 pub const DEFAULT_CONFIG_YAML: &str = r#"# Atlas 节点默认配置（兼容 MCDR config.yml 结构与键名）
 # 配置 schema 版本（FR-EVO-02；缺失视为 0，加载时按版本迁移并备份原文件）
 schema_version: 1
 # 开发者模式（P30）：仅控制开发工具/调试口是否可用（不授予权限、不降低签名/鉴权/回环等安全要求）；默认 false。
 developer_mode: false
 handler: vanilla
+# 服务端启动命令（必填才能 run）；默认在 working_directory（server/）下执行，直接写 server.jar，不要写 server/server.jar。
+# 示例：server_start_command: "java -Xmx2G -jar server.jar nogui"
 server_start_command: ""
 server_stop_command: stop
-# 服务端工作目录（相对路径按节点工作目录解析；留空 = 继承节点进程当前目录）
-working_directory: ""
+# 服务端工作目录：相对路径基于节点工作目录解析；默认 server（即 <workdir>/server，Minecraft 服务端文件放这里）。
+# 兼容旧配置：留空 "" 或缺失该键时保持旧行为——继承节点进程当前目录（不自动迁移）。
+working_directory: server
 plugin_directories:
   - plugins
 watchdog_threshold: 10
@@ -96,6 +102,7 @@ pub enum NodeError {
     Permission(PermissionError),
     MissingServerCommand,
     Migration(String),
+    Layout(String),
     Blocked(String),
     UnknownBlockingEvent(String),
 }
@@ -108,6 +115,7 @@ impl fmt::Display for NodeError {
             NodeError::Config(e) => write!(f, "config error: {e}"),
             NodeError::Permission(e) => write!(f, "permission error: {e}"),
             NodeError::Migration(message) => write!(f, "config migration error: {message}"),
+            NodeError::Layout(message) => write!(f, "layout error: {message}"),
             NodeError::MissingServerCommand => {
                 write!(
                     f,
@@ -220,8 +228,25 @@ impl Layout {
         self.atlas_dir().join("cache")
     }
 
+    /// Minecraft 服务端工作目录（`<workdir>/server`；`init` 自动创建，不覆盖已有内容）。
+    pub fn server_dir(&self) -> PathBuf {
+        self.workdir.join("server")
+    }
+
     /// 建立目录与缺失的默认文件；不覆盖已存在文件。
+    ///
+    /// 额外创建 `<workdir>/server/`（Minecraft 服务端目录）：若该路径已存在但不是目录，返回明确错误且不覆盖；
+    /// 已存在目录保持原样（不改权限/不删除其中任何文件）；新建目录时尽量设置 0755（Unix）。
     pub fn ensure(&self) -> Result<(), NodeError> {
+        let server_dir = self.server_dir();
+        // 冲突预检：在任何写入之前完成，避免部分初始化。
+        if fs::symlink_metadata(&server_dir).is_ok() && !server_dir.is_dir() {
+            return Err(NodeError::Layout(format!(
+                "`{}` 已存在但不是目录（不会覆盖；请先移走该文件/链接，或改用其他工作目录）",
+                server_dir.display()
+            )));
+        }
+        let server_existed = server_dir.is_dir();
         for dir in [
             self.workdir.clone(),
             self.plugins_dir(),
@@ -231,9 +256,17 @@ impl Layout {
             self.keys_dir(),
             self.state_dir(),
             self.cache_dir(),
+            server_dir.clone(),
         ] {
             fs::create_dir_all(dir)?;
         }
+        // 仅新建的 server/ 尝试 0755（已存在目录保持原样）；Windows 忽略权限位。
+        #[cfg(unix)]
+        if !server_existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&server_dir, fs::Permissions::from_mode(0o755));
+        }
+        let _ = server_existed;
         if !self.config_yml().exists() {
             fs::write(self.config_yml(), DEFAULT_CONFIG_YAML)?;
         }
@@ -252,6 +285,18 @@ pub fn init_layout(workdir: impl Into<PathBuf>) -> Result<Layout, NodeError> {
     let layout = Layout::new(workdir);
     layout.ensure()?;
     Ok(layout)
+}
+
+/// 补齐配置缺失默认键；**旧配置缺失 `working_directory` 时不补入新默认 `server`**（保持“继承进程 cwd”兼容）。
+///
+/// 说明：旧配置（缺少 `working_directory`）与显式 `working_directory: ""` 都保持原有行为；
+/// 仅新 `init` 生成的配置含 `working_directory: server`。
+pub fn fill_config_defaults(config: &mut Config) -> Result<bool, ConfigError> {
+    let mut defaults = Config::parse(DEFAULT_CONFIG_YAML)?;
+    if config.get("working_directory").is_none() {
+        defaults.remove("working_directory");
+    }
+    Ok(config.fill_defaults(&defaults))
 }
 
 /// 从服务端日志中提取的一条玩家聊天（`handler: vanilla` 时的 `<player> message`）。
@@ -309,6 +354,7 @@ fn is_server_startup(message: &str) -> bool {
 
 impl NodeRuntime {
     /// 构造服务端启动配置：`server_start_command`（shell 形态）+ 可选 `working_directory`
+    /// （相对路径基于 `<workdir>`；新配置默认 `server` → `<workdir>/server`；空/缺失 = 继承进程 cwd）
     /// （相对路径按节点工作目录解析；留空/缺失时继承节点进程当前目录，保持既有行为）。
     pub fn server_process_config(&self) -> ProcessConfig {
         let command = self
@@ -340,8 +386,7 @@ impl NodeRuntime {
         crate::migration::migrate_node_files(layout.workdir()).map_err(NodeError::Migration)?;
         let config_text = fs::read_to_string(layout.config_yml())?;
         let mut config = Config::parse(&config_text)?;
-        let defaults = Config::parse(DEFAULT_CONFIG_YAML)?;
-        if config.fill_defaults(&defaults) {
+        if fill_config_defaults(&mut config)? {
             fs::write(layout.config_yml(), config.to_yaml())?;
         }
         let permission_text = fs::read_to_string(layout.permission_yml())?;
