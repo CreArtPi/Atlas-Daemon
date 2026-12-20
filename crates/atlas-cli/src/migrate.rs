@@ -18,9 +18,10 @@ use atlas_plugin::signature::SignaturePolicy;
 
 /// 已知 `atlas.*` 宿主导入（与 `crates/atlas-plugin/src/wasm.rs` 的 linker 同步；
 /// 新增 host API 时需同步此表与测试）。
-const KNOWN_HOST_IMPORTS: [&str; 54] = [
+const KNOWN_HOST_IMPORTS: [&str; 55] = [
     "handle_len",
     "handle_read",
+    "now_ms",
     "log",
     "register_command",
     "register_command_with_prefix",
@@ -901,6 +902,47 @@ mod tests {
                 .any(|finding| finding.message.contains("插件 API 版本不兼容")),
             "{plugin:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_recognizes_now_ms_as_known_host_import() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join(format!("atlas-migrate-nowms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugin_dir = dir.join("plugins").join("clock");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("manifest.yml"),
+            "id: clock\nversion: 1.0.0\nentry: plugin.wasm\npermissions: [event.listen]\ndependencies: []\napi_version: \"1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.wasm"),
+            wat::parse_str(
+                "(module (import \"atlas\" \"now_ms\" (func $now (result i64))) (memory (export \"memory\") 1) (func (export \"atlas_on_event\") (param i64 i64) (result i32) call $now drop i32.const 0))",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let report = scan_plugins(&dir.join("plugins"), SignaturePolicy::default());
+        let plugin = report
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "clock")
+            .expect("clock plugin");
+        assert!(
+            !plugin
+                .findings
+                .iter()
+                .any(|finding| finding.message.contains("未映射 API")),
+            "now_ms 应被识别为已知导入：{plugin:?}"
+        );
+        assert_ne!(plugin.risk(), Risk::High, "{plugin:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,693 @@
+# Atlas 功能使用指南（当前全部可用功能）
+
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P29 批次，`cargo test --workspace` **361 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
+> 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
+
+## 目录
+
+1. [5 分钟上手](#1-5-分钟上手)
+2. [工作目录与文件布局](#2-工作目录与文件布局)
+3. [命令行参考](#3-命令行参考)
+4. [配置参考](#4-配置参考)
+5. [权限系统](#5-权限系统)
+6. [控制台与游戏内命令](#6-控制台与游戏内命令)
+7. [事件与裁决](#7-事件与裁决)
+8. [原生插件：使用与开发](#8-原生插件使用与开发)
+9. [接入管理模块（`--link`）](#9-接入管理模块--link)
+10. [可观测性：日志、审计、指标、调试口、健康探针](#10-可观测性日志审计指标调试口健康探针)
+11. [运维工具：存储清理、迁移预检、升级与回滚](#11-运维工具存储清理迁移预检升级与回滚)
+12. [安全基线建议](#12-安全基线建议)
+13. [故障排查](#13-故障排查)
+14. [当前限制与未实现](#14-当前限制与未实现)
+15. [验证与文档索引](#15-验证与文档索引)
+
+---
+
+## 1. 5 分钟上手
+
+### 1.1 构建
+
+```powershell
+cargo build --workspace --offline
+cargo test --workspace --offline     # 当前 361 通过
+python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
+```
+
+可执行文件：`target\debug\atlas-cli.exe`（下称 `atlas-cli`）。
+
+### 1.2 初始化工作目录
+
+```powershell
+atlas-cli init --dir D:\mc-atlas
+```
+
+生成（不覆盖已有文件）：`config.yml`、`permission.yml`、`plugins/`、`config/`、`logs/`、`.atlas/node.yml`、`.atlas/keys/`、`.atlas/state/`、`.atlas/cache/`。
+
+### 1.3 配置服务端启动命令
+
+编辑 `D:\mc-atlas\config.yml`：
+
+```yaml
+schema_version: 1
+handler: vanilla
+server_start_command: "java -Xmx2G -jar server.jar nogui"
+server_stop_command: stop
+plugin_directories:
+  - plugins
+```
+
+### 1.4 启动节点
+
+```powershell
+atlas-cli run --dir D:\mc-atlas
+```
+
+- 启动后自动加载 `plugins/` 下全部启用插件，启动服务端；控制台输入 `!!atlas status`、`!!help` 等可查看状态与帮助。
+- 停止：控制台输入 `!!atlas server stop_exit`，或 `Ctrl-C`（优雅退出：`mcdr.server_stop` → `mcdr.mcdr_stop`）。
+- 退出码：`0` 正常，启动被裁决拒绝/插件错误等按具体路径返回非 0。
+
+### 1.5 不启动服务端，只执行一条命令
+
+```powershell
+atlas-cli cmd --dir D:\mc-atlas "!!atlas status"
+atlas-cli cmd --dir D:\mc-atlas --as-player Steve "!!atlas permission query"
+```
+
+`cmd` 会加载配置、权限与临时插件宿主执行一条命令后退出；`server` 子命令需要在 `run` 的控制循环中执行。
+
+### 1.6 一条最小可用链路
+
+```powershell
+atlas-cli init --dir D:\mc-atlas
+# 编辑 config.yml 的 server_start_command
+atlas-cli plugin validate D:\mc-atlas\plugins\demo --policy warn
+atlas-cli run --dir D:\mc-atlas
+# 控制台/游戏内：!!help、!!atlas status、!!atlas plugin list
+```
+
+---
+
+## 2. 工作目录与文件布局
+
+```text
+<workdir>/
+├─ config.yml               # 节点/服务端配置（MCDR 兼容键名；schema_version）
+├─ permission.yml           # 权限文件（MCDR 兼容；default_level + 五等级列表）
+├─ plugins/                 # 原生插件：*.atlas 包 / 含 manifest.yml 的开发目录 / *.disabled
+├─ config/<plugin_id>/      # 插件配置（config.yml；由宿主原子写入）
+├─ data/<plugin_id>/        # 插件私有数据：store.json（KV）+ files/（沙箱文件）
+├─ logs/
+│  ├─ MCDR.log              # 节点本地运行日志（按 UTC 日期；MCDR-<日期>[-N].log 轮转）
+│  ├─ audit.log             # 审计日志（JSONL + 哈希链；audit-<首ts>-<末ts>.log 轮转）
+│  └─ audit.anchor          # 审计锚点（保留期清理后链校验用）
+└─ .atlas/
+   ├─ node.yml              # 节点侧配置（schema_version、node_logs.*）
+   ├─ keys/node.key         # Ed25519 节点私钥（--link 首次生成；请备份）
+   ├─ state/                # outbox.cbor 等持久状态
+   └─ cache/                # 信任根/吊销拉取缓存等（可清理重建）
+```
+
+说明：
+
+- `config.yml`、`permission.yml`、`plugins/`、`config/` 与 `logs/MCDR.log` 保持 MCDR 原位，`.atlas/` 只放节点侧 Atlas 自有文件。
+- `logs/` 下三类日志：节点运行日志、审计日志、跨服追踪（当前跨服消息以 `[bridge] ...` 写入运行日志）；`.atlas/cache/` 可按配额/年龄清理。
+- 首次运行会补齐缺失默认值；配置 schema 版本见 §4.5。
+
+---
+
+## 3. 命令行参考
+
+| 命令 | 用途 |
+|-|-|
+| `atlas-cli --version` | 显示版本 |
+| `atlas-cli init [--dir PATH]` | 初始化工作目录（不覆盖已有文件） |
+| `atlas-cli run [--dir PATH] [--link ADDR] [--node-id ID] [--host-id ID]` | 长驻运行节点（含被托管服务端、控制循环、插件、日志） |
+| `atlas-cli cmd [--dir PATH] [--as-player NAME] <command...>` | 加载节点并执行一条命令后退出 |
+| `atlas-cli plugin pack <source-dir> [--output FILE]` | 把插件开发目录打包为 `.atlas`（`ATLASP01`） |
+| `atlas-cli plugin sign <source-dir\|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]` | 对插件包/目录签名（`ATLASP02`，Ed25519） |
+| `atlas-cli plugin validate <path>... [--trust FILE] [--policy off\|warn\|enforce]` | 校验插件包/目录（结构、签名、信任根） |
+| `atlas-cli storage stats [--dir PATH]` | 查看各插件数据占用、配额与缓存占用 |
+| `atlas-cli storage prune [--dir PATH] [--data-orphans]` | 清理缓存；`--data-orphans` 删除无对应插件的数据目录 |
+| `atlas-cli migrate scan [--dir PATH] [--plugins PATH] [--output FILE] [--strict]` | 迁移预检：静态扫描插件（不加载、不启动服务端）；`precheck` 为别名 |
+| `atlas-cli migrate config [--dir PATH] [--dry-run]` | 检查/应用配置 schema 迁移（默认应用并备份；`--dry-run` 只报告） |
+| `atlas-cli audit tail [--dir PATH] [--n N]` | 查看最近 N 条审计摘要（默认 20） |
+| `atlas-cli audit verify [--dir PATH]` | 校验审计哈希链（通过退出 0；失败退出 1） |
+| `atlas-cli audit export [--dir PATH] [--format jsonl\|csv] [--output FILE] [--since UNIX] [--until UNIX]` | 导出审计（默认 JSONL 到 stdout；CSV 含表头） |
+| `atlas-cli upgrade check [--dir PATH] [--target-protocol MAJOR.MINOR] [--strict]` | 升级前自检（配置 schema/插件兼容性/协议版本/布局） |
+| `atlas-cli upgrade plan [--dir PATH]` | 打印脚本化升级步骤、回滚步骤与迁移期清理清单 |
+| `atlas-cli upgrade backup [--dir PATH] --output DIR [--with-plugins]` | 备份配置（可选 `plugins/`）与 `backup.json` |
+| `atlas-cli upgrade rollback [--dir PATH] --backup DIR [--with-plugins]` | 按备份恢复配置（可选恢复 `plugins/`） |
+
+通用签名相关参数（`run`/`cmd`/`plugin validate`）：`--signature-policy off|warn|enforce`、`--trust FILE`、`--revocation FILE`、`--trust-cache-ttl SECONDS`；CLI 参数优先于 `config.yml`。
+
+### 3.1 常用示例
+
+```powershell
+# 初始化 + 校验插件 + 运行
+atlas-cli init --dir D:\mc-atlas
+atlas-cli plugin validate D:\mc-atlas\plugins\demo --policy warn
+atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id host-a
+
+# 打包、签名、强制校验策略运行
+atlas-cli plugin pack D:\mc-atlas\plugins\demo --output D:\mc-atlas\plugins\demo.atlas
+atlas-cli plugin sign D:\mc-atlas\plugins\demo.atlas --key D:\mc-atlas\.atlas\keys\node.key --output D:\mc-atlas\plugins\demo.signed.atlas
+atlas-cli run --dir D:\mc-atlas --signature-policy enforce --trust D:\mc-atlas\trust.txt
+
+# 只跑一条命令
+atlas-cli cmd --dir D:\mc-atlas "!!atlas plugin reloadall"
+atlas-cli cmd --dir D:\mc-atlas --as-player Steve "!!atlas permission query"
+
+# 审计与升级
+atlas-cli audit verify --dir D:\mc-atlas
+atlas-cli audit export --dir D:\mc-atlas --format csv --output D:\mc-atlas\audit.csv
+atlas-cli upgrade check --dir D:\mc-atlas --strict
+atlas-cli upgrade backup --dir D:\mc-atlas --output D:\backups\before-upgrade --with-plugins
+```
+
+退出码约定：`init`/`cmd`/`run` 按执行结果返回；`migrate scan --strict` 存在 high → 1；`migrate config` 失败/未来版本 → 1；`audit verify` 失败 → 1；`upgrade check` 存在 block（`--strict` 下含 warn）→ 1；未知子命令/参数错误 → 2。
+
+---
+
+## 4. 配置参考
+
+### 4.1 `config.yml`（按用途分组）
+
+基础与路径：
+
+| 键 | 默认 | 说明 |
+|-|-|-|
+| `schema_version` | `1` | 配置 schema 版本（缺失=0 旧配置，加载时自动迁移并备份，见 §4.5） |
+| `handler` | `vanilla` | 日志解析处理器；当前仅 `vanilla` |
+| `server_start_command` | `""` | 服务端启动命令（必填才能启动） |
+| `server_stop_command` | `stop` | 优雅停止命令（写入服务端 stdin） |
+| `working_directory` | `""` | 服务端工作目录（相对节点目录或绝对路径；空=继承进程 cwd） |
+| `plugin_directories` | `["plugins"]` | 插件扫描目录（改动需重启） |
+| `watchdog_threshold` | `10` | 占位键（未使用） |
+
+日志上报（`log_report.*`，链路 `log.entry@v1`）：
+
+| 键 | 默认 | 说明 |
+|-|-|-|
+| `log_report.enabled` | `true` | 是否上报节点日志（并决定 Hello 上报 `log.report@1`） |
+| `log_report.max_line_bytes` | `8192` | 单条 `raw_line` 字节上限（UTF-8 边界截断，64–1048576） |
+| `log_report.max_queue` | `1000` | 待上报队列容量（满丢最旧并计数） |
+| `log_report.rate_per_second` | `200` | 每秒上报上限（令牌桶，1s 突发） |
+| `log_report.privacy_filter` | `false` | `true` 时不上报玩家聊天行（仅上报链路） |
+| `log_report.batch_size` | `16` | 单批最多条数（1–64；同轮合并批次帧） |
+
+安全、配额与清理：
+
+| 键 | 默认 | 说明 |
+|-|-|-|
+| `signature_policy` | `warn` | 插件签名策略：`off`/`warn`/`enforce`；CLI 优先 |
+| `trust_file` | 空 | 信任根文件或 `http(s)://` URL；CLI `--trust` 优先 |
+| `revocation_file` | 空 | 吊销列表文件或 URL（与信任根合并，吊销优先）；CLI `--revocation` 优先 |
+| `trust_cache_ttl_seconds` | `3600` | URL 信任/吊销缓存 TTL（0=每次拉取） |
+| `http_allowed_hosts` | 空（全部拒绝） | 插件 HTTP 允许主机（逗号分隔；`host`/`host:port`/`*`；支持 http/https） |
+| `file_allowed_roots` | 空（全部拒绝） | 插件沙箱外文件允许根目录（逗号分隔绝对路径） |
+| `plugin_data_quota_mb` | `16` | 单插件 `data/<id>/` 总配额（0=禁用；超限返回 `-5`） |
+| `cache_quota_mb` | `32` | `.atlas/cache/` 总配额（0=禁用） |
+| `cache_max_age_seconds` | `604800` | 缓存最大年龄（秒；0=不按年龄） |
+| `cache_cleanup_on_start` | `true` | `run`/`cmd` 启动时清理缓存 |
+
+可观测、审计与配置版本：
+
+| 键 | 默认 | 说明 |
+|-|-|-|
+| `debug_http_enabled` | `false` | 节点调试口（FR-XS-14） |
+| `debug_http_bind` | `127.0.0.1:18765` | 调试口绑定；**仅回环** |
+| `debug_http_token` / `debug_http_token_file` | 空 | 调试口 Bearer token（启用必填；优先用文件） |
+| `metrics_enabled` | `false` | Prometheus 指标导出（FR-OPS-06） |
+| `metrics_bind` | `127.0.0.1:18766` | 指标绑定；非回环**必须**配 token |
+| `metrics_token` / `metrics_token_file` | 空 | 指标端点 token |
+| `health_enabled` | `false` | 健康/就绪探针（FR-OPS-07） |
+| `health_bind` | `127.0.0.1:18767` | 探针绑定；**仅回环**；独立端口 |
+| `audit_retention_days` | `30` | 审计保留期（天；0=不清理；启动清理过期片段并写锚点） |
+| `audit_max_file_bytes` | `8388608` | 审计活动文件上限（字节；0=不轮转；写前轮转） |
+
+### 4.2 `.atlas/node.yml`
+
+| 键 | 默认 | 说明 |
+|-|-|-|
+| `schema_version` | `1` | 节点侧配置 schema 版本 |
+| `node_logs.enabled` | `true` | 是否写 `logs/MCDR.log` |
+| `node_logs.retention_days` | `7` | 轮转文件保留天数（1–3650） |
+| `node_logs.max_storage_mb` | `64` | `logs/` 总占用硬上限（超限从最旧轮转文件删） |
+| `node_logs.max_file_mb` | `16` | 单活动文件上限（超过即同日轮转） |
+
+### 4.3 默认端口
+
+| 功能 | 默认绑定 | 鉴权 | 说明 |
+|-|-|-|-|
+| 调试口（FR-XS-14） | `127.0.0.1:18765` | Bearer / `X-Atlas-Token` | 仅回环；默认关闭 |
+| 指标（FR-OPS-06） | `127.0.0.1:18766` | 可选 token（非回环必填） | 默认关闭 |
+| 健康/就绪（FR-OPS-07） | `127.0.0.1:18767` | 无（仅回环） | 默认关闭；独立端口 |
+
+### 4.4 配置生效与重载
+
+- `!!atlas reload config` 从磁盘重读 `config.yml` 并补齐缺失键；`plugin_directories` 变更需重启。
+- 调试口、指标、健康探针、审计等启动参数在 `run` 启动时确定，修改后需重启节点。
+
+### 4.5 配置 schema 版本与迁移（FR-EVO-02）
+
+- `config.yml` 与 `.atlas/node.yml` 顶层 `schema_version`（当前 **1**；缺失视为 0）。
+- `NodeRuntime::load`（`run`/`cmd` 加载节点时）自动按版本链迁移：v0→v1 写入 `schema_version: 1`，其余键保持不变；迁移前备份 `<file>.bak.<unix_ts>`，临时文件 + `rename` 原子替换；失败保留原文件；高于当前版本拒绝加载。
+- 手动检查/应用：`atlas-cli migrate config --dir <dir> [--dry-run]`。
+
+---
+
+## 5. 权限系统
+
+### 5.1 等级
+
+| 等级 | 名称 | 说明 |
+|-|-|-|
+| 0 | `guest` | 访客 |
+| 1 | `user` | 普通玩家（默认） |
+| 2 | `helper` | 协助者 |
+| 3 | `admin` | 管理员（内置管理命令 `!!atlas` 最低要求） |
+| 4 | `owner` | 所有者（控制台、`plugin:<id>`、`remote:<principal>` 视为 owner；`default_level` 可调） |
+
+### 5.2 `permission.yml`
+
+```yaml
+default_level: user
+guest: []
+user:
+  - Steve
+helper: []
+admin:
+  - Alex
+owner:
+  - Admin
+```
+
+- 修改方式：`!!atlas permission set/remove/setdefault`、`cmd --as-player` 或模块下发 `perm.apply@v1`（原子写 `permission.yml`，待加载生效）。
+- 查看：`!!atlas permission list [level]`、`!!atlas permission query [player]`。
+- 变更会通知插件：`atlas.permission_changed` 事件。
+
+### 5.3 插件权限声明（18 项）
+
+manifest `permissions` 只能声明以下已知权限（未知权限导致 manifest 校验失败）：
+
+| 权限 | 能力 |
+|-|-|
+| `event.listen` | 订阅/接收事件、事件修改/取消、自定义事件注册与派发 |
+| `command.register` | 注册命令、参数规格、动态补全 |
+| `config.read` / `config.write` | 读写插件配置（`config/<id>/config.yml`） |
+| `storage.read` / `storage.write` | 插件私有 KV（`data/<id>/store.json`） |
+| `files.read` / `files.write` | 插件沙箱文件（`data/<id>/files/`） |
+| `files.external` | 沙箱外文件（受 `file_allowed_roots` 限制） |
+| `http.request` | HTTP/HTTPS 请求（受 `http_allowed_hosts` 限制） |
+| `rpc.call` / `rpc.export` | 插件间 RPC（调用/导出方法） |
+| `system.read` | `atlas.sysinfo` 节点系统信息 |
+| `permission.read` / `permission.write` | 查询权限 / 请求写入权限 |
+| `server.write` | 向服务端 stdin 写入命令 |
+| `task.spawn` | 定时任务（一次性/周期） |
+| `gate.decide` | 阻塞型事件裁决（`atlas_on_gate`） |
+
+---
+
+## 6. 控制台与游戏内命令
+
+### 6.1 内置命令（`!!atlas`，需 `admin`；控制台为 owner）
+
+| 命令 | 说明 |
+|-|-|
+| `!!atlas status` | 版本、handler、启动命令、权限摘要、插件计数；owner 显示配置/权限路径 |
+| `!!atlas reload (r) <plugin\|config\|permission\|all>` | 重载插件/配置/权限/全部；别名 `plg`/`cfg`/`perm`/`all` |
+| `!!atlas permission (perm) list [level]` | 列出各等级玩家 |
+| `!!atlas permission (perm) set <player> <level>` | 设置权限并写回 `permission.yml` |
+| `!!atlas permission (perm) query (q) [player]` | 查询权限等级 |
+| `!!atlas permission (perm) remove <player>` | 移除玩家 |
+| `!!atlas permission (perm) setdefault (setd) <level>` | 设置默认等级 |
+| `!!atlas plugin (plg) list` | 列出插件与状态 + 加载/安装计数 |
+| `!!atlas plugin (plg) info <id>` | 插件详情（权限/依赖/签名/命令/失败记录/最近错误等） |
+| `!!atlas plugin (plg) load <file_name>` | 加载已启用未加载插件 |
+| `!!atlas plugin (plg) enable <file_name.disabled>` | 启用并加载 |
+| `!!atlas plugin (plg) disable <id>` | 卸载并改名为 `.disabled` |
+| `!!atlas plugin (plg) reload <id>` | 重载插件及已加载依赖闭包 |
+| `!!atlas plugin (plg) unload <id>` | 卸载（有已加载依赖者拒绝） |
+| `!!atlas plugin (plg) reloadall (ra)` | 加载/重载/卸载全部未禁用插件 |
+| `!!atlas server start` | 启动服务端（先经 `mcdr.server_start_pre` 裁决） |
+| `!!atlas server stop` | 优雅停止服务端（`mcdr.server_stop` 裁决），节点继续运行 |
+| `!!atlas server stop_exit` | 停止服务端并退出节点 |
+| `!!atlas server exit` | 退出节点（服务端须已停止；`mcdr.mcdr_stop` 裁决） |
+| `!!atlas server restart` | 停止（如运行中）再启动 |
+| `!!atlas server kill` | 强制终止服务端进程树（不走 `server_stop` 裁决） |
+| `!!atlas preference ...` | 未接入（返回明确提示） |
+
+- `!!help`：列出全部可用命令与插件命令完整触发词（不要求 admin）。
+- 插件命令：完整触发词 = `prefix + name`（如 `!!pb`、`@foo`、`@@bar`）；`!!atlas` 是保留命名空间，不会匹配插件命令。
+- 输出前缀：`[MCDR] ...`（内置/命令/告警）、`[plugin:<id>] ...`（插件日志）、`[plugin] 插件 ...`（失败/禁用）、`[event] ...`、`[gate] ...`、`[link] ...`、`[log-report] ...`、`[node-log] ...`。
+- `cmd` 中执行 `server` 子命令会提示需在运行中的控制循环内执行并退出 1。
+
+---
+
+## 7. 事件与裁决
+
+### 7.1 内置事件
+
+| 事件 | 载荷（`event_field` 可读） | 说明 |
+|-|-|-|
+| `mcdr.plugin_loaded` / `mcdr.plugin_unloaded` | 插件 ID | 插件加载/卸载后派发 |
+| `mcdr.general_info` | `Info`（`raw`/`message`/`source`/`player`） | 服务端/聊天等原始信息 |
+| `mcdr.user_info` | `Info` | 命令执行反馈 |
+| `mcdr.server_start_pre` | 服务端启动上下文 | **阻塞型**：放行前裁决 |
+| `mcdr.server_start` / `mcdr.server_startup` | 上下文 | 服务端启动/就绪 |
+| `mcdr.server_stop` | 停止上下文 | **阻塞型**：停止前裁决 |
+| `mcdr.mcdr_start` / `mcdr.mcdr_stop` | 上下文 | 节点启动/退出（`mcdr.mcdr_stop` **阻塞型**） |
+| `mcdr.player_joined` / `mcdr.player_left` | 玩家名 | 玩家进出（vanilla handler） |
+| `atlas.bridge_message` | 文本消息 | 模块下发跨服消息桥接（`event.bridge@v1`） |
+| `atlas.http_response` | JSON 文本 | 异步 HTTP 完成回投 |
+| `atlas.rpc_reply` | JSON 文本 | 插件间 RPC 回复 |
+| `atlas.permission_changed` | JSON 文本（默认等级/玩家变更） | 权限文件变化 |
+
+- 阻塞型事件：`mcdr.server_start_pre`、`mcdr.server_stop`、`mcdr.mcdr_stop`；`run` 中由模块裁决（`--link` 的 `LinkGate`）或本地默认（放行；超时默认 5000 ms，模块不可达也放行）；插件可通过 `gate.decide` + `atlas_on_gate` 追加裁决（任一拒绝即拒绝）。
+- 插件订阅：`atlas.subscribe`；插件转发优先级 500（早于内置监听器 1000），可 `event_set_payload` / `event_set_info_message` 修改或 `event_cancel` 取消后续分发。
+- 自定义事件：`atlas.register_event(name)` + `atlas.emit_event(name, payload)`（或 CBOR 版 `emit_event_cbor`），名称规则见 PLUGIN_DEV §7；不得使用 `mcdr.*` 或保留前缀。
+- 异步事件监听器（FR-EVT-06）**尚未实现**：插件回调为同步执行，请保持回调快速返回。
+
+---
+
+## 8. 原生插件：使用与开发
+
+### 8.1 插件形态与放置
+
+- 开发形态目录：`plugins/<dir>/manifest.yml` + 入口 `.wasm`；
+- 发布包：`*.atlas`（`ATLASP01`；签名后 `ATLASP02`）；禁用态：`*.disabled`；
+- 多个扫描目录由 `plugin_directories` 配置；Python 插件（`.py`/`.mcdr`/等）当前**不会加载**，仅可在 `migrate scan` 中做迁移预检。
+- 依赖：`dependencies: ["lib:>=1.0.0"]`，按拓扑顺序加载（依赖在前），循环/缺失/版本不符报错。
+
+### 8.2 `manifest.yml` 字段
+
+```yaml
+id: demo                  # [a-z][a-z0-9_]*，≤64
+version: 1.0.0            # major.minor.patch
+entry: plugin.wasm        # 包内单文件名（不含路径分隔符）
+api_version: "1.0"        # 可选：原生插件 API 版本（缺失按 1.0；当前 1.0）
+permissions:
+  - event.listen
+  - command.register
+dependencies: []          # 可选：["dep:>=1.0.0"]
+config:                   # 可选：插件配置默认值（仅补缺失键，不覆盖已有值）
+  greeting: hello
+limits:                   # 可选：沙箱配额（只能 ≤ 宿主上限；超过/为负拒绝加载）
+  memory_bytes: 8388608
+  fuel_per_call: 1000000
+  epoch_deadline_ticks: 1000
+  max_wasm_stack_bytes: 1048576
+  max_handles: 256
+  max_instances: 1
+```
+
+### 8.3 快速开始（Rust + SDK）
+
+- 模板工程：`examples/plugin-template/`（Rust + `atlas-plugin-sdk`：事件/命令/配置/日志/回复）；完整示例见 `examples/minimal-node/plugins/demo` 与 `PLUGIN_DEV.md` §2–§3。
+- SDK：`atlas-plugin-sdk` 提供导出宏（`atlas_on_event!`/`atlas_on_command!`/`atlas_on_load!`/`atlas_on_unload!` 等）与 `atlas::*` 薄封装；`ATLAS_PLUGIN_API_VERSION = "1.0"`。
+- 构建：`cargo build --target wasm32-unknown-unknown --release`（模板内附说明），把 `.wasm` 与 `manifest.yml` 放入开发目录或 `plugin pack`。
+
+### 8.4 导出回调（可选导出其一或多项）
+
+| 导出 | 用途 |
+|-|-|
+| `atlas_on_load` | 加载时执行（可注册命令/订阅/配置等） |
+| `atlas_on_unload` | 卸载时执行 |
+| `atlas_on_event` | 事件回调 |
+| `atlas_on_command` | 命令回调 |
+| `atlas_on_complete` | 动态命令补全 |
+| `atlas_on_gate` | 阻塞型事件裁决（需 `gate.decide`；0 放行/1 拒绝/2 弃权） |
+| `atlas_on_timer` | 定时任务回调（`schedule`/`schedule_every`） |
+| `atlas_on_rpc` | 插件间 RPC 处理（需 `rpc.export`；`atlas.reply` 返回） |
+
+库插件可只导出 `atlas_on_load` + `atlas_on_rpc`（无事件/命令），可被其他插件依赖。
+
+### 8.5 Host API 一览（55 个 `atlas.*` 导入）
+
+权限类：`register_command`（旧 ABI）、`register_command_with_prefix`、`set_command_args`（旧 ABI）、`set_command_args_with_prefix`、`subscribe`、`log`、`reply`、`event_field`、`permission_level`。
+
+时钟/服务端/权限/任务：`now_ms`、`event_time_ms`、`server_write`、`permission_set`、`schedule`、`schedule_every`、`cancel`、`server_status`、`online_players`。
+
+配置：`config_get`、`config_set`、`config_get_int`、`config_set_int`、`config_get_bool`、`config_set_bool`、`config_get_json`、`config_set_json`、`config_remove`。
+
+KV/文件：`store_get_json`、`store_set_json`、`store_delete`、`store_keys`、`file_write`、`file_read`、`file_delete`、`file_list`、`file_read_external`、`file_write_external`、`file_delete_external`、`file_list_external`。
+
+网络/RPC/系统：`http_request`、`http_request_async`、`rpc_export`、`call_plugin`、`sysinfo`、`player_info`。
+
+事件：`register_event`、`emit_event`、`emit_event_cbor`、`event_cancel`、`event_set_payload`、`event_set_info_message`、`cbor_from_json`、`cbor_to_json`。
+
+句柄：`handle_len`、`handle_read`。
+
+错误码约定：`0` 成功；`-1` 缺失/不在上下文；`-2` 参数/格式非法；`-3` 权限不足（记录权限违规）；`-4` 存储/IO/网络不可用；`-5` 配额/容量超限（数据目录配额/沙箱配额等）。完整签名与语义见 `PLUGIN_DEV.md` §6。
+
+### 8.6 API 版本、兼容承诺与弃用（FR-EVO-05）
+
+- 当前 API **1.0**；manifest `api_version`（缺失按 1.0）。
+- 兼容承诺：主版本 1 内只做向后兼容增量；宿主接受同主版本且插件 minor ≤ 宿主 minor 的插件；主版本不同或 minor 更高 → 加载失败；`migrate scan` 对此报 high。
+- 弃用流程：`atlas.register_command`、`atlas.set_command_args` 自 API 1.0 弃用、计划 API 2.0 移除，仍可加载但记录 warn 弃用告警；新代码用 `*_with_prefix` 版本。完整流程见 `PLUGIN_DEV.md` §13。
+
+### 8.7 打包、签名与信任（FR-PLG-16 原型）
+
+- 打包：`atlas-cli plugin pack <dir> [--output FILE]` → `.atlas`（`ATLASP01`）。
+- 签名：`atlas-cli plugin sign <dir|unsigned.atlas> --key FILE [--output FILE] [--expires-at UNIX] [--signed-at UNIX]` → `ATLASP02`；密钥文件格式 `atlas-node-key-v1` + 64 位十六进制种子（可复用 `.atlas/keys/node.key`）；`expires_at=0` 永不过期；允许 300 s 时钟偏差。
+- 信任根/吊销列表（纯文本，`#` 注释；本地文件或 URL）：
+
+```text
+trusted <64位hex公钥>
+revoked <64位hex公钥>
+```
+
+- 策略 `off | warn | enforce`（默认 `warn`）：`warn` 未签名/不受信任/无效时告警但加载；`enforce` 要求签名有效且公钥在信任根中。校验顺序：验签 → 吊销 → 过期 → 签发时间偏差 → 信任根。
+- URL 来源经系统 `curl` 拉取（超时 5s、≤256 KiB），缓存到 `.atlas/cache/{trust|revocation}-<哈希>.txt` + `.meta`；TTL 内命中缓存，过期拉取失败回退旧缓存（stale fallback）。
+- CLI：`plugin validate <path>... [--trust FILE] [--policy ...] [--revocation FILE]`；`run`/`cmd` 用配置或 `--signature-policy/--trust/--revocation/--trust-cache-ttl` 覆盖。
+
+### 8.8 生命周期、失败策略与配额
+
+- 启动 `run` 自动 `reloadall`；`reload plugin` 同步增删改；单插件 `load`/`unload`/`reload`/`enable`/`disable` 见 §6。
+- 失败策略（默认）：事件回调失败/panic 连续 3 次 → 自动卸载并记 `stage="disable"`；重新 `load`/`reload plugin` 可重试；成功后连续计数清零；`window_ms`/`backoff_ms` 为可选项（默认 0 关闭；SDK/宿主配置）。
+- 失败记录：`!!atlas plugin info <id>`、`[plugin] 插件 ...` 实时输出、`/failures` 调试端点、`atlas_plugin_failures_total` 指标。
+- 沙箱配额：宿主上限 + manifest `limits`（只能降低）；超限返回 `-5` 或 trap；数据目录配额 `plugin_data_quota_mb`（写前检查）；`file_write`/`store_set_json` 超限不落盘。
+- 权限违规（未声明权限调用）：记 `stage="permission"` 失败，不执行操作。
+- 插件日志：`atlas.log` → `[plugin:<id>] ...`（warn/error 带级别后缀）；写入 `logs/MCDR.log`，并进入日志上报链路（受 `log_report.*` 控制）。
+
+---
+
+## 9. 接入管理模块（`--link`）
+
+```powershell
+atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id host-a
+```
+
+- 节点身份：Ed25519 私钥 `.atlas/keys/node.key`（首次自动生成；请备份；损坏报错不重生）；公钥随 Register 上报。
+- 握手：Register → Hello → Challenge → Signed → SessionOk；重连指数退避 + 抖动（上限 60 s）；会话有效时 SessionResume，被拒则重新完整握手。
+- 协议版本：节点协议 `1.0`（`atlas-link::handshake::SUPPORTED_VERSIONS`）、帧版本 `v1`；能力协商取交集。
+- 外发：事件信封（`event_id` ULID、`idempotency_key`、`seq`、`droppability` 等）；outbox 持久化（`.atlas/state/outbox.cbor`），断线续传；P0 不丢、P2→P1 溢出策略。
+- 阻塞型事件裁决：`mcdr.server_start_pre`、`mcdr.server_stop`、`mcdr.mcdr_stop` 经 `LinkGate` 同步裁决；模块不可达/超时（默认 5000 ms）按本地默认策略放行；结果输出 `[gate] <event> -> allow|deny (source=module|local_default)`。
+- 模块下行动作：
+
+| 下行事件 | 载荷 | 节点行为 |
+|-|-|-|
+| `console.command@v1` | `command`（≤1024 字节、无换行） | 原样写入服务端 stdin；`node.result@v1` 回执 |
+| `console.server@v1` | `action`：`start/stop/stop_exit/exit/restart/kill` | 执行 `!!atlas server <action>`（仍经 gate） |
+| `console.reload@v1` | `target`：`plugin/config/permission/all` | 执行 `!!atlas reload <target>` |
+| `query.request@v1` | `kind`（`runtime`/`startup_config` 等）+ 可选 `plugin_id` | `query.answer@v1` |
+| `player.observe@v1` | `action=list|uuid|online` 等、`player`/`uuid` | 只读观察（不处置玩家）→ `query.answer@v1` |
+| `event.bridge@v1` | `message`（非空 ≤8192 字节）+ 可选 `trace_id` | 派发 `atlas.bridge_message`；`[bridge] ... (trace_id=...)` 写运行日志；审计记录 trace |
+| `perm.apply@v1` | `version` + 五等级列表 | 原子写 `permission.yml`；`node.result@v1`/日志回报（待加载生效） |
+
+- 节点上报：`log.entry@v1`（日志条目，受 `log_report.*` 控制）、`node.result@v1`、`query.answer@v1`、`node.error@v1`、`node.status@v1`、`gate.requested@v1`/`gate.decided@v1` 等；未识别动作/非法参数回报失败，不静默丢弃。
+- 跨服追踪：`event.bridge@v1` 的 `trace_id`（缺省下行 `event_id`）同时写入节点日志与审计；远程动作审计 `trace_id`：跨服取载荷 trace，其余取 `event_id`；模块可据此从模块侧串到节点侧。
+- 限制：模块侧身份/用户 ID 尚未接入（远程动作审计 `actor=module`、`principal=atlas:module` 为占位）；`log.report@1` 需在模块 Hello 中协商；详细消息格式见 `USAGE.md` §6 与 `docs/atlas/架构实现.md`。
+
+---
+
+## 10. 可观测性：日志、审计、指标、调试口、健康探针
+
+### 10.1 本地运行日志（CAP-02）
+
+- `logs/MCDR.log` 按 UTC 日期切分；`MCDR-<日期>[-N].log` 轮转。
+- `.atlas/node.yml` 的 `node_logs.*` 控制：`enabled`、`retention_days`（默认 7）、`max_storage_mb`（默认 64，硬上限）、`max_file_mb`（默认 16）。
+- 磁盘满/写失败降级：丢弃该行并累计 `dropped_lines`/`write_errors`，退出时输出 `[node-log]` 统计，不阻塞主循环。
+
+### 10.2 审计日志（FR-SEC-01）
+
+- 存储：`logs/audit.log`（JSONL，逐行 append）；轮转片段 `logs/audit-<首ts>-<末ts>.log`；锚点 `logs/audit.anchor`。
+- 字段：`seq`、`ts`、`source`、`actor`、`principal`、`action`、`target`、`result`、`event_id`、可选 `trace_id`、`prev_hash`、`hash`；`hash = SHA-256(prev_hash + "\n" + 规范字段 JSON)`。
+- 记录范围：`run` 控制台输入（`console.command`，结果按输出文本启发式 ok/error）、`cmd` 一次性命令、模块远程动作（`remote.*`，受理 `accepted`；执行结果另经 `node.result@v1`）、跨服消息（带 trace）。
+- 保留与轮转：`audit_retention_days`（默认 30；启动清理过期片段并写锚点）、`audit_max_file_bytes`（默认 8 MiB；写前轮转，链跨片段连续）。
+- 写入失败：仅计数并告警（首次及每 100 次 stderr `[MCDR] 审计写入失败（累计 N 次，不阻塞主流程）`），不阻塞主流程。
+- 查看/校验/导出：
+
+```powershell
+atlas-cli audit tail --dir D:\mc-atlas --n 20
+atlas-cli audit verify --dir D:\mc-atlas
+atlas-cli audit export --dir D:\mc-atlas --format csv --output audit.csv --since 1700000000 --until 1800000000
+```
+
+- `audit verify` 校验哈希、`prev_hash` 与 `seq` 连续性；篡改/删行/断链 → 退出 1。
+- 限制：远程动作无模块用户 ID（占位 `actor=module`/`principal=atlas:module`）；插件权限违规/失败尚未写入审计（走失败记录/指标）；`trace_id` 仅非空写入以兼容旧日志。
+
+### 10.3 指标导出（FR-OPS-06，Prometheus 文本）
+
+```yaml
+metrics_enabled: true
+metrics_bind: 127.0.0.1:18766
+metrics_token: "change-me"      # 或 metrics_token_file
+```
+
+```powershell
+curl -H "Authorization: Bearer change-me" http://127.0.0.1:18766/metrics
+```
+
+- 端点：仅 `GET /metrics`（`text/plain; version=0.0.4`）；非 GET 405、其他 404；非回环绑定**必须**配 token。
+- 指标族：队列深度（`atlas_queue_depth{queue="log_report|link_outbox"}`）、事件分发延迟分位（`atlas_event_dispatch_latency_seconds{quantile="0.5|0.9|0.99"}` + `_sum`/`_count`）、插件耗时/成功/失败/trap/重建（`atlas_plugin_*`）、日志解析吞吐（`atlas_log_lines_total`/`atlas_log_lines_per_second` 等 5s 窗口）、链路状态/重连/日志上报计数（`atlas_link_*`）、基础量（`atlas_uptime_seconds`/`atlas_node_pid`/`atlas_server_running`/`atlas_players_online`/`atlas_plugins_*`/`atlas_plugin_failures_total` 等）。
+- 与日志上报独立：指标导出不写 `log.entry@v1`、不占日志上报队列/限速。
+
+### 10.4 节点调试口（FR-XS-14，默认关闭、仅回环、需鉴权）
+
+```yaml
+debug_http_enabled: true
+debug_http_bind: 127.0.0.1:18765
+debug_http_token: "change-me"   # 或 debug_http_token_file
+```
+
+```powershell
+curl -H "Authorization: Bearer change-me" http://127.0.0.1:18765/status
+```
+
+- 所有请求需 `Authorization: Bearer <token>` 或 `X-Atlas-Token: <token>`；否则 401。
+- 只读端点：`GET /health`（`status/version/pid/uptime_seconds`）、`GET /status`（node/server/players/plugins/failures 快照）、`GET /plugins`（已加载 ID/计数）、`GET /failures`（最近 ≤20 条失败）。
+- 禁止写操作/配置修改/插件操作/浏览器界面/CORS；非 GET 405、未知 404、头部过大 431；`Cache-Control: no-store`。
+
+### 10.5 健康与就绪探针（FR-OPS-07，默认关闭、仅回环、独立端口）
+
+```yaml
+health_enabled: true
+health_bind: 127.0.0.1:18767
+```
+
+- `GET /healthz`：存活探针，进程存活即 200 `{"status":"ok","pid":...,"uptime_seconds":...}`。
+- `GET /readyz`：就绪探针；主循环已启动且未进入退出流程 → 200 `{"status":"ready","server_running":...,"server_pid":...,"plugins_loaded":...,"plugins_installed":...}`；否则 503 `{"status":"not_ready",...}`。
+- 就绪不要求被托管服务端运行（看 `server_running` 字段）；退出流程开始后立即 503，`/healthz` 仍 200。
+- 无鉴权（仅回环）；非 GET 405、未知 404。Kubernetes 示例：`livenessProbe: httpGet /healthz`，`readinessProbe: httpGet /readyz`。
+
+### 10.6 链路追踪（FR-OPS-08）
+
+- 模块下发 `event.bridge@v1` 可带 `trace_id`（`[A-Za-z0-9_.:-]`、1–64 字节；缺省用下行 `event_id`）；节点日志行：`[bridge] <message> (trace_id=<id>)`；审计条目 `trace_id` 同值（CSV 导出含 `trace_id` 列）。
+- 其余远程动作审计 `trace_id` = `event_id`；控制台命令为空。
+
+---
+
+## 11. 运维工具：存储清理、迁移预检、升级与回滚
+
+### 11.1 存储查看与清理（FR-CAP-03）
+
+```powershell
+atlas-cli storage stats --dir D:\mc-atlas
+atlas-cli storage prune --dir D:\mc-atlas                 # 清理缓存（年龄→配额）
+atlas-cli storage prune --dir D:\mc-atlas --data-orphans  # 另删无对应插件的数据目录（先列出）
+```
+
+- 插件数据：`data/<id>/`（KV + 沙箱文件）受 `plugin_data_quota_mb` 限制；不自动删除插件数据。
+- 缓存：`.atlas/cache/` 按 `cache_max_age_seconds` 与 `cache_quota_mb` 清理；启动时 `cache_cleanup_on_start` 自动执行。
+
+### 11.2 迁移预检（FR-EVO-03，P20）
+
+```powershell
+atlas-cli migrate scan --dir D:\mc-atlas --output D:\mc-atlas\migration-report.txt --strict
+```
+
+- 静态扫描 `plugins/`（不加载插件、不运行插件代码、不启动服务端）：原生插件检查 manifest/依赖/未映射 `atlas.*` 导入/旧 ABI/未签名/API 版本不兼容；Python 插件识别 MCDR API 未映射项。
+- 输出逐插件 `[low]/[medium]/[high]` 发现与汇总；`--strict` 存在 high → 退出 1。`--plugins PATH` 可覆盖扫描目录。
+- 已知 host 导入表当前 55 项（含 `now_ms`）；导入表与宿主 ABI 同步维护，避免把合法导入误报为「未映射 API」。
+
+### 11.3 升级前自检、备份与回滚（FR-EVO-01，P25）
+
+> `atlas-cli` **不自动升级/替换自身进程**，也不自动重启；`upgrade` 只提供自检、计划、备份与回滚。
+
+```powershell
+atlas-cli upgrade check --dir D:\mc-atlas --strict
+atlas-cli upgrade plan --dir D:\mc-atlas
+atlas-cli upgrade backup --dir D:\mc-atlas --output D:\backups\pre-upgrade --with-plugins
+# 停节点 → 人工/脚本替换 atlas-cli 可执行文件 → 启动新版本
+atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --with-plugins
+```
+
+- `check` 项：`config_schema`（待迁移 warn / 未来版本 block）、`plugins`（复用 `migrate scan`：high block / medium warn）、`protocol`（节点协议 1.0；`--target-protocol` 主版本不符 block、次版本差异 warn）、`node_layout`；block → 退出 1，`--strict` 下 warn 也 → 1。
+- `plan`：输出升级步骤、回滚步骤与**迁移期文件清理清单**（`config.yml.bak.*`、`node.yml.bak.*`、`plugins.before-rollback.*`、`.atlas/cache/*`、审计日志保留建议等）。
+- `backup`：目标目录不存在或为空；备份 `config.yml`、`permission.yml`、`.atlas/node.yml`（存在才备份；`--with-plugins` 另备 `plugins/`）并写 `backup.json`。
+- `rollback`：按清单原子恢复配置（临时文件 + rename）；`--with-plugins` 时先将当前 `plugins/` 重命名为 `plugins.before-rollback.<ts>` 再恢复备份插件；备份未含 plugins 时报错。
+
+### 11.4 配置迁移（FR-EVO-02）
+
+见 §4.5；`atlas-cli migrate config --dir <dir> [--dry-run]` 可手动检查/应用。
+
+---
+
+## 12. 安全基线建议
+
+1. **网络暴露最小化**：调试口/健康探针仅回环；指标优先回环，确需对外时绑定非回环并强制 token；不要在公网暴露调试口。
+2. **签名策略**：生产建议 `signature_policy: enforce` + 受控 `trust_file`（本地或 HTTPS URL）+ `revocation_file`；保留 `revoked` 条目用于紧急吊销。
+3. **插件权限最小化**：按需声明 18 项权限；`http_allowed_hosts` 与 `file_allowed_roots` 默认全拒，按白名单配置；`files.external` 谨慎授予。
+4. **身份与密钥**：备份 `.atlas/keys/node.key`（缺失/损坏无法自动恢复）；限制节点目录权限；不要提交私钥。
+5. **审计与日志**：定期 `audit verify` 并归档导出；保留期按合规要求配置；注意审计写入失败告警。
+6. **可信插件来源**：`plugin validate`/`migrate scan` 在加载前检查；旧 ABI/未映射导入优先迁移。
+7. **升级流程**：按 `upgrade plan` 执行：备份 → `upgrade check --strict` → 停节点 → 换二进制 → 启动验证 → 保留备份；失败用 `upgrade rollback`。
+8. **权限管理**：内置管理命令需 `admin`；`default_level` 保持 `user` 或更低；`permission.yml` 修改可审计追踪。
+9. **资源限制**：按机器配置 `plugin_data_quota_mb`、`cache_quota_mb`、`node_logs.max_storage_mb` 与 manifest `limits`，避免磁盘/内存被单插件耗尽。
+
+---
+
+## 13. 故障排查
+
+| 现象 | 排查与处理 |
+|-|-|
+| `run` 立即退出并提示 `server_start_command` 为空 | 在 `config.yml` 填写 `server_start_command` |
+| `config migration error` / 未来版本 | 检查 `schema_version`；当前最高 1；不要用更高版本配置启动旧程序；`migrate config --dry-run` 查看计划 |
+| 插件不加载：`manifest` 错误 | 检查 `id`/`version`/`entry`/`permissions`/`api_version`/`limits`；未知权限或非法 `api_version` 会拒绝；`atlas-cli plugin validate` |
+| 插件加载失败：主版本不兼容 / 高于当前宿主 | manifest `api_version` 与宿主 1.0 不匹配；改用 `api_version: "1.0"` 或升级宿主 |
+| 插件被签名策略拒绝 | 检查 `signature_policy`、`trust_file` 是否包含签发公钥、是否被 `revocation_file` 吊销、是否过期；`inspect` 可用 `plugin validate --policy enforce --trust ...` 复现 |
+| 插件命令不出现 | 未声明 `command.register`、`atlas_on_load` 未注册、命令名/前缀冲突（保留 `!!atlas`、`!!MCDR` 命名空间）、加载失败看 `plugin info` |
+| 事件回调失败/自动禁用 | `plugin info <id>` 看失败记录；连续 3 次失败自动禁用；修复后 `plugin load` 或 `reload`；trap 看指标 `atlas_plugin_traps_total` |
+| 插件写文件/配置失败 `-5` | 数据目录配额 `plugin_data_quota_mb` 超限；`storage stats` 查看；删除数据或调大配额；`-3` 是未声明权限，`-4` 是 IO/网络失败 |
+| 插件 HTTP 请求失败 | 检查 `http_allowed_hosts`（默认全拒）、URL 格式（http/https、无重定向）、系统 `curl` 是否可用（https）、权限 `http.request` |
+| 审计 verify 失败 | 日志被篡改、删行、片段缺失或锚点不匹配；从备份恢复；不要手工编辑 `audit.log` |
+| `/readyz` 返回 503 | 节点未就绪或正在退出；查看 `ready`/`shutdown` 字段与运行日志 |
+| 指标/调试口/探针启动失败 | 端口被占用、`health_bind`/`debug_http_bind` 非回环、`debug_http_token` 未配、`metrics_bind` 非回环但无 token |
+| `cmd` 中 `!!atlas server ...` 提示需要控制循环 | `cmd` 不运行控制循环；用 `run` 执行服务端控制命令 |
+| 跨服消息没有 trace_id | 模块载荷未带 `trace_id` 时回退为下行 `event_id`；检查载荷字段与格式（`[A-Za-z0-9_.:-]`、≤64） |
+
+更详细排错与示例输出见 `USAGE.md` §8。
+
+---
+
+## 14. 当前限制与未实现
+
+按需求文档，以下功能**当前不可用**或仅为原型：
+
+- **未实现的功能项**：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作（`atlas-python-compat` 仍为骨架）；FR-XS-23 自治模式；FR-XS-25 滥用防护；FR-EVO-04 回滚到 MCDR 2.16.x 的完整兼容/清理清单；FR-CAP-04 自监控；`!!atlas preference` 子命令；Python 插件加载。
+- **按需求文档不实现**：玩家处置（FR-EVT-07 / 架构 §7.1；`player.observe@v1` 仅只读观察；远程动作无 kick/ban/tellraw 等处置）。
+- **原型/占位行为**：
+  - 远程动作审计 `actor=module`、`principal=atlas:module`（模块用户 ID 未接入）；远程动作审计记 `accepted`，执行结果看 `node.result@v1`/`node.error@v1`；仅控制台/远程动作/`cmd` 已接入审计，插件权限违规/失败尚未写入审计。
+  - `mcdr.server_stop` 等待超时为占位值（默认 10 秒）；`watchdog_threshold` 未使用；`preference` 未接入。
+  - 旧 ABI `register_command`/`set_command_args` 已弃用（计划 2.0 移除）。
+  - `atlas.bridge_message` 事件载荷仍为消息文本，插件暂不能通过 `event_field` 读取 `trace_id`。
+  - 节点本地日志/审计的清理：审计只清理轮转片段，活动文件随轮转进入片段后按保留期清理；插件数据不自动删除。
+  - 跨服追踪日志当前并入运行日志（`[bridge] ...`）；三类日志文件未完全拆分（见 HANDOFF/架构说明）。
+  - 私钥静态加密/备份/轮换、凭据吊销与断链、模块侧握手限流等为后续项。
+  - 大 payload 通过句柄传递；详细 ABI 限制见 `USAGE.md` §9。
+- 完整遗留清单见 `HANDOFF.md` §6。
+
+---
+
+## 15. 验证与文档索引
+
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**361 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 98 = 38 单元 + 60 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 本文与以下文档配合使用：
+  - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
+  - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。
+  - [`README.md`](../README.md)：仓库总览与批次摘要。
+  - [`HANDOFF.md`](../HANDOFF.md)：当前状态、测试基线、遗留项与交接注意事项。
+  - [`docs/atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)：需求与验收（FR/AC 编号）。
+- 示例工程：`examples/minimal-node/`（含 `walkthrough.py`）、`examples/plugin-template/`。

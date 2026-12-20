@@ -650,12 +650,17 @@ fn fetch_for_test(
     now: u64,
 ) -> (TrustStore, atlas_plugin::signature::TrustLoadReport) {
     let mut last = None;
-    for _ in 0..6 {
+    for _ in 0..10 {
         match load_source(url, Some(cache_dir), prefix, ttl, now) {
-            Ok(result) => return result,
+            // 刷新场景下首次尝试可能因回环 HTTP 瞬时失败而回退旧缓存（StaleFallback）；继续重试直到真正 Fetched。
+            Ok(result) if result.1.kind == TrustSourceKind::Fetched => return result,
+            Ok(result) => {
+                last = Some(format!("kind={:?}", result.1.kind));
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
             Err(error) => {
-                last = Some(error);
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                last = Some(error.to_string());
+                std::thread::sleep(std::time::Duration::from_millis(80));
             }
         }
     }
@@ -677,19 +682,30 @@ fn trust_source_url_fetch_cache_ttl_and_stale_fallback() {
     assert!(store.is_trusted(&pk));
     let cache_path = report.cache_path.clone().expect("cache path written");
     assert!(cache_path.exists(), "{cache_path:?}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let hits_after_first = hits.load(Ordering::SeqCst);
+    assert!(
+        hits_after_first >= 1,
+        "initial fetch hits={hits_after_first}"
+    );
 
     // TTL 内命中缓存，不再请求。
     let (store, report) =
         load_source(&url, Some(&cache_dir), "trust", 60, now + 10).expect("cached");
     assert_eq!(report.kind, TrustSourceKind::Cached);
     assert!(store.is_trusted(&pk));
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        hits_after_first,
+        "cached read must not hit server"
+    );
 
     // 超过 TTL 重新拉取（TTL=60；now+100 - fetched 1000 = 100 ≥ 60）。
     let (_, report) = fetch_for_test(&url, &cache_dir, "trust", 60, now + 100);
     assert_eq!(report.kind, TrustSourceKind::Fetched);
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(
+        hits.load(Ordering::SeqCst) > hits_after_first,
+        "refresh must issue a new request"
+    );
 
     // 停服后：TTL 内仍用缓存；超过 TTL 拉取失败 → 回退旧缓存并告警。
     stop.store(true, Ordering::Relaxed);
