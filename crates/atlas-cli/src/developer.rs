@@ -13,6 +13,12 @@
 //!
 //! 保留可用（非开发者模式）：`init`/`run`/`cmd`、`plugin load/reload/...`（游戏内/控制台命令）、
 //! `storage`、`migrate config`、`audit`、`upgrade`、`metrics`、`health` 等运维/安全功能。
+//!
+//! **安全边界（重要）**：开发者模式**只控制上述开发工具/调试口是否可用**，不是权限来源：
+//! - 不授予任何权限（admin/owner 等），不改变 `--as-player` 的权限判定；`!!atlas` 管理命令仍需 `admin`；
+//! - 不降低安全等级：签名策略（`off/warn/enforce`）、调试口 token 鉴权与回环绑定限制、审计哈希链、
+//!   插件沙箱/权限校验/配额等保持原样，不会因 `developer_mode: true` 或 `--developer-mode` 放宽；
+//! - 不得在权限判定、签名校验、鉴权、审计等安全路径中读取本模块状态。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

@@ -48,7 +48,7 @@
    ```
 5. 发布时用 `atlas-cli --developer-mode plugin validate` 校验、`plugin pack` 打成单文件 `.atlas`、`plugin sign` 签名；运行/校验策略默认 `warn`（未签名告警但仍加载），可切 `enforce`。
 
-> **开发者模式（P30）**：`plugin pack`/`plugin sign`/`plugin validate` 与 `migrate scan` 默认隐藏（仅对开发有效），需加全局参数 `--developer-mode`、环境变量 `ATLAS_DEVELOPER_MODE=1` 或 `config.yml developer_mode: true`；`run` 的调试口（`debug_http_*`）同样需开发者模式。普通插件运行/加载不受影响。
+> **开发者模式（P30）**：`plugin pack`/`plugin sign`/`plugin validate` 与 `migrate scan` 默认隐藏（仅对开发有效），需加全局参数 `--developer-mode`、环境变量 `ATLAS_DEVELOPER_MODE=1` 或 `config.yml developer_mode: true`；`run` 的调试口（`debug_http_*`）同样需开发者模式。普通插件运行/加载不受影响。开发者模式**只控制开发工具/调试口可用性**，不授予任何权限，也不降低签名策略/鉴权/回环/审计等安全要求（`signature_policy: enforce` 等照常生效）。
 
 ---
 
@@ -1057,7 +1057,7 @@ atlas-cli --developer-mode plugin validate D:\mc-atlas\plugins\hello_demo.atlas 
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
 - **健康/就绪探针（FR-OPS-07）**：`run` 可选启用独立回环端口 `GET /healthz`（存活）与 `/readyz`（就绪，含服务端/插件状态）；默认关闭；无鉴权、无写操作。
 - **链路追踪（FR-OPS-08）**：模块下发 `event.bridge@v1` 可带 `trace_id`；节点在 `logs/MCDR.log`（`[bridge] ... (trace_id=...)`）与审计 `trace_id` 中记录同一 ID；本地插件收到的 `atlas.bridge_message` 事件载荷仍为消息文本（暂不含 trace）。
-- **开发者模式（P30）**：`plugin pack/sign/validate`、`migrate scan` 与 `debug_http_*` 默认隐藏，需 `--developer-mode`/`ATLAS_DEVELOPER_MODE=1`/`config.yml developer_mode: true`；生产环境保持关闭。
+- **开发者模式（P30/P31）**：`plugin pack/sign/validate`、`migrate scan` 与 `debug_http_*` 默认隐藏，需 `--developer-mode`/`ATLAS_DEVELOPER_MODE=1`/`config.yml developer_mode: true`；生产环境保持关闭。**只控制可用性**：不授予权限、不改变 `--as-player`、不降低 `signature_policy`/token/回环/审计等安全要求。
 - **原生插件 API 版本化（FR-EVO-05）**：API 版本 `1.0`（`PLUGIN_API_MAJOR=1`/`PLUGIN_API_MINOR=0`；SDK `ATLAS_PLUGIN_API_VERSION`）；manifest `api_version: "1.0"`（缺失按 1.0）；兼容承诺：主版本 1 内只做向后兼容增量，宿主接受 minor ≤ 宿主 minor；主版本不同/minor 更高拒绝加载；`migrate scan` 报 high。弃用流程：`atlas.register_command`/`atlas.set_command_args` 自 1.0 弃用、计划 2.0 移除，仍可加载但记录 warn 弃用告警；新代码请用 `register_command_with_prefix`/`set_command_args_with_prefix`。
 - **升级路径（FR-EVO-01）**：`atlas-cli upgrade check|plan|backup|rollback` 提供升级前自检（配置 schema/插件兼容性/协议版本）、可脚本化流程与失败回滚；不自动升级进程；发布新版本插件前可先用 `upgrade check` 与 `migrate scan` 验证兼容性。
 - **审计日志（FR-SEC-01）**：节点在 `logs/audit.log` 记录控制台命令与模块下发远程动作（JSONL + SHA-256 哈希链；`atlas-cli audit verify|export|tail`）；插件权限违规/失败当前记入失败记录与指标，尚未写入审计。

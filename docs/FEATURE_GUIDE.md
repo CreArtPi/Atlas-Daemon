@@ -1,6 +1,6 @@
 # Atlas 功能使用指南（当前全部可用功能）
 
-> 适用范围：本仓库当前 `main`（2026-12-20，P0–P30 批次，`cargo test --workspace` **365 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P31 批次，`cargo test --workspace` **366 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
 > 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
 > 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
 
@@ -30,7 +30,7 @@
 
 ```powershell
 cargo build --workspace --offline
-cargo test --workspace --offline     # 当前 365 通过
+cargo test --workspace --offline     # 当前 366 通过
 python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 ```
 
@@ -139,7 +139,7 @@ atlas-cli run --dir D:\mc-atlas
 | `atlas-cli upgrade backup [--dir PATH] --output DIR [--with-plugins]` | 备份配置（可选 `plugins/`）与 `backup.json` |
 | `atlas-cli upgrade rollback [--dir PATH] --backup DIR [--with-plugins]` | 按备份恢复配置（可选恢复 `plugins/`） |
 
-**开发者模式（P30）**：`[开发]` 标记的命令（`plugin pack/sign/validate`、`migrate scan`）与 `debug_http_*` 调试口默认隐藏/禁用；启用方式：`config.yml` 的 `developer_mode: true`、全局参数 `--developer-mode` 或环境变量 `ATLAS_DEVELOPER_MODE=1`。运维/安全命令（`init/run/cmd`、`storage`、`migrate config`、`audit`、`upgrade`、`metrics`、`health`）不受影响。
+**开发者模式（P30/P31）**：`[开发]` 标记的命令（`plugin pack/sign/validate`、`migrate scan`）与 `debug_http_*` 调试口默认隐藏/禁用；启用方式：`config.yml` 的 `developer_mode: true`、全局参数 `--developer-mode` 或环境变量 `ATLAS_DEVELOPER_MODE=1`。运维/安全命令（`init/run/cmd`、`storage`、`migrate config`、`audit`、`upgrade`、`metrics`、`health`）不受影响。**边界**：开发者模式只控制开发工具/调试口是否可用，**不授予任何权限、不降低安全等级**——`!!atlas` 仍需 `admin`、玩家不能自提权、`signature_policy: enforce` 照常拒绝未签名插件、调试口仍需 token 且仅回环。
 
 通用签名相关参数（`run`/`cmd`/`plugin validate`）：`--signature-policy off|warn|enforce`、`--trust FILE`、`--revocation FILE`、`--trust-cache-ttl SECONDS`；CLI 参数优先于 `config.yml`。
 
@@ -640,7 +640,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 6. **可信插件来源**：`plugin validate`/`migrate scan` 在加载前检查；旧 ABI/未映射导入优先迁移。
 7. **升级流程**：按 `upgrade plan` 执行：备份 → `upgrade check --strict` → 停节点 → 换二进制 → 启动验证 → 保留备份；失败用 `upgrade rollback`。
 8. **权限管理**：内置管理命令需 `admin`；`default_level` 保持 `user` 或更低；`permission.yml` 修改可审计追踪。
-9. **开发者模式**：生产环境保持 `developer_mode: false`（默认），开发工具（`plugin pack/sign/validate`、`migrate scan`）与调试口按需临时用 `--developer-mode`/环境变量开启，避免生产节点暴露调试接口。
+9. **开发者模式**：生产环境保持 `developer_mode: false`（默认），开发工具（`plugin pack/sign/validate`、`migrate scan`）与调试口按需临时用 `--developer-mode`/环境变量开启，避免生产节点暴露调试接口。开发者模式**不是权限或安全旁路**：不会授予 admin/owner、不改变 `--as-player` 判定、不降低签名/鉴权/回环/审计要求。
 10. **资源限制**：按机器配置 `plugin_data_quota_mb`、`cache_quota_mb`、`node_logs.max_storage_mb` 与 manifest `limits`，避免磁盘/内存被单插件耗尽。
 
 ---
@@ -689,7 +689,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 ## 15. 验证与文档索引
 
-- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**365 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 102 = 40 单元 + 62 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**366 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 103 = 40 单元 + 63 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 - 本文与以下文档配合使用：
   - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
   - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。

@@ -6662,6 +6662,13 @@ fn developer_mode_gates_debug_http_interface() {
     let (status, body) = debug_http_request(&addr, "GET", "/health", Some("dev-token"));
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"status\":\"ok\""), "{body}");
+    // 开发者模式不降低调试口鉴权：无 token / 错 token 仍 401。
+    let (status, _) = debug_http_request(&addr, "GET", "/status", None);
+    assert_eq!(status, 401, "开发者模式下无 token 仍应 401");
+    let (status, _) = debug_http_request(&addr, "GET", "/status", Some("wrong-token"));
+    assert_eq!(status, 401, "开发者模式下错 token 仍应 401");
+    let (status, body) = debug_http_request(&addr, "GET", "/status", Some("dev-token"));
+    assert_eq!(status, 200, "{body}");
     stdin
         .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
         .unwrap();
@@ -6672,5 +6679,145 @@ fn developer_mode_gates_debug_http_interface() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
     assert!(stdout.contains("[MCDR] 调试口："), "stdout={stdout}");
+
+    // 开发者模式不降低其他安全要求：缺 token、非回环仍拒绝启动（退出 1）。
+    let no_token = format!(
+        "developer_mode: true\nschema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\ndebug_http_enabled: true\ndebug_http_bind: 127.0.0.1:{port}\n"
+    );
+    fs::write(dir.join("config.yml"), no_token).unwrap();
+    let no_token_out = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(no_token_out.status.code(), Some(1));
+    let no_token_err = String::from_utf8_lossy(&no_token_out.stderr);
+    assert!(
+        no_token_err.contains("必须显式配置鉴权 token"),
+        "开发者模式不应放宽调试口 token 要求：{no_token_err}"
+    );
+    let non_loopback = format!(
+        "developer_mode: true\nschema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\ndebug_http_enabled: true\ndebug_http_bind: 0.0.0.0:{port}\ndebug_http_token: dev-token\n"
+    );
+    fs::write(dir.join("config.yml"), non_loopback).unwrap();
+    let non_loopback_out = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(non_loopback_out.status.code(), Some(1));
+    let non_loopback_err = String::from_utf8_lossy(&non_loopback_out.stderr);
+    assert!(
+        non_loopback_err.contains("必须绑定回环地址"),
+        "开发者模式不应放开非回环绑定：{non_loopback_err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn developer_mode_grants_no_privileges_and_keeps_signature_policy() {
+    let dir = init_dir("p31-dev-boundary");
+    // 开启开发者模式（配置文件 + CLI 参数两种方式都验证）。
+    let config_path = dir.join("config.yml");
+    let config_text = fs::read_to_string(&config_path).unwrap();
+    let toggled = config_text.replace("developer_mode: false", "developer_mode: true");
+    assert_ne!(toggled, config_text);
+    fs::write(&config_path, toggled).unwrap();
+
+    // 1) 不授予管理权限：普通玩家仍被拒绝管理命令。
+    let out = run_cmd(&dir, &["--as-player", "Bob", "!!atlas", "status"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("权限不足"), "stdout={stdout}");
+    let out = run_cmd(&dir, &["--as-player", "Bob", "!!atlas", "plugin", "list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("权限不足"));
+    // --developer-mode 参数同样不授予权限。
+    let flagged = Command::new(bin())
+        .args(["--developer-mode", "cmd", "--dir"])
+        .arg(&dir)
+        .args(["--as-player", "Bob", "!!atlas", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(flagged.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&flagged.stdout).contains("权限不足"));
+    // 不能借开发者模式自提权。
+    let out = run_cmd(
+        &dir,
+        &[
+            "--as-player",
+            "Bob",
+            "!!atlas",
+            "permission",
+            "set",
+            "Bob",
+            "admin",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("权限不足"));
+    // 玩家仍按普通用户（默认等级 user）处理：裸 `!!atlas` 提示需要 admin；权限查询（控制台）仍是 user (1)。
+    let out = run_cmd(&dir, &["--as-player", "Bob", "!!atlas"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("至少需要 admin"));
+    let out = run_cmd(&dir, &["!!atlas", "permission", "query", "Bob"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("user (1)"), "stdout={stdout}");
+    // 权限文件未被开发者模式改动。
+    let permission_text = fs::read_to_string(dir.join("permission.yml")).unwrap();
+    assert!(!permission_text.contains("Bob"), "{permission_text}");
+    // 控制台仍为 owner（原本行为，与开发者模式无关）。
+    let out = run_cmd(&dir, &["!!atlas", "status"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("(owner)"));
+
+    // 2) 不降低安全等级：开发者模式下 signature_policy=enforce 仍拒绝未签名插件。
+    write_dev_plugin_with_permissions(
+        &dir,
+        "unsigned_demo",
+        "1.0.0",
+        &[],
+        &["event.listen"],
+        &wat::parse_str(
+            "(module (memory (export \"memory\") 1) (func (export \"atlas_on_event\") (param i64 i64) (result i32) i32.const 0))",
+        )
+        .unwrap(),
+    );
+    let enforce = run_cmd(
+        &dir,
+        &[
+            "--signature-policy",
+            "enforce",
+            "!!atlas",
+            "plugin",
+            "reloadall",
+        ],
+    );
+    assert_eq!(enforce.status.code(), Some(1));
+    let enforce_stdout = String::from_utf8_lossy(&enforce.stdout);
+    assert!(
+        enforce_stdout.contains("签名校验未通过") && enforce_stdout.contains("未签名"),
+        "stdout={enforce_stdout}"
+    );
+    // 用 --developer-mode 参数同样不放宽 enforce。
+    let enforce_flag = Command::new(bin())
+        .args(["--developer-mode", "cmd", "--dir"])
+        .arg(&dir)
+        .args([
+            "--signature-policy",
+            "enforce",
+            "!!atlas",
+            "plugin",
+            "reloadall",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(enforce_flag.status.code(), Some(1));
+    let enforce_flag_stdout = String::from_utf8_lossy(&enforce_flag.stdout);
+    assert!(
+        enforce_flag_stdout.contains("签名校验未通过") && enforce_flag_stdout.contains("未签名"),
+        "stdout={enforce_flag_stdout}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

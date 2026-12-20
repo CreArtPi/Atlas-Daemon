@@ -701,7 +701,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 365 个）
+# 工作区测试（当前 366 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1064,8 +1064,12 @@ cargo test -p atlas-cli --test cli
   - `usage` 不列出上述入口；`--developer-mode` 时恢复列出。
 - **保留可用（无需开发者模式）**：`init`、`run`、`cmd`、`plugin` 游戏内/控制台命令（load/reload/enable/disable/...）、`storage stats|prune`、`migrate config`、`audit tail|verify|export`、`upgrade check|plan|backup|rollback`、`metrics`、`health`、插件正常加载/执行（开发形态目录插件、签名策略等加载行为不变）。
 - 生效范围：`--developer-mode`/环境变量对全部进程生效；`config.yml developer_mode: true` 对 `run`/`cmd`、`migrate scan --dir`、从工作目录运行的 `plugin ...` 生效（`plugin`/`migrate` 会读取 `--dir` 或当前目录的 `config.yml`）。`cmd` 不启动调试口，故仅 `run` 校验 `debug_http_enabled`。
+- **权限与安全边界（P31 明确）**：开发者模式**只控制开发工具/调试口是否可用**，不是权限或安全旁路：
+  - 不授予 admin/owner 等任何权限，不改变 `--as-player` 的权限判定；`!!atlas` 管理命令仍需 `admin`，玩家不能借开发者模式查询/修改管理信息或自提权；控制台仍为 owner（原有行为，与开发者模式无关）；
+  - 不降低安全等级：`signature_policy`（含 `enforce`）照常生效，未签名/不受信任插件仍被拒绝；调试口仍要求非空 token 且**仅回环**（开发者模式下无/错 token 仍 401、缺 token 或非回环仍启动失败）；审计哈希链、插件权限校验/沙箱配额均不变；
+  - 实现上权限/签名/鉴权/审计路径不读取开发者模式状态（仅 `usage`、`plugin`/`migrate` 开发子命令门禁与 `run` 调试口门禁使用）。
 - 建议：生产环境保持 `developer_mode: false`；插件作者/调试节点在开发机开启，或临时用 `--developer-mode`/环境变量。
-- 测试：`developer.rs` 单元（2：来源组合与环境值真值表、配置读取）；CLI e2e `developer_mode_hides_and_gates_dev_tools`（默认拒绝/usage 隐藏/运维命令可用/flag/env/config 开启）、`developer_mode_gates_debug_http_interface`（未启用拒绝调试口；启用后调试口可用）；既有 `plugin pack|sign|validate`/`migrate scan` 测试加 `--developer-mode`；`walkthrough.py` 同步。
+- 测试：`developer.rs` 单元（2：来源组合与环境值真值表、配置读取）；CLI e2e `developer_mode_hides_and_gates_dev_tools`（默认拒绝/usage 隐藏/运维命令可用/flag/env/config 开启）、`developer_mode_gates_debug_http_interface`（未启用拒绝调试口；启用后无/错 token 仍 401、缺 token/非回环仍拒绝启动）、`developer_mode_grants_no_privileges_and_keeps_signature_policy`（不授予权限、不能自提权、enforce 仍拒绝未签名插件）；既有 `plugin pack|sign|validate`/`migrate scan` 测试加 `--developer-mode`；`walkthrough.py` 同步。
 
 ### 11.33 P30 批次新增：开发者模式（默认关闭，隐藏仅对开发有效的功能）
 
