@@ -27,6 +27,8 @@
 //!
 //! - 事件：`Event` / `EventPayload` / `Info`（优先经 `atlas.event_field` 读结构化字段，回退解析旧文本载荷）；
 //! - 命令：`Command`（`name` 为完整触发词、参数切片、来源、权限等级）+ `register_command(prefix, name, desc, level)` / `set_command_args(prefix, name, spec)` / `reply` / `atlas_on_complete!`（动态补全）；
+//! - 原生插件 API 版本（FR-EVO-05）：`ATLAS_PLUGIN_API_VERSION`（当前 `"1.0"`）；manifest 可声明 `api_version: "1.0"`。
+//!   兼容承诺：同主版本内次版本只增不改；次版本更高或主版本不同会被宿主拒绝；弃用项见 `docs/PLUGIN_DEV.md` §13。
 //! - 能力：`now_ms`、`schedule`/`schedule_every`/`cancel_task` + `atlas_on_timer!`（`task.spawn`）、`server_write`（`server.write`）、`permission_set`（`permission.write`）、`config_get_json/set_json/remove`、`store_get_json`/`store_set_json`/`store_delete`/`store_keys`（插件私有 KV；`storage.read`/`storage.write`）、`event_cancel`（全局取消）+ `event_set_payload`/`event_set_info_message`（事件修改）+ `register_event`/`emit_event`/`emit_event_cbor` + `cbor_from_json`/`cbor_to_json` + `atlas_on_gate!`（`gate.decide`）、`http_request`/`http_get`、`http_request_async`（HTTP/HTTPS（curl）；`http.request`）、`rpc_export`/`call_plugin` + `atlas_on_rpc!`（插件间 RPC；`rpc.export`/`rpc.call`）、`event_time_ms`、`server_status`/`online_players`（运行时快照）、`file_write`/`file_read`/`file_read_string`/`file_delete`/`file_list`（沙箱文件；`files.read`/`files.write`）、`file_*_external`（沙箱外；`files.external`）、`player_info`（玩家名/UUID/在线；无权限）、`sysinfo`（系统信息；`system.read`）；生命周期事件 `mcdr.plugin_loaded`/`mcdr.plugin_unloaded`/`mcdr.mcdr_start` 由宿主派发；
 //! - 配置：`config_get` / `config_set` / `config_get_int` / `config_get_bool` / `config_set_int` /
 //!   `config_set_bool`（`manifest` 的 `config` 默认值由宿主在加载时合并）；
@@ -173,6 +175,9 @@ impl Event {
         self.name == name
     }
 }
+
+/// 当前宿主支持的原生插件 API 版本（FR-EVO-05；manifest `api_version` 同值）。
+pub const ATLAS_PLUGIN_API_VERSION: &str = "1.0";
 
 /// 权限等级（与 `permission.yml` 的 0–4 对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

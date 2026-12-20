@@ -353,6 +353,12 @@ pub fn scan_plugins(plugins_dir: &Path, signature_policy: SignaturePolicy) -> Re
                 continue;
             };
             scan.name = manifest.id.clone();
+            if let Err(error) = atlas_plugin::manifest::check_plugin_api_version(&manifest) {
+                scan.findings.push(Finding {
+                    level: Risk::High,
+                    message: format!("插件 API 版本不兼容：{error}"),
+                });
+            }
             scan.findings
                 .extend(dependency_findings(&manifest, &installed));
             if let Some(bytes) = &payload {
@@ -855,5 +861,46 @@ mod tests {
         assert!(python_findings("print('hi')\n", false)
             .iter()
             .any(|finding| finding.level == Risk::Medium));
+    }
+
+    #[test]
+    fn scan_reports_incompatible_plugin_api_version() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join(format!("atlas-migrate-apiver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugin_dir = dir.join("plugins").join("future");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("manifest.yml"),
+            "id: future\nversion: 1.0.0\nentry: plugin.wasm\npermissions: [event.listen]\ndependencies: []\napi_version: \"2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.wasm"),
+            wat::parse_str(
+                "(module (memory (export \"memory\") 1) (func (export \"atlas_on_event\") (param i64 i64) (result i32) i32.const 0))",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let report = scan_plugins(&dir.join("plugins"), SignaturePolicy::default());
+        let plugin = report
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "future")
+            .expect("future plugin");
+        assert_eq!(plugin.risk(), Risk::High, "{plugin:?}");
+        assert!(
+            plugin
+                .findings
+                .iter()
+                .any(|finding| finding.message.contains("插件 API 版本不兼容")),
+            "{plugin:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

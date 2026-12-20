@@ -1848,6 +1848,8 @@ impl PluginHost {
             ));
         };
         let manifest = package.manifest.clone();
+        // FR-EVO-05：插件 API 版本兼容校验（主版本相同且次版本 ≤ 宿主；缺失按 1.0）。
+        crate::manifest::check_plugin_api_version(&manifest)?;
         // 重新加载前清除旧 RPC 方法导出（on_load 重新导出）。
         self.rpc_methods.remove(&manifest.id);
         // 自动禁用退避期：未到期则拒绝重新加载（到期自动移除）。

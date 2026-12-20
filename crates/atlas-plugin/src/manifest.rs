@@ -34,6 +34,19 @@ use atlas_core::config::{Config, ConfigValue};
 pub const MANIFEST_FILE_NAME: &str = "manifest.yml";
 /// 插件 ID 最大长度。
 pub const MAX_PLUGIN_ID_LEN: usize = 64;
+
+/// 原生插件 API 版本（FR-EVO-05）：宿主的当前主/次版本。
+/// 兼容承诺：同主版本内，次版本 ≤ 宿主次版本的插件可加载；次版本更高或主版本不同则拒绝。
+pub const PLUGIN_API_MAJOR: u16 = 1;
+pub const PLUGIN_API_MINOR: u16 = 0;
+pub const PLUGIN_API_VERSION: &str = "1.0";
+
+/// 已弃用的宿主导入 `(名称, 弃用起始 API 版本, 计划移除主版本)`。
+/// 仍可加载但宿主会记录弃用告警；计划在下一个主版本移除。
+pub const DEPRECATED_HOST_IMPORTS: [(&str, &str, &str); 2] = [
+    ("register_command", "1.0", "2.0"),
+    ("set_command_args", "1.0", "2.0"),
+];
 /// 可声明权限清单（原型草案，待 M0 按 FR-PLG-11 定稿）。
 pub const KNOWN_PERMISSIONS: [&str; 18] = [
     "event.listen",
@@ -373,9 +386,11 @@ pub struct PluginManifest {
     pub config_defaults_yaml: String,
     /// 沙箱配额声明（FR-PLG-15；默认全部沿用宿主上限）。
     pub limits: PluginLimits,
+    /// 插件声明的原生插件 API 版本（`"major.minor"`，FR-EVO-05；缺失按宿主当前版本 1.0 处理）。
+    pub api_version: Option<String>,
 }
 
-const ALLOWED_FIELDS: [&str; 7] = [
+const ALLOWED_FIELDS: [&str; 8] = [
     "id",
     "version",
     "entry",
@@ -383,6 +398,7 @@ const ALLOWED_FIELDS: [&str; 7] = [
     "dependencies",
     "config",
     "limits",
+    "api_version",
 ];
 
 impl PluginManifest {
@@ -401,6 +417,7 @@ impl PluginManifest {
             dependencies,
             config_defaults_yaml: String::new(),
             limits: PluginLimits::default(),
+            api_version: None,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -415,6 +432,12 @@ impl PluginManifest {
     /// 设置沙箱配额声明（FR-PLG-15；加载时由执行器校验不得超过宿主上限）。
     pub fn with_limits(mut self, limits: PluginLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// 设置插件声明的原生插件 API 版本（`"major.minor"`，FR-EVO-05）。
+    pub fn with_api_version(mut self, version: &str) -> Self {
+        self.api_version = Some(version.to_owned());
         self
     }
 
@@ -435,6 +458,11 @@ impl PluginManifest {
     pub fn validate(&self) -> Result<(), PluginError> {
         validate_plugin_id(&self.id)?;
         validate_entry(&self.entry)?;
+        if let Some(api_version) = &self.api_version {
+            parse_api_version(api_version).map_err(|error| {
+                PluginError::Manifest(format!("字段 `api_version` 无效：{error}"))
+            })?;
+        }
         let mut seen_permissions: Vec<&str> = Vec::new();
         for permission in &self.permissions {
             if !KNOWN_PERMISSIONS.contains(&permission.as_str()) {
@@ -501,6 +529,7 @@ impl PluginManifest {
         let dependencies = parse_dependencies(config)?;
         let config_defaults_yaml = parse_config_defaults(config)?;
         let limits = parse_limits(config)?;
+        let api_version = parse_api_version_field(config)?;
         let manifest = Self {
             id,
             version,
@@ -509,6 +538,7 @@ impl PluginManifest {
             dependencies,
             config_defaults_yaml,
             limits,
+            api_version,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -525,6 +555,9 @@ impl PluginManifest {
         out.push_str(&format!("id: {}\n", self.id));
         out.push_str(&format!("version: {}\n", self.version));
         out.push_str(&format!("entry: {}\n", self.entry));
+        if let Some(api_version) = &self.api_version {
+            out.push_str(&format!("api_version: \"{api_version}\"\n"));
+        }
         if self.permissions.is_empty() {
             out.push_str("permissions: []\n");
         } else {
@@ -714,4 +747,64 @@ fn parse_dependencies(config: &Config) -> Result<Vec<PluginDependency>, PluginEr
             "字段 `dependencies` 必须是列表".to_owned(),
         )),
     }
+}
+
+/// 解析 `"major.minor"` 形式的插件 API 版本（FR-EVO-05）。
+pub fn parse_api_version(text: &str) -> Result<(u16, u16), String> {
+    let text = text.trim();
+    let Some((major, minor)) = text.split_once('.') else {
+        return Err(format!("`{text}` 应为 `major.minor`（如 1.0）"));
+    };
+    if minor.contains('.') {
+        return Err(format!("`{text}` 应为 `major.minor`（如 1.0）"));
+    }
+    let major = major
+        .parse::<u16>()
+        .map_err(|_| format!("主版本 `{major}` 不是数字"))?;
+    let minor = minor
+        .parse::<u16>()
+        .map_err(|_| format!("次版本 `{minor}` 不是数字"))?;
+    Ok((major, minor))
+}
+
+fn parse_api_version_field(config: &Config) -> Result<Option<String>, PluginError> {
+    match config.get("api_version") {
+        None => Ok(None),
+        Some(ConfigValue::Str(text)) if !text.trim().is_empty() => {
+            parse_api_version(text).map_err(|error| {
+                PluginError::Manifest(format!("字段 `api_version` 无效：{error}"))
+            })?;
+            Ok(Some(text.trim().to_owned()))
+        }
+        Some(_) => Err(PluginError::Manifest(
+            "字段 `api_version` 必须是非空字符串（`major.minor`，如 \"1.0\"）".to_owned(),
+        )),
+    }
+}
+
+/// 校验插件声明的 API 版本与本宿主的兼容性（FR-EVO-05；缺失按 1.0 兼容处理）。
+/// 兼容承诺：同主版本且插件次版本 ≤ 宿主次版本 → 兼容；主版本不同或次版本更高 → 拒绝。
+pub fn check_plugin_api_version(manifest: &PluginManifest) -> Result<(), PluginError> {
+    let (major, minor) = match &manifest.api_version {
+        Some(text) => parse_api_version(text).map_err(|error| {
+            PluginError::Manifest(format!(
+                "插件 `{}` 的 api_version 无效：{error}",
+                manifest.id
+            ))
+        })?,
+        None => (PLUGIN_API_MAJOR, PLUGIN_API_MINOR),
+    };
+    if major != PLUGIN_API_MAJOR {
+        return Err(PluginError::Manifest(format!(
+            "插件 `{}` 要求原生插件 API {major}.{minor}，与当前宿主 API {PLUGIN_API_VERSION} 主版本不兼容（仅支持 {PLUGIN_API_MAJOR}.x）",
+            manifest.id
+        )));
+    }
+    if minor > PLUGIN_API_MINOR {
+        return Err(PluginError::Manifest(format!(
+            "插件 `{}` 要求原生插件 API {major}.{minor}，高于当前宿主支持的 {PLUGIN_API_VERSION}（请升级宿主或改用 ≤{PLUGIN_API_VERSION} 的 API）",
+            manifest.id
+        )));
+    }
+    Ok(())
 }

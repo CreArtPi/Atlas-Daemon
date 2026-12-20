@@ -140,7 +140,7 @@ use crate::host::{
     CustomEventRegistration, EmittedEvent, PluginLogLine, PluginRuntime, RuntimeSnapshot,
     RuntimeStats, ScheduledTask, SubscriptionUpdate,
 };
-use crate::manifest::{PluginError, PluginLimits, PluginManifest};
+use crate::manifest::{PluginError, PluginLimits, PluginManifest, DEPRECATED_HOST_IMPORTS};
 
 /// 插件日志级别（原型 ABI v1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3977,6 +3977,28 @@ impl PluginRuntime for WasmRuntime {
                 error,
             )
         })?;
+        // FR-EVO-05：弃用告警（旧 ABI 仍可加载，但记录告警并提示迁移；计划在下一个主版本移除）。
+        let deprecated: Vec<String> = module
+            .imports()
+            .filter(|import| import.module() == "atlas")
+            .filter_map(|import| {
+                DEPRECATED_HOST_IMPORTS
+                    .iter()
+                    .find(|(name, _, _)| *name == import.name())
+                    .map(|(name, since, removal)| {
+                        format!(
+                            "使用已弃用的宿主 ABI `atlas.{name}`（自 API {since} 弃用，计划 API {removal} 移除；请迁移到新 ABI）"
+                        )
+                    })
+            })
+            .collect();
+        for message in deprecated {
+            self.logs.push(PluginLogLine {
+                plugin_id: plugin_id.clone(),
+                level: 1,
+                message,
+            });
+        }
         let permissions = manifest.permissions.clone();
         if let Some(defaults) = manifest.config_defaults() {
             self.apply_config_defaults(&plugin_id, &defaults)?;

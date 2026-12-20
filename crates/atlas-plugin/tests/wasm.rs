@@ -2620,7 +2620,12 @@ fn wasm_command_args_registration() {
             &wasm(BAD_ARGS_WAT),
         )
         .unwrap();
-    assert_eq!(messages(runtime.take_logs()), vec!["badspec-ok"]);
+    // 旧 ABI（register_command/set_command_args）会额外产生 FR-EVO-05 弃用告警日志，过滤后断言业务日志。
+    let logs: Vec<String> = messages(runtime.take_logs())
+        .into_iter()
+        .filter(|message| !message.contains("已弃用"))
+        .collect();
+    assert_eq!(logs, vec!["badspec-ok"]);
     // 非法规格不入队；合法语法的 ghost 规格入队（由宿主校验归属/存在性）。
     assert_eq!(
         runtime.take_command_args(),

@@ -687,7 +687,7 @@ fn trust_source_url_fetch_cache_ttl_and_stale_fallback() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
     // 超过 TTL 重新拉取（TTL=60；now+100 - fetched 1000 = 100 ≥ 60）。
-    let (_, report) = load_source(&url, Some(&cache_dir), "trust", 60, now + 100).expect("refresh");
+    let (_, report) = fetch_for_test(&url, &cache_dir, "trust", 60, now + 100);
     assert_eq!(report.kind, TrustSourceKind::Fetched);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 

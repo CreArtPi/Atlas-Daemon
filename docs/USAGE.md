@@ -285,6 +285,7 @@ guest: []
 id: demo_plugin              # 小写字母开头，[a-z0-9_]，≤64
 version: 1.0.0               # major.minor.patch
 entry: plugin.wasm           # 包内入口文件名（单文件名，不得含路径分隔符）
+api_version: "1.0"           # 可选：原生插件 API 版本（FR-EVO-05；缺失按 1.0；须同主版本且 minor ≤ 宿主）
 permissions:                 # 可声明权限清单（未知/重复会被拒绝）
   - event.listen             # 监听事件（事件回调/订阅）
   - command.register         # 注册插件命令（atlas.register_command_with_prefix / 旧 ABI register_command）
@@ -312,6 +313,7 @@ limits:                      # 可选：沙箱配额声明（FR-PLG-15；只能�
 - 依赖不变量：已加载插件的依赖必须已加载且版本满足；`unload`/`disable` 遇已加载依赖者拒绝；缺失/版本不符/循环依赖明确报错。
 - `config`：可选的插件配置默认值映射（标量/嵌套映射；不能为 null）；加载插件时合并进 `config/<plugin_id>/config.yml`（只补缺失键，已有值保留并写回），随后 `atlas_on_load` 即可读到；未启用配置存储时跳过。
 - `limits`：可选的沙箱配额声明（FR-PLG-15）；字段均可省略，只能 **≤ 宿主上限**（默认：内存 64 MiB、fuel 50,000,000/次、epoch deadline 4、栈 512 KiB、句柄 64、并发实例 1）；超过上限/为 0/未知字段拒绝加载；未声明字段沿用宿主默认。
+- `api_version`：可选的原生插件 API 版本（`"major.minor"`，当前 1.0）；缺失按 1.0 兼容旧插件；宿主为 1.0 时接受主版本 1 且 minor ≤ 0 的插件，主版本不同或 minor 更高拒绝加载；`migrate scan` 会将不兼容版本报为 high。
 - 文件须为 UTF-8（带 BOM 也可解析）。
 
 ### 5.3 写一个 WASM 插件（原型 ABI v1 + 命令扩展）
@@ -698,7 +700,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 357 个）
+# 工作区测试（当前 360 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1038,3 +1040,14 @@ cargo test -p atlas-cli --test cli
   - 其他路径 `404`；非 `GET` `405`；请求头 >8 KiB `431`。
 - 就绪语义：就绪 = 节点主循环可服务（配置已加载、插件宿主已启动）；**不要求被托管服务端运行**（服务端状态在响应 `server_running` 字段中给出，编排侧可按需判定）；退出流程开始后立即 `503`，存活探测仍 `200`（进程尚在收尾）。
 - 测试：`health.rs` 单元（2：配置默认值/回环校验、存活/就绪/退出/405/404）；CLI e2e `run_health_and_readiness_probes`（run 启动后验证 `/healthz` 200、`/readyz` 200 且含 server_running/plugins_loaded、POST 405、未知 404、启动日志）。
+
+### 11.32 P28 批次新增：原生插件 API 版本化与弃用流程（FR-EVO-05，向后兼容）
+
+- 版本定义：`atlas_core`/`atlas_plugin::manifest` 暴露 `PLUGIN_API_MAJOR=1`、`PLUGIN_API_MINOR=0`、`PLUGIN_API_VERSION="1.0"`；SDK 暴露 `ATLAS_PLUGIN_API_VERSION="1.0"`。
+- manifest 新增可选 `api_version: "major.minor"`（当前 `"1.0"`；格式非法在 manifest 校验阶段拒绝）；缺失按 1.0 兼容旧插件；`init`/模板/示例清单已声明 `"1.0"`。
+- 兼容承诺（当前主版本 1）：
+  - 同主版本内只做向后兼容的增量（新增 `atlas.*` 导入、可选字段、可选导出；不删除/不改既有语义）；破坏性变更需提升主版本；
+  - 宿主接受主版本相同且插件 minor ≤ 宿主 minor 的插件；主版本不同或 minor 更高 → 加载失败（`load` 失败，提示 `主版本不兼容` 或 `高于当前宿主`）；
+  - 旧插件（未声明 `api_version`）按 1.0 处理；`migrate scan` 对不兼容 API 版本输出 high 风险项；`upgrade check` 的插件兼容性随之生效。
+- 弃用流程：弃用项在文档与 `DEPRECATED_HOST_IMPORTS` 中登记（名称、弃用起始版本、计划移除主版本）；被弃用的导入**仍可加载并工作**，但插件加载时宿主记录 warn 级日志（如 `[plugin:<id>] 使用已弃用的宿主 ABI atlas.register_command（自 API 1.0 弃用，计划 API 2.0 移除；请迁移到新 ABI）`）；至少保留到下一个主版本再移除；当前弃用项：`atlas.register_command`、`atlas.set_command_args`（迁移到 `register_command_with_prefix`/`set_command_args_with_prefix`）。
+- 测试：`p28_features.rs`（2：manifest/常量/宿主兼容拒绝与接受；旧 ABI 弃用告警但可加载并执行）；`migrate.rs` 单元（1：不兼容 `api_version: "2.0"` 报 high）；既有 `wasm_command_args_registration` 过滤弃用告警日志后断言业务日志。

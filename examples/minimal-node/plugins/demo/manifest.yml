@@ -1,6 +1,7 @@
 id: demo
 version: 1.0.0
 entry: plugin.wasm
+api_version: "1.0"
 permissions:
   - event.listen
   - command.register

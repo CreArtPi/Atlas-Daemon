@@ -138,6 +138,7 @@ permissions:
   - config.read
   - config.write
 dependencies: []
+api_version: "1.0"   # 可选：原生插件 API 版本（FR-EVO-05；当前 1.0；缺失按 1.0）
 limits:              # 可选：沙箱配额（FR-PLG-15；只能低于/等于宿主上限）
   memory_bytes: 33554432
   fuel_per_call: 10000000
@@ -1054,6 +1055,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 - **平台**：Windows 上完整验证；Linux/macOS 代码路径存在但未实测。
 - **健康/就绪探针（FR-OPS-07）**：`run` 可选启用独立回环端口 `GET /healthz`（存活）与 `/readyz`（就绪，含服务端/插件状态）；默认关闭；无鉴权、无写操作。
 - **链路追踪（FR-OPS-08）**：模块下发 `event.bridge@v1` 可带 `trace_id`；节点在 `logs/MCDR.log`（`[bridge] ... (trace_id=...)`）与审计 `trace_id` 中记录同一 ID；本地插件收到的 `atlas.bridge_message` 事件载荷仍为消息文本（暂不含 trace）。
+- **原生插件 API 版本化（FR-EVO-05）**：API 版本 `1.0`（`PLUGIN_API_MAJOR=1`/`PLUGIN_API_MINOR=0`；SDK `ATLAS_PLUGIN_API_VERSION`）；manifest `api_version: "1.0"`（缺失按 1.0）；兼容承诺：主版本 1 内只做向后兼容增量，宿主接受 minor ≤ 宿主 minor；主版本不同/minor 更高拒绝加载；`migrate scan` 报 high。弃用流程：`atlas.register_command`/`atlas.set_command_args` 自 1.0 弃用、计划 2.0 移除，仍可加载但记录 warn 弃用告警；新代码请用 `register_command_with_prefix`/`set_command_args_with_prefix`。
 - **升级路径（FR-EVO-01）**：`atlas-cli upgrade check|plan|backup|rollback` 提供升级前自检（配置 schema/插件兼容性/协议版本）、可脚本化流程与失败回滚；不自动升级进程；发布新版本插件前可先用 `upgrade check` 与 `migrate scan` 验证兼容性。
 - **审计日志（FR-SEC-01）**：节点在 `logs/audit.log` 记录控制台命令与模块下发远程动作（JSONL + SHA-256 哈希链；`atlas-cli audit verify|export|tail`）；插件权限违规/失败当前记入失败记录与指标，尚未写入审计。
 - **指标导出（FR-OPS-06）**：`run` 可选启用 Prometheus `GET /metrics`（`metrics_enabled`/`metrics_bind`/`metrics_token`），包含插件回调耗时、trap/重建/失败计数；与日志上报独立；默认关闭。
@@ -1156,6 +1158,7 @@ atlas-cli plugin validate D:\mc-atlas\plugins\hello_demo.atlas --trust https://e
 | `crates/atlas-plugin/tests/p17_features.rs` | P17 集成测试（3 个）：manifest 配额生效/往返、句柄与 fuel 超限记录、超上限与非法声明拒绝 |
 | `crates/atlas-plugin/tests/fixtures/{p17_limits,p17_loop}.wat` | P17 夹具：命令插件、死循环事件插件 |
 | `crates/atlas-plugin/tests/p19_features.rs` | P19 集成测试（1 个）：单插件数据目录配额（文件/KV 写入与删除释放） |
+| `crates/atlas-plugin/tests/p28_features.rs` | P28 集成测试（2 个）：API 版本常量/manifest 往返/宿主兼容拒绝与接受；旧 ABI 弃用告警仍可加载 |
 | `crates/atlas-cli/src/migrate.rs` + CLI e2e `migrate_scan_report_strict_and_output_file` | P20 迁移预检测试：WASM 导入表解析、Python API 识别与报告聚合；CLI 报告/`--strict`/`--output` |
 | `examples/plugin-template/` | Rust SDK 最小插件模板（wasm32 构建；事件/命令/配置示例） |
 | `crates/atlas-plugin/tests/fixtures/{p13_lib,p13_lib_v2,p13_client}.wat` | P13 库插件夹具（仅 RPC 的库、v2、调用方） |
