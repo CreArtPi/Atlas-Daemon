@@ -176,6 +176,11 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `remote_limits.rate_per_second` | `20` | 每来源每秒令牌数（令牌桶；0=关闭速率限制） |
 | `remote_limits.burst` | `40` | 每来源令牌桶容量（突发上限；0=关闭速率限制） |
 | `remote_limits.max_concurrent` | `32` | 每来源并发上限：当前动作 + 队列中待执行动作数（0=关闭并发限制） |
+| `autonomy.enabled` | `true` | 模块长期不可达时的自治模式（FR-XS-23）：心跳阈值感知 + 不可达超阈值进入自治；`false` 关闭本机制 |
+| `autonomy.offline_downgrade_seconds` | `300` | 模块不可达累计达到该秒数后进入自治模式（0=不进入；≤86400） |
+| `autonomy.heartbeat_interval_seconds` | `10` | 心跳间隔（秒；同时传给链路心跳状态机） |
+| `autonomy.heartbeat_degraded_seconds` | `30` | 未收到心跳判降级阈值（秒；保证 ≥ interval） |
+| `autonomy.heartbeat_offline_seconds` | `90` | 未收到心跳判离线阈值（秒；保证 ≥ degraded） |
 | `schema_version` | `1` | 配置 schema 版本（顶层键；`config.yml` 与 `.atlas/node.yml`；缺失=0 旧配置；加载时自动迁移并备份；高于当前版本拒绝） |
 | `node_logs.max_file_mb` | `16` | 单活动文件上限；超过即同日轮转（`MCDR-<日期>[-N].log`） |
 
@@ -612,6 +617,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
   - 注意：内置 `mcdr.*` 总线事件**不会**作为外发事件上报（M0 数据项限制；跨服/玩家事件由模块从日志条目提取，见下）。
 - **节点状态变更（`node.status@v1`，P0，原型）**：链路线程在状态变化时上报（`[link] node status -> online|degraded|offline`，stderr）；`source.component=node`；`idempotency_key=node.status:<event_id>`；载荷：`state`、`summary`、`node_pid`、`server_running`、`server_pid`（运行中时）、`players_online`（来自 `vanilla` 日志 joined/left）、`plugins_loaded`、`plugins_installed`、`version`。首次观察到 `online` 才上报（启动时尚未连上的初始离线不报）；`online` 后失联/降级分别上报 `offline`/`degraded`；重连后再次 `online`。状态字段的周期刷新由 10 s 心跳帧携带的状态载荷承担（见上）；`offline` 通知在断线时入 outbox，重连后按序补发（可能先看到 `offline` 再看到 `online`）。
 - **节点资源快照（`node.resources@v1`，P2，FR-CAP-04）**：仅在自监控超阈值时上报；`severity=info`、`droppability="P2"`、`source.component=node`、`idempotency_key=node.resources:<event_id>`；载荷：`summary`、`sampled_at`（Unix 秒）、`exceeded`（超阈值的资源字段名数组）、`node_pid`、`memory_rss_bytes`、`handle_count`、`disk_used_bytes`（平台不可采集时省略）、`log_report_queue_depth`、`link_outbox_depth`；字段沿用 FR-MGR-02 资源占用字段，不另立字段集；未建立会话时入 outbox 可续传（P2 可丢弃）。
+- **自治模式（FR-XS-23 节点侧）**：模块不可达（非 `online`）累计达到 `autonomy.offline_downgrade_seconds`（默认 300s；0=不进入）后进入自治模式：输出 `[MCDR] 模块不可达已 X 秒（阈值 Y 秒），进入自治模式：...`（控制台 + `logs/MCDR.log`）并置指标 `atlas_autonomy_mode=1` 与 `atlas_autonomy_offline_seconds`；模块恢复 `online` 后退出自治并归 0。心跳阈值由 `autonomy.heartbeat_*` 配置并传给链路心跳状态机；状态变化输出 `[autonomy] 心跳降级/离线：...`。**权限变更延后应用**：`perm.apply@v1` 写入失败时进入待应用队列（只保留最新快照，旧待应用被覆盖并计数），约每 500ms 重试补写；补写成功输出 `[MCDR] 权限延后写入成功（version=...；按最新状态覆盖，撤销优先）` 并回报 `perm.written@v1`；整表覆盖保证最新快照中不存在的玩家被撤销，旧待应用不会回滚。远程指令积压/丢弃由 `remote_limits`（P33）承担；跨服消息缓冲/溢出沿用 outbox（P0/P1/P2）与日志队列，节点不另设第二套缓冲。
 - **滥用防护（FR-XS-25）**：模块下行的全部远程动作在受理前经 `remote_limits` 判定（来源维度当前统一为 `module`）：先并发上限（当前动作 + 队列中待执行动作 > `max_concurrent` → `NP.limit.concurrency_exceeded`），再令牌桶速率限制（每来源 `burst` 容量、`rate_per_second` 补充；不足 1 令牌 → `NP.limit.rate_limited`）。超限**不执行**：审计 `result="denied"`、控制台/节点日志 `[MCDR] 远程指令被拒绝：<action>（速率超限|并发超限；source=module；error_code=NP.limit.*）`、回 `node.result@v1` 失败（`source.component=limit`、`related_event_id`=下行事件 ID、`error_code` 为上述之一）；未超限照常记 `accepted` 并执行。
 - **模块下发的受控动作（原型）**：
   - `console.command@v1`（载荷 `{"command": "<服务端控制台命令>"}`；空/含换行/超 1024 字节被忽略并写 stderr 警告）→ 原样写入运行中服务端 stdin（不经过 `!!atlas` 解析、不产生 `mcdr.user_info`），打印 `[MCDR] 模块下发控制台命令：...`；
@@ -713,7 +719,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 376 个）
+# 工作区测试（当前 382 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1125,3 +1131,53 @@ cargo test -p atlas-cli --test cli
   4. 通过：消耗令牌、正常记 `accepted` 并执行；既有的参数校验/未知动作等失败路径不变。
 - 边界与限制：节点当前未实现模块侧文件接口（`file.read@1`/`file.write@1`/`file.upload@1` 属 M1），故仅远程下行动作接入；插件 `atlas.file_*` 继续受 `files.*` 权限、`file_allowed_roots` 与 `plugin_data_quota_mb` 约束；限流状态在内存（重启清零）；不持久化；被拒绝的 query/player/perm/bridge 统一以 `node.result@v1` 失败回报（不再发 `query.answer@v1`/`perm.*`）。
 - 测试：`remote_limits.rs` 单元（3：配置默认/覆盖/零值、令牌桶突发/补充/来源隔离、并发上限与关闭项）；CLI e2e `run_remote_rate_limit_rejects_and_audits`（burst=2 → 2 受理 + 2 `NP.limit.rate_limited`；审计 accepted×2/denied×2）、`run_remote_concurrency_limit_rejects_and_audits`（max_concurrent=2 → 2 受理 + 2 `NP.limit.concurrency_exceeded`；审计 accepted×2/denied×2）。
+
+### 11.36 P34 批次新增：模块长期不可达时的自治模式（FR-XS-23 节点侧）
+
+- 配置（`config.yml` 的 `autonomy.*`；`init` 默认模板含默认值）：
+  - `enabled`（默认 `true`；`false` 关闭心跳感知/自治进入）；
+  - `offline_downgrade_seconds`（默认 `300`；不可达累计达到该秒数后进入自治模式；`0`=不进入；上限 86400）；
+  - `heartbeat_interval_seconds`（默认 `10`）、`heartbeat_degraded_seconds`（默认 `30`）、`heartbeat_offline_seconds`（默认 `90`）：传给链路 `HeartbeatConfig`（判降级/判离线阈值）；配置夹取保证 `interval ≤ degraded ≤ offline`。
+- 心跳阈值感知：链路状态 `online`/`degraded`/`offline` 由心跳状态机判定；状态变化时节点输出并写 `logs/MCDR.log`：
+  - `[autonomy] 心跳降级：模块不可达已 X 秒（判降级阈值 Y 秒）`
+  - `[autonomy] 心跳离线：模块不可达已 X 秒（判离线阈值 Z 秒）`
+- 离线时长超阈值后的降级动作：不可达（非 `online`）从首次观察到 `degraded`/`offline` 起累计；达到 `offline_downgrade_seconds` 后进入**自治模式**：
+  - 控制台与 `logs/MCDR.log`：`[MCDR] 模块不可达已 X 秒（阈值 Y 秒），进入自治模式：本地事件/插件/服务端继续运行；远程指令不可用；跨服外发与日志按 outbox/日志队列策略缓冲；权限变更待恢复后按最新状态覆盖`；
+  - 指标：`atlas_autonomy_mode 1`、`atlas_autonomy_offline_seconds <累计秒>`；
+  - 恢复 `online`：输出 `[MCDR] 模块恢复连接，退出自治模式（累计不可达 X 秒）`，指标归 0；
+  - 自治期间本地事件总线、插件、服务端、命令、`!!atlas` 控制照常；模块不可达时的阻塞型 gate 仍按本地默认策略（放行）处理（既有行为）。
+- 远程指令积压上限与丢弃策略：由 P33 `remote_limits` 承担（`max_concurrent`=当前动作 + 队列待执行；超限拒绝并写审计 `denied`；模块离线时无下行指令、不额外缓存）。
+- 跨服消息缓冲上限与溢出策略：由既有链路 outbox（P0 不丢、P2→P1 丢最旧、容量上限、断点续传）与日志上报队列（`log_report.max_queue` 满丢最旧）承担；入站 `event.bridge@v1` 在线时立即派发、离线时无入站，不另设自治缓冲。
+- 权限变更延后应用（`PendingPermissions`）：
+  - `perm.apply@v1` 到达时先入待应用队列（**只保留最新快照**；旧待应用被覆盖并计入 `superseded`，输出 `[MCDR] 权限待应用已更新为最新版本（version=...；旧待应用被覆盖，撤销优先）`），随后立即尝试写入；
+  - 写入失败（如 `permission.yml` 暂不可解析/不可写）：保留待应用，按约 500ms 间隔重试补写；成功时输出 `[MCDR] 权限延后写入成功（version=...；按最新状态覆盖，撤销优先）` 并回报 `perm.written@v1`（`related_event_id` 为原下行事件 ID）；
+  - **撤销优先/最新覆盖**：写入为五个等级列表整表覆盖，最新快照中不存在的玩家即被撤销；旧待应用已被新快照替换，不会回滚授权；
+  - 加载生效仍沿用既有机制（`!!atlas reload permission` 或重启加载）；待应用队列在内存中（重启后由模块重发最新快照；模块侧离线期间的排队/最终一致性不在本仓库）。
+- 指标清单新增：`atlas_autonomy_mode`（0/1）、`atlas_autonomy_offline_seconds`。
+- 边界：`--link` 未启用时不产生自治事件；模块侧在节点离线期间的权限变更排队与跨服消息重发由模块负责；节点侧不新增第二套远程指令/跨服消息缓冲。
+- 测试：`autonomy.rs` 单元（4：配置/心跳映射与夹取、心跳感知与进入/恢复退出/降级转离线、禁用与 0 阈值、权限待应用最新覆盖与撤销补写）；CLI e2e `run_autonomy_mode_enters_after_unreachable_threshold`（不可达 1 秒 → 心跳离线 + 进入自治日志）、`run_perm_apply_latest_snapshot_wins_and_revokes`（连续 v1/v2 → 最终 v2；Alice/Bob 被撤销、Carol 保留；两次 written 回报）；`metrics.rs` 渲染测试补充自治指标。
+
+### 11.36 P34 批次新增：模块长期不可达时的自治模式（FR-XS-23 节点侧）
+
+- 配置（`config.yml` 的 `autonomy.*`；`init` 默认模板含默认值）：
+  - `enabled`（默认 `true`；`false` 关闭心跳感知/自治进入）；
+  - `offline_downgrade_seconds`（默认 `300`；不可达累计达到该秒数后进入自治模式；`0`=不进入；上限 86400）；
+  - `heartbeat_interval_seconds`（默认 `10`）、`heartbeat_degraded_seconds`（默认 `30`）、`heartbeat_offline_seconds`（默认 `90`）：传给链路 `HeartbeatConfig`（判降级/判离线阈值）；配置夹取保证 `interval ≤ degraded ≤ offline`。
+- 心跳阈值感知：链路状态 `online`/`degraded`/`offline` 由心跳状态机判定；状态变化时节点输出并写 `logs/MCDR.log`：
+  - `[autonomy] 心跳降级：模块不可达已 X 秒（判降级阈值 Y 秒）`
+  - `[autonomy] 心跳离线：模块不可达已 X 秒（判离线阈值 Z 秒）`
+- 离线时长超阈值后的降级动作：不可达（非 `online`）从首次观察到 `degraded`/`offline` 起累计；达到 `offline_downgrade_seconds` 后进入**自治模式**：
+  - 控制台与 `logs/MCDR.log`：`[MCDR] 模块不可达已 X 秒（阈值 Y 秒），进入自治模式：本地事件/插件/服务端继续运行；远程指令不可用；跨服外发与日志按 outbox/日志队列策略缓冲；权限变更待恢复后按最新状态覆盖`；
+  - 指标：`atlas_autonomy_mode 1`、`atlas_autonomy_offline_seconds <累计秒>`；
+  - 恢复 `online`：输出 `[MCDR] 模块恢复连接，退出自治模式（累计不可达 X 秒）`，指标归 0；
+  - 自治期间本地事件总线、插件、服务端、命令、`!!atlas` 控制照常；模块不可达时的阻塞型 gate 仍按本地默认策略（放行）处理（既有行为）。
+- 远程指令积压上限与丢弃策略：由 P33 `remote_limits` 承担（`max_concurrent`=当前动作 + 队列待执行；超限拒绝并写审计 `denied`；模块离线时无下行指令、不额外缓存）。
+- 跨服消息缓冲上限与溢出策略：由既有链路 outbox（P0 不丢、P2→P1 丢最旧、容量上限、断点续传）与日志上报队列（`log_report.max_queue` 满丢最旧）承担；入站 `event.bridge@v1` 在线时立即派发、离线时无入站，不另设自治缓冲。
+- 权限变更延后应用（`PendingPermissions`）：
+  - `perm.apply@v1` 到达时先入待应用队列（**只保留最新快照**；旧待应用被覆盖并计入 `superseded`，输出 `[MCDR] 权限待应用已更新为最新版本（version=...；旧待应用被覆盖，撤销优先）`），随后立即尝试写入；
+  - 写入失败（如 `permission.yml` 暂不可解析/不可写）：保留待应用，按约 500ms 间隔重试补写；成功时输出 `[MCDR] 权限延后写入成功（version=...；按最新状态覆盖，撤销优先）` 并回报 `perm.written@v1`（`related_event_id` 为原下行事件 ID）；
+  - **撤销优先/最新覆盖**：写入为五个等级列表整表覆盖，最新快照中不存在的玩家即被撤销；旧待应用已被新快照替换，不会回滚授权；
+  - 加载生效仍沿用既有机制（`!!atlas reload permission` 或重启加载）；待应用队列在内存中（重启后由模块重发最新快照；模块侧离线期间的排队/最终一致性不在本仓库）。
+- 指标清单新增：`atlas_autonomy_mode`（0/1）、`atlas_autonomy_offline_seconds`。
+- 边界：`--link` 未启用时不产生自治事件；模块侧在节点离线期间的权限变更排队与跨服消息重发由模块负责；节点侧不新增第二套远程指令/跨服消息缓冲。
+- 测试：`autonomy.rs` 单元（4：配置/心跳映射与夹取、心跳感知与进入/恢复退出/降级转离线、禁用与 0 阈值、权限待应用最新覆盖与撤销补写）；CLI e2e `run_autonomy_mode_enters_after_unreachable_threshold`（不可达 1 秒 → 心跳离线 + 进入自治日志）、`run_perm_apply_latest_snapshot_wins_and_revokes`（连续 v1/v2 → 最终 v2；Alice/Bob 被撤销、Carol 保留；两次 written 回报）；`metrics.rs` 渲染测试补充自治指标。

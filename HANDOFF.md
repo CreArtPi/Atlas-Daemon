@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P33 批次 + 开发者模式边界 + 节点自监控 + 远程限流 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P34 批次 + 开发者模式边界 + 节点自监控 + 远程限流 + 自治模式 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **376 通过 / 0 失败**（core 90、link 67、plugin 104、plugin-sdk 2、cli 113 = 47 单元 + 66 集成）。
+- 测试：`cargo test --workspace` → **382 通过 / 0 失败**（core 90、link 67、plugin 104、plugin-sdk 2、cli 119 = 51 单元 + 68 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P34 自治模式（FR-XS-23 节点侧）**：`config.yml` `autonomy.*`（enabled 默认 true；offline_downgrade_seconds 300；heartbeat interval/degraded/offline 10/30/90 → `LinkOptions.heartbeat`）；不可达（非 online）累计超阈值 → `[MCDR] …进入自治模式` + 指标 `atlas_autonomy_mode`/`atlas_autonomy_offline_seconds`；恢复 online 退出；`[autonomy] 心跳降级/离线` 日志；`PendingPermissions` 仅保留最新 `perm.apply@v1`，写入失败约 500ms 重试补写，成功回报 `perm.written@v1`，整表覆盖→撤销优先；远程积压用 `remote_limits`、跨服/日志缓冲用 outbox/日志队列；测试 `autonomy` 单元（4）、CLI e2e `run_autonomy_mode_enters_after_unreachable_threshold` / `run_perm_apply_latest_snapshot_wins_and_revokes`；`metrics` 渲染测试补充指标。
 - **P33 远程指令滥用防护（FR-XS-25）**：`config.yml` `remote_limits.*`（enabled 默认 true；rate 20/s、burst 40、max_concurrent 32；0=关闭对应限制）；按来源（当前 `module`）令牌桶限速 + 并发上限（当前动作 + 队列待执行）；超限不执行：审计 `denied`、`[MCDR] 远程指令被拒绝：...`、`node.result@v1` 失败（`NP.limit.rate_limited`/`NP.limit.concurrency_exceeded`，`source.component=limit`）；`link.rs` 增加 `pending_actions` 计数；`remote_limits.rs`；测试 `remote_limits` 单元（3）、CLI e2e `run_remote_rate_limit_rejects_and_audits` / `run_remote_concurrency_limit_rejects_and_audits`。
 - **P32 节点自监控（FR-CAP-04）**：`config.yml` `self_monitor.*`（默认启用；interval 10s、memory 512MB、handles 4096、disk 2048MB、queue 800；0=关闭）；采样 `memory_rss_bytes`/`handle_count`/`disk_used_bytes`/`log_report_queue_depth`/`link_outbox_depth`（沿用 FR-MGR-02 资源字段）；超阈值写控制台 + `logs/MCDR.log`（`[self-monitor] 资源超阈值：...`）并上报 `node.resources@v1`（P2，可丢弃；`idempotency_key=node.resources:<event_id>`；字段+`exceeded`+`summary`+`sampled_at`+`node_pid`）；新增 `self_monitor.rs`、link `ResourceReport` 通道/信封；测试 `self_monitor` 单元（3）、`link` 信封单元（1）、CLI e2e `run_self_monitor_logs_and_reports_resources_when_exceeded`；既有链路测试允许列表加 `node.resources@v1`。
 - **P31 开发者模式边界**：明确并测试开发者模式**只控制开发工具/调试口可用性**：不授予 admin/owner、不改变 `--as-player` 判定（`!!atlas` 仍需 admin、不能自提权）；不降低安全（`signature_policy: enforce` 仍拒绝未签名插件；调试口无/错 token 仍 401、缺 token/非回环仍拒绝启动）；实现上权限/签名/鉴权/审计路径不读取 `developer_mode`。新增 e2e `developer_mode_grants_no_privileges_and_keeps_signature_policy` 并扩展 `developer_mode_gates_debug_http_interface`；`developer.rs` 与默认配置注释注明边界。
@@ -67,7 +68,7 @@ docs/    FEATURE_GUIDE.md（全部功能使用指南）、USAGE.md（使用/ABI/
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 376 通过
+cargo test --workspace                      # 当前 382 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -103,13 +104,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 签名：`.atlas` v2 Ed25519，本地 `trust.txt`，策略 `off|warn|enforce`（默认 `warn`）。
 - `PluginHost` 实现 `PluginControl`；命令表键为 trigger；`PluginCommandInfo{prefix,name,trigger,description,level,plugin_id,usage}`；`CommandRegistration`/`CommandArgsUpdate` 含 `prefix`。
 - P0 已补：时钟 `now_ms`、`server.write`、`permission.write`、一次性定时任务、动态补全、事件取消（仅后续插件）/gate 裁决、配置 JSON/删除、失败持久化（≤200 条，无时间戳/查询 API）。
-- 仍缺：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 自治模式；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍缺：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 **其他**
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 376，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 382，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -178,6 +179,12 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P34 自治模式易错点：
+  - `autonomy.heartbeat_*` 同时驱动链路 `HeartbeatConfig`（`LinkOptions.heartbeat`）与自治监视器；配置夹取保证 `interval ≤ degraded ≤ offline`；测试用短阈值（1/2/2 秒）触发。
+  - 不可达计时从首次观察到非 `online`（degraded/offline）开始累计；`offline_downgrade_seconds=0` 不进入自治；`enabled=false` 无事件；无 `--link` 不产生事件；链路 metrics `state` 空串按 `offline` 处理。
+  - 自治进入/退出日志前缀：心跳感知 `[autonomy]`，模式切换 `[MCDR]`；写控制台 + `logs/MCDR.log`；指标 `atlas_autonomy_mode`/`atlas_autonomy_offline_seconds` 在 metrics 块更新（`autonomy_monitor` 需在 metrics 块前 observe）。
+  - 权限待应用：`PendingPermissions` 只保留最新（覆盖计数 `superseded`）；`apply_permission_push` 改 `pub(crate)` 供 autonomy 模块调用；补写成功后回报 `PermReport::Written`（`related_event_id`=原下行事件 ID）；权限文件头部版本为 `# atlas-version: v2`（不是 YAML `version:`）；加载生效仍靠 reload/重启。
+  - 远程指令积压/丢弃与跨服缓冲不另立实现：分别由 `remote_limits`、outbox（P0/P1/P2）/日志队列承担；模块侧离线排队不在本仓库。
 - P33 远程限流易错点：
   - 判定顺序：先并发（`current + queued > max_concurrent`；`queued = LinkHandle::pending_actions()`，取出动作时递减）再速率（令牌桶；每来源独立桶，按毫秒差补令牌、cap=burst）；拒绝时不消耗令牌、不执行动作。
   - 超限必须同时：审计 `result="denied"`（不记 accepted）、控制台/节点日志、`node.result@v1` 失败（`related_event_id`=下行事件 ID，`error_code=NP.limit.*`，`component=limit`）；`query/player/perm/bridge` 被拒时统一回 `node.result@v1`（不再发 `query.answer@v1`/`perm.*`）。
@@ -336,18 +343,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（376）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（382）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 376 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 382 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
 ## 10. 最近一次大改（P28/P27/P26/P25/P24/P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+
+**P34 自治模式（FR-XS-23 节点侧，本轮）**：`autonomy.*` 心跳阈值 + 不可达超阈值进入自治（日志+指标）与恢复退出；`perm.apply@v1` 待应用最新覆盖/撤销优先/恢复补写；测试 +6（cli 119 = 51 单元 + 68 集成；合计 382）；文档更新 README/USAGE §3.1/§11.36/FEATURE_GUIDE §10.8/PLUGIN_DEV/HANDOFF。
 
 **P33 远程指令滥用防护（FR-XS-25，本轮）**：`remote_limits.*`（按来源速率令牌桶 + 并发上限）；超限拒绝执行 + 审计 `denied` + `node.result@v1`（`NP.limit.*`）+ 日志；测试 +5（cli 113 = 47 单元 + 66 集成；合计 376）；文档更新 README/USAGE §3.1/§6/§11.35/FEATURE_GUIDE §3.1/§9/§15/PLUGIN_DEV/HANDOFF。
 
@@ -516,7 +525,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `EventPayload::Cbor(Vec<u8>)`；新增 `cbor_from_json`/`cbor_to_json`/`emit_event_cbor`（无新增权限；`emit_event_cbor` 复用 `event.listen`）。
 - CBOR 子集编解码迁至 `atlas-core::cbor`；`atlas-link::cbor` re-export 兼容。
 - 测试：317 总计含 P15 增量；新增 `p15_features.rs`（2）、CLI e2e `run_cbor_custom_event_payload`、夹具 `p15_cbor`/`p15_reader`。
-- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 自治模式；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 ---
 
@@ -525,7 +534,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 新增依赖：`sysinfo = 0.31.4`（`default-features = false, features = ["system"]`，离线缓存可用）。
 - 新增导入 `sysinfo` + 权限 `system.read`（`KNOWN_PERMISSIONS` 18 项）；JSON：host/cpu/memory/uptime_seconds/load_average/processes/node；约 100ms 阻塞采样。
 - 测试：当前 317（core 86、link 67、plugin 94、sdk 2、cli 68）；新增 `p16_features.rs`（2）、CLI e2e `run_sysinfo_host_api`、夹具 `p16_sysinfo.wat`。
-- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 自治模式；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
+- 仍未做（按需求文档）：剩余（按需求文档）：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；`preference` 子命令与 Python 兼容；按需求文档（FR-EVT-07/架构 §7.1）不实现玩家处置；大 payload 现经句柄传递（满足 FR-PLG-09/AC-PLG-11，未用共享内存）。
 
 ---
 
@@ -679,3 +688,13 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 测试：当前 376（core 90、link 67、plugin 104、sdk 2、cli 113 = 47 单元 + 66 集成）；新增 `remote_limits` 单元（3）、CLI e2e `run_remote_rate_limit_rejects_and_audits`、`run_remote_concurrency_limit_rejects_and_audits`。
 - 范围：模块文件接口（file.read/write/upload@1）属 M1 未实现；插件 `atlas.file_*` 走沙箱权限/配额；限流状态在内存、重启清零。
 - 文档：README、USAGE §3.1/§6/§11.35、FEATURE_GUIDE、PLUGIN_DEV、HANDOFF。
+
+---
+
+## 附：P34 批次变更（2026-12-20 追加）
+
+- FR-XS-23（节点侧）：`config.yml` `autonomy.*`（enabled 默认 true；offline_downgrade_seconds 300；heartbeat interval/degraded/offline 10/30/90 → `LinkOptions.heartbeat`）；不可达累计超阈值进入自治（`[MCDR] …进入自治模式`、`atlas_autonomy_mode=1`、`atlas_autonomy_offline_seconds`），恢复 online 退出；`[autonomy] 心跳降级/离线` 日志。
+- 权限待应用：`PendingPermissions` 仅保留最新 `perm.apply@v1`（覆盖计数），写入失败约 500ms 重试补写；成功回报 `perm.written@v1`；整表覆盖 → 撤销优先；加载生效仍靠 reload/重启。
+- 范围映射：远程指令积压/丢弃 → `remote_limits`（P33）；跨服消息缓冲/溢出 → outbox（P0/P1/P2）与日志队列；节点不另设第二套缓冲；模块侧离线排队/最终一致性不在本仓库。
+- 测试：当前 382（core 90、link 67、plugin 104、sdk 2、cli 119 = 51 单元 + 68 集成）；新增 `autonomy` 单元（4）、CLI e2e `run_autonomy_mode_enters_after_unreachable_threshold` / `run_perm_apply_latest_snapshot_wins_and_revokes`；`metrics` 渲染测试补充自治指标。
+- 文档：README、USAGE §3.1/§6/§11.36、FEATURE_GUIDE §3.1/§9/§10.8/§15、PLUGIN_DEV、HANDOFF。

@@ -7121,3 +7121,176 @@ fn run_remote_concurrency_limit_rejects_and_audits() {
     assert_eq!(accepted, 2, "审计应记录 2 条 accepted");
     assert_eq!(denied, 2, "审计应记录 2 条 denied");
 }
+
+#[test]
+fn run_autonomy_mode_enters_after_unreachable_threshold() {
+    // 保留一个未监听端口，模拟模块不可达。
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let dir = temp_dir("autonomy-unreachable");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nautonomy:\n  enabled: true\n  offline_downgrade_seconds: 1\n  heartbeat_interval_seconds: 1\n  heartbeat_degraded_seconds: 2\n  heartbeat_offline_seconds: 2\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &format!("127.0.0.1:{port}"),
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // 不可达阈值 1 秒：等待心跳离线感知 + 进入自治模式。
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("[autonomy] 心跳离线：模块不可达已"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("进入自治模式：本地事件/插件/服务端继续运行"),
+        "stdout={stdout}"
+    );
+    let node_log = fs::read_to_string(dir.join("logs").join("MCDR.log")).unwrap();
+    assert!(node_log.contains("进入自治模式"), "node_log={node_log}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_perm_apply_latest_snapshot_wins_and_revokes() {
+    let mock = spawn_cli_mock(true);
+    mock.state.lock().unwrap().inject_events = vec![
+        (
+            "perm.apply@v1".to_owned(),
+            Cbor::map([
+                ("version", Cbor::text("v1")),
+                ("owner", Cbor::Array(Vec::new())),
+                ("admin", Cbor::Array(vec![Cbor::text("Alice")])),
+                ("helper", Cbor::Array(Vec::new())),
+                ("user", Cbor::Array(vec![Cbor::text("Bob")])),
+                ("guest", Cbor::Array(Vec::new())),
+            ]),
+        ),
+        (
+            "perm.apply@v1".to_owned(),
+            Cbor::map([
+                ("version", Cbor::text("v2")),
+                ("owner", Cbor::Array(Vec::new())),
+                ("admin", Cbor::Array(Vec::new())),
+                ("helper", Cbor::Array(Vec::new())),
+                ("user", Cbor::Array(vec![Cbor::text("Carol")])),
+                ("guest", Cbor::Array(Vec::new())),
+            ]),
+        ),
+    ];
+    let state = Arc::clone(&mock.state);
+    let dir = temp_dir("perm-latest-wins");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    thread::sleep(Duration::from_millis(2800));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+
+    // 最新快照整体覆盖：v2 生效；旧 v1 的 Alice/Bob 被撤销（撤销优先）。
+    let permission = fs::read_to_string(dir.join("permission.yml")).unwrap();
+    assert!(permission.contains("# atlas-version: v2"), "{permission}");
+    assert!(permission.contains("Carol"), "{permission}");
+    assert!(
+        !permission.contains("Alice"),
+        "旧快照授权不得回滚：{permission}"
+    );
+    assert!(!permission.contains("Bob"), "撤销优先：{permission}");
+    assert!(permission.contains("default_level: user"), "{permission}");
+    // 两条下发均写入并回报：perm.written@v1 含 v1/v2。
+    let s = state.lock().unwrap();
+    let written: Vec<&str> = s
+        .envelopes
+        .iter()
+        .filter(|envelope| envelope.event_type == "perm.written@v1")
+        .filter_map(|envelope| envelope.payload.get("version").and_then(Cbor::as_text))
+        .collect();
+    assert!(written.contains(&"v1"), "written={written:?}");
+    assert!(written.contains(&"v2"), "written={written:?}");
+    drop(s);
+    // 审计：两条 remote.perm.apply 均受理。
+    let audit = fs::read_to_string(dir.join("logs").join("audit.log")).unwrap_or_default();
+    let accepted = audit
+        .lines()
+        .filter(|line| {
+            line.contains("\"action\":\"remote.perm.apply\"")
+                && line.contains("\"result\":\"accepted\"")
+        })
+        .count();
+    assert_eq!(accepted, 2, "audit={audit}");
+    let _ = fs::remove_dir_all(&dir);
+}

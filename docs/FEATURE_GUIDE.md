@@ -1,6 +1,6 @@
 # Atlas 功能使用指南（当前全部可用功能）
 
-> 适用范围：本仓库当前 `main`（2026-12-20，P0–P33 批次，`cargo test --workspace` **376 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P34 批次，`cargo test --workspace` **382 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
 > 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
 > 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
 
@@ -30,7 +30,7 @@
 
 ```powershell
 cargo build --workspace --offline
-cargo test --workspace --offline     # 当前 376 通过
+cargo test --workspace --offline     # 当前 382 通过
 python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 ```
 
@@ -238,6 +238,11 @@ atlas-cli upgrade backup --dir D:\mc-atlas --output D:\backups\before-upgrade --
 | `remote_limits.rate_per_second` | `20` | 每来源每秒令牌数（0=关闭速率限制） |
 | `remote_limits.burst` | `40` | 每来源令牌桶容量（0=关闭速率限制） |
 | `remote_limits.max_concurrent` | `32` | 每来源并发上限（当前动作 + 排队待执行；0=关闭） |
+| `autonomy.enabled` | `true` | 模块长期不可达时的自治模式（FR-XS-23）：心跳感知 + 超阈值进入自治；`false` 关闭 |
+| `autonomy.offline_downgrade_seconds` | `300` | 不可达累计达该秒数后进入自治（0=不进入） |
+| `autonomy.heartbeat_interval_seconds` | `10` | 心跳间隔（秒；传给链路心跳状态机） |
+| `autonomy.heartbeat_degraded_seconds` | `30` | 判降级阈值（秒；≥ interval） |
+| `autonomy.heartbeat_offline_seconds` | `90` | 判离线阈值（秒；≥ degraded） |
 
 ### 4.2 `.atlas/node.yml`
 
@@ -495,7 +500,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - 节点身份：Ed25519 私钥 `.atlas/keys/node.key`（首次自动生成；请备份；损坏报错不重生）；公钥随 Register 上报。
 - 握手：Register → Hello → Challenge → Signed → SessionOk；重连指数退避 + 抖动（上限 60 s）；会话有效时 SessionResume，被拒则重新完整握手。
 - 协议版本：节点协议 `1.0`（`atlas-link::handshake::SUPPORTED_VERSIONS`）、帧版本 `v1`；能力协商取交集。
-- 外发：事件信封（`event_id` ULID、`idempotency_key`、`seq`、`droppability` 等）；outbox 持久化（`.atlas/state/outbox.cbor`），断线续传；P0 不丢、P2→P1 溢出策略。外发数据项：`node.status@v1`、`node.error@v1`、`node.result@v1`、`node.resources@v1`（P2 资源快照，FR-CAP-04）、`query.answer@v1`、`perm.*`、`log.entry@v1`、`gate.decided@v1`。**滥用防护（FR-XS-25）**：远程下行动作按来源（当前 `module`）经令牌桶速率（`remote_limits.rate_per_second`/`burst`）与并发上限（`max_concurrent` = 当前动作 + 队列待执行）判定；超限不执行，回 `node.result@v1` 失败（`NP.limit.rate_limited`/`NP.limit.concurrency_exceeded`，`source.component=limit`），记审计 `denied` 并输出 `[MCDR] 远程指令被拒绝：...`；模块文件接口属 M1 未实现。
+- 外发：事件信封（`event_id` ULID、`idempotency_key`、`seq`、`droppability` 等）；outbox 持久化（`.atlas/state/outbox.cbor`），断线续传；P0 不丢、P2→P1 溢出策略。外发数据项：`node.status@v1`、`node.error@v1`、`node.result@v1`、`node.resources@v1`（P2 资源快照，FR-CAP-04）、`query.answer@v1`、`perm.*`、`log.entry@v1`、`gate.decided@v1`。**自治模式（FR-XS-23）**：模块不可达超阈值进入自治并记日志/指标；`autonomy.heartbeat_*` 配置链路心跳阈值；`perm.apply@v1` 写入失败延后补写、最新快照覆盖、撤销优先；远程积压用 `remote_limits`，跨服/日志缓冲用 outbox/日志队列。**滥用防护（FR-XS-25）**：远程下行动作按来源（当前 `module`）经令牌桶速率（`remote_limits.rate_per_second`/`burst`）与并发上限（`max_concurrent` = 当前动作 + 队列待执行）判定；超限不执行，回 `node.result@v1` 失败（`NP.limit.rate_limited`/`NP.limit.concurrency_exceeded`，`source.component=limit`），记审计 `denied` 并输出 `[MCDR] 远程指令被拒绝：...`；模块文件接口属 M1 未实现。
 - 阻塞型事件裁决：`mcdr.server_start_pre`、`mcdr.server_stop`、`mcdr.mcdr_stop` 经 `LinkGate` 同步裁决；模块不可达/超时（默认 5000 ms）按本地默认策略放行；结果输出 `[gate] <event> -> allow|deny (source=module|local_default)`。
 - 模块下行动作：
 
@@ -600,6 +605,14 @@ health_bind: 127.0.0.1:18767
 - 超阈值（严格大于；等于不告警；平台不可采集的字段跳过）：控制台 + `logs/MCDR.log` 输出 `[self-monitor] 资源超阈值：...`；`--link` 时上报 `node.resources@v1`（P2 可丢弃；载荷含资源字段 + `exceeded` + `summary` + `sampled_at` + `node_pid`；未建会话入 outbox）。
 - 排查：`grep "self-monitor" logs/MCDR.log`；指标可配合 `/metrics` 的 `atlas_queue_depth`、`atlas_node_pid`、`atlas_server_running` 等；自监控不写审计、不新增能力标识。
 
+### 10.8 自治模式（FR-XS-23 节点侧）
+
+- 配置 `autonomy.*`：`enabled`（true）、`offline_downgrade_seconds`（300；0=不进入）、心跳阈值 `heartbeat_interval_seconds` 10 / `heartbeat_degraded_seconds` 30 / `heartbeat_offline_seconds` 90（传给链路心跳状态机，保证 interval ≤ degraded ≤ offline）。
+- 心跳感知日志：`[autonomy] 心跳降级/离线：模块不可达已 X 秒（判…阈值 Y 秒）`。
+- 进入/退出自治：模块非 `online` 累计达阈值 → `[MCDR] 模块不可达已 X 秒（阈值 Y 秒），进入自治模式：…` + 指标 `atlas_autonomy_mode 1`、`atlas_autonomy_offline_seconds`；恢复 online → `[MCDR] 模块恢复连接，退出自治模式（累计不可达 X 秒）`。本地事件/插件/服务端/命令照常；远程指令不可用（无连接）；远程积压/丢弃由 P33 `remote_limits` 承担；跨服外发用 outbox（P0/P1/P2）与日志队列缓冲。
+- 权限变更延后应用：`perm.apply@v1` 写入失败进入待应用（仅最新快照），约 500ms 重试补写；成功输出 `[MCDR] 权限延后写入成功（version=…；按最新状态覆盖，撤销优先）` 并回报 `perm.written@v1`；整表覆盖 → 最新快照中不存在的玩家被撤销，旧待应用不回滚；加载生效仍靠 `reload permission`/重启。
+- 指标：`atlas_autonomy_mode`、`atlas_autonomy_offline_seconds`。
+
 ---
 
 ## 11. 运维工具：存储清理、迁移预检、升级与回滚
@@ -691,7 +704,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 按需求文档，以下功能**当前不可用**或仅为原型：
 
-- **未实现的功能项**：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作（`atlas-python-compat` 仍为骨架）；FR-XS-23 自治模式；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；FR-EVO-04 回滚到 MCDR 2.16.x 的完整兼容/清理清单；FR-CAP-04 自监控；`!!atlas preference` 子命令；Python 插件加载。
+- **未实现的功能项**：FR-EVT-06 异步事件监听器；FR-HOST-02/FR-PLG-12 Python 运行时与两类插件互操作（`atlas-python-compat` 仍为骨架）；FR-XS-23 模块侧自治配合（节点侧自治模式已落地 P34；模块侧权限变更排队/跨服消息最终一致性不在本仓库）；FR-XS-25 文件接口限流（远程指令限流已落地 P33；模块文件接口属 M1）；FR-EVO-04 回滚到 MCDR 2.16.x 的完整兼容/清理清单；FR-CAP-04 自监控；`!!atlas preference` 子命令；Python 插件加载。
 - **按需求文档不实现**：玩家处置（FR-EVT-07 / 架构 §7.1；`player.observe@v1` 仅只读观察；远程动作无 kick/ban/tellraw 等处置）。
 - **原型/占位行为**：
   - 远程动作审计 `actor=module`、`principal=atlas:module`（模块用户 ID 未接入）；远程动作审计记 `accepted`，执行结果看 `node.result@v1`/`node.error@v1`；仅控制台/远程动作/`cmd` 已接入审计，插件权限违规/失败尚未写入审计。
@@ -708,7 +721,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 ## 15. 验证与文档索引
 
-- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**376 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 113 = 47 单元 + 66 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**382 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 119 = 51 单元 + 68 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 - 本文与以下文档配合使用：
   - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
   - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。

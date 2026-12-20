@@ -66,6 +66,13 @@ remote_limits:
   rate_per_second: 20
   burst: 40
   max_concurrent: 32
+# 模块长期不可达时的自治模式（FR-XS-23）：心跳阈值 + 不可达超过阈值后进入自治模式（0=不进入）。
+autonomy:
+  enabled: true
+  offline_downgrade_seconds: 300
+  heartbeat_interval_seconds: 10
+  heartbeat_degraded_seconds: 30
+  heartbeat_offline_seconds: 90
 "#;
 
 /// `.atlas/node.yml` 默认内容（节点侧配置；当前含节点本地日志保留 `node_logs:` 段，CAP-02 原型）。

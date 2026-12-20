@@ -90,6 +90,8 @@ pub struct LinkOptions {
     pub log_report: LogReportOptions,
     /// 节点状态快照（主循环每轮刷新；链路线程在状态变更时读取并写入 `node.status@v1` 载荷）。
     pub status_snapshot: Arc<Mutex<NodeStatusSnapshot>>,
+    /// 心跳状态机配置（FR-XS-23：来自 `autonomy.heartbeat_*`；判降级/判离线阈值感知）。
+    pub heartbeat: HeartbeatConfig,
 }
 
 /// 节点状态（上线/离线/降级）。
@@ -739,7 +741,7 @@ fn run_link_thread(
         handshake_timeout_ms: HANDSHAKE_TIMEOUT_MS,
         register_retry_ms: REGISTER_RETRY_MS,
         reconnect: ReconnectConfig::default(),
-        heartbeat: HeartbeatConfig::default(),
+        heartbeat: options.heartbeat,
         gate: GateConfig {
             timeout_ms: options.gate_timeout_ms,
             default_allow: options.default_allow,
@@ -1657,6 +1659,7 @@ mod tests {
             gate_timeout_ms: 5_000,
             log_report,
             status_snapshot: Arc::new(Mutex::new(NodeStatusSnapshot::default())),
+            heartbeat: HeartbeatConfig::default(),
         }
     }
 

@@ -49,6 +49,10 @@ pub struct MetricsState {
     pub log_bytes_per_second: f64,
     pub queue_log_report: usize,
     pub link: LinkMetrics,
+    /// 自治模式（FR-XS-23）：模块不可达超过阈值后为 true。
+    pub autonomy_mode: bool,
+    /// 模块不可达累计秒数（online/无链路为 0）。
+    pub autonomy_offline_seconds: u64,
 }
 
 pub type SharedMetricsState = Arc<Mutex<MetricsState>>;
@@ -475,6 +479,21 @@ pub fn render_prometheus(state: &MetricsState) -> String {
         ),
     );
     metric(
+        "atlas_autonomy_mode",
+        "Whether the node is in autonomy mode after long module unreachability (0/1).",
+        "gauge",
+        format!("atlas_autonomy_mode {}", u8::from(state.autonomy_mode)),
+    );
+    metric(
+        "atlas_autonomy_offline_seconds",
+        "Seconds the module link has been unreachable (0 when online or link disabled).",
+        "gauge",
+        format!(
+            "atlas_autonomy_offline_seconds {}",
+            state.autonomy_offline_seconds
+        ),
+    );
+    metric(
         "atlas_link_connect_attempts_total",
         "Link connection attempts.",
         "counter",
@@ -581,6 +600,8 @@ mod tests {
                 log_filtered: 2,
                 log_errors: 0,
             },
+            autonomy_mode: true,
+            autonomy_offline_seconds: 301,
         }));
         let rendered = render_prometheus(&state.lock().unwrap());
         for needle in [
@@ -597,6 +618,8 @@ mod tests {
             "atlas_link_state{state=\"online\"} 1",
             "atlas_link_reconnect_attempts_total 1",
             "atlas_link_log_dropped_total 1",
+            "atlas_autonomy_mode 1",
+            "atlas_autonomy_offline_seconds 301",
         ] {
             assert!(rendered.contains(needle), "missing {needle}\n{rendered}");
         }

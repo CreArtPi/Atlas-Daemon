@@ -41,6 +41,7 @@
 //! 待实现：`preference` 子命令、配置对象/数组值 host API、模块其他下发动作（server/reload/query 等）。
 
 mod audit;
+mod autonomy;
 mod debug_http;
 mod developer;
 mod health;
@@ -382,6 +383,8 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         }
     }
 
+    // 自治模式配置（FR-XS-23）：心跳阈值同时传给链路线程；不可达阈值供主循环监视。
+    let autonomy_options = autonomy::AutonomyOptions::from_config(&runtime.config);
     // 链路线程（可选）：其 LinkGate 实现 GateDecider，阻塞型事件经模块裁决。
     let mut link_handle: Option<LinkHandle> = None;
     let mut gate: Box<dyn GateDecider> = Box::new(AlwaysAllow);
@@ -414,6 +417,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             gate_timeout_ms: default_gate_timeout_ms(),
             log_report: log_report_options,
             status_snapshot: snapshot,
+            heartbeat: autonomy_options.heartbeat_config(),
         };
         let (link_gate, handle) = spawn_link(options);
         gate = Box::new(link_gate);
@@ -581,6 +585,10 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
     // 远程指令滥用防护（FR-XS-25）：按来源（当前统一 `module`）的速率 + 并发上限；超限拒绝并写审计。
     let mut remote_limiter =
         remote_limits::RemoteLimiter::from_config(&controller.runtime().config);
+    // 自治模式监视（FR-XS-23）与权限待应用队列（最新覆盖、恢复后补写、撤销优先）。
+    let mut autonomy_monitor = autonomy::AutonomyMonitor::new(autonomy_options);
+    let mut pending_permissions = autonomy::PendingPermissions::default();
+    let mut last_perm_retry: Option<std::time::Instant> = None;
     let mut log_window: std::collections::VecDeque<(u64, u64, u64)> =
         std::collections::VecDeque::new();
     let mut log_lines_total = 0u64;
@@ -780,6 +788,78 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         }
         log_lines_total = log_lines_total.saturating_add(draft_lines);
         log_bytes_total = log_bytes_total.saturating_add(draft_bytes);
+        // 自治模式（FR-XS-23）：心跳阈值感知 + 不可达超阈值进入/退出自治模式（记录日志/指标）。
+        let link_state = link_handle.as_ref().map(|handle| handle.metrics().state);
+        for event in autonomy_monitor.observe(link_state.as_deref(), now) {
+            let note = match event {
+                autonomy::AutonomyEvent::HeartbeatDegraded {
+                    unreachable_seconds,
+                    threshold_seconds,
+                } => format!(
+                    "[autonomy] 心跳降级：模块不可达已 {unreachable_seconds} 秒（判降级阈值 {threshold_seconds} 秒）"
+                ),
+                autonomy::AutonomyEvent::HeartbeatOffline {
+                    unreachable_seconds,
+                    threshold_seconds,
+                } => format!(
+                    "[autonomy] 心跳离线：模块不可达已 {unreachable_seconds} 秒（判离线阈值 {threshold_seconds} 秒）"
+                ),
+                autonomy::AutonomyEvent::EnterAutonomy {
+                    unreachable_seconds,
+                    threshold_seconds,
+                } => format!(
+                    "[MCDR] 模块不可达已 {unreachable_seconds} 秒（阈值 {threshold_seconds} 秒），进入自治模式：本地事件/插件/服务端继续运行；远程指令不可用；跨服外发与日志按 outbox/日志队列策略缓冲；权限变更待恢复后按最新状态覆盖"
+                ),
+                autonomy::AutonomyEvent::ExitAutonomy {
+                    unreachable_seconds,
+                } => format!(
+                    "[MCDR] 模块恢复连接，退出自治模式（累计不可达 {unreachable_seconds} 秒）"
+                ),
+            };
+            println!("{note}");
+            node_log.write_line((now / 1000) as i64, &note);
+        }
+        // 权限待应用（FR-XS-23）：写入失败/延后时约每 500ms 补写一次；只保留最新快照（整表覆盖 → 撤销优先）。
+        if !pending_permissions.is_empty()
+            && last_perm_retry
+                .map(|last| last.elapsed() >= std::time::Duration::from_millis(500))
+                .unwrap_or(true)
+        {
+            last_perm_retry = Some(std::time::Instant::now());
+            let write_time = (now / 1000) as i64;
+            let path = controller.runtime().layout.permission_yml();
+            if let Some(result) = pending_permissions.retry(&path, write_time) {
+                match result {
+                    Ok(pending) => {
+                        let note = format!(
+                            "[MCDR] 权限延后写入成功（version={}；按最新状态覆盖，撤销优先）",
+                            pending.payload.version
+                        );
+                        println!("{note}");
+                        node_log.write_line((now / 1000) as i64, &note);
+                        if let Some(handle) = link_handle.as_ref() {
+                            handle.report_log(LogDraft::from_node_message(
+                                &note,
+                                &handler_name,
+                                (now / 1000) as i64,
+                            ));
+                            handle.report_perm(PermReport::Written {
+                                version: pending.payload.version.clone(),
+                                write_time,
+                                summary: format!(
+                                    "权限内容已延后写入 permission.yml（version={}）",
+                                    pending.payload.version
+                                ),
+                                related_event_id: Some(pending.event_id.clone()),
+                            });
+                        }
+                    }
+                    Err((_error_code, _reason)) => {
+                        // 仍不可写：保持待应用并静默重试（避免刷屏）；失败原因已在上次写入失败时回报。
+                    }
+                }
+            }
+        }
         if let Some(shared) = &metrics_state {
             let sec = now / 1000;
             if draft_lines > 0 || draft_bytes > 0 {
@@ -831,6 +911,8 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                 guard.log_bytes_per_second = window_bytes as f64 / span;
                 guard.queue_log_report = queue_log_report;
                 guard.link = link;
+                guard.autonomy_mode = autonomy_monitor.in_autonomy();
+                guard.autonomy_offline_seconds = autonomy_monitor.unreachable_seconds(now);
             }
         }
         // 节点自监控（FR-CAP-04）：周期采样内存/句柄/磁盘/队列深度；超阈值写日志并上报
@@ -1167,8 +1249,18 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                     InboundAction::PermApply { event_id, payload } => {
                         let write_time = (now / 1000) as i64;
                         let path = controller.runtime().layout.permission_yml();
+                        // FR-XS-23：待应用只保留最新载荷；写入失败时保留并在恢复后补写。
+                        if pending_permissions.enqueue(payload.clone(), event_id.clone(), now) {
+                            let note = format!(
+                                "[MCDR] 权限待应用已更新为最新版本（version={}；旧待应用被覆盖，撤销优先）",
+                                payload.version
+                            );
+                            println!("{note}");
+                            node_log.write_line(ts_event, &note);
+                        }
                         match apply_permission_push(&path, &payload, write_time) {
                             Ok(()) => {
+                                pending_permissions.clear();
                                 let note = format!(
                                     "[MCDR] 已收到权限下发（version={}），已写入 permission.yml（待加载生效）",
                                     payload.version
@@ -1256,7 +1348,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
 /// `default_level` 与未知字段，头部写来源/版本/写入时刻（先写临时文件再重命名替换）。
 ///
 /// 返回 `Err((error_code, reason))`：现有文件无法解析或写入失败均报 `NP.node.write_failed`。
-fn apply_permission_push(
+pub(crate) fn apply_permission_push(
     path: &std::path::Path,
     payload: &PermissionPayload,
     write_time: i64,
