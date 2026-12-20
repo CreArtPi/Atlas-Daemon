@@ -1,6 +1,6 @@
 # Atlas 功能使用指南（当前全部可用功能）
 
-> 适用范围：本仓库当前 `main`（2026-12-20，P0–P31 批次，`cargo test --workspace` **366 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
+> 适用范围：本仓库当前 `main`（2026-12-20，P0–P32 批次，`cargo test --workspace` **371 通过**，`walkthrough.py` 输出 `WALKTHROUGH OK`）。
 > 本文是**按使用场景组织的总览手册**：从安装到日常运维、插件、链路接入、可观测与升级回滚。
 > 逐项细节与完整 ABI/字段表仍以 [`USAGE.md`](USAGE.md) 与 [`PLUGIN_DEV.md`](PLUGIN_DEV.md) 为准；需求与验收见 [`atlas/Atlas-MCDR-rust.md`](atlas/Atlas-MCDR-rust.md)。
 
@@ -30,7 +30,7 @@
 
 ```powershell
 cargo build --workspace --offline
-cargo test --workspace --offline     # 当前 366 通过
+cargo test --workspace --offline     # 当前 371 通过
 python examples\minimal-node\walkthrough.py   # 应输出 WALKTHROUGH OK
 ```
 
@@ -228,6 +228,12 @@ atlas-cli upgrade backup --dir D:\mc-atlas --output D:\backups\before-upgrade --
 | `health_bind` | `127.0.0.1:18767` | 探针绑定；**仅回环**；独立端口 |
 | `audit_retention_days` | `30` | 审计保留期（天；0=不清理；启动清理过期片段并写锚点） |
 | `audit_max_file_bytes` | `8388608` | 审计活动文件上限（字节；0=不轮转；写前轮转） |
+| `self_monitor.enabled` | `true` | 节点自监控（FR-CAP-04）：周期采样内存/句柄/磁盘/队列深度，超阈值写日志并上报 `node.resources@v1`（P2） |
+| `self_monitor.interval_seconds` | `10` | 自监控采样间隔（秒；最小 1；首次采样在一个间隔后） |
+| `self_monitor.memory_mb` | `512` | 进程 RSS 阈值（MiB；`memory_rss_bytes`；0=关闭） |
+| `self_monitor.handles` | `4096` | 句柄/文件描述符数阈值（`handle_count`；0=关闭） |
+| `self_monitor.disk_mb` | `2048` | 节点自有目录（`logs/`+`data/`+`.atlas/`）阈值（MiB；`disk_used_bytes`；0=关闭） |
+| `self_monitor.queue_depth` | `800` | 队列深度阈值（`log_report_queue_depth`/`link_outbox_depth` 各自比较；0=关闭） |
 
 ### 4.2 `.atlas/node.yml`
 
@@ -485,7 +491,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - 节点身份：Ed25519 私钥 `.atlas/keys/node.key`（首次自动生成；请备份；损坏报错不重生）；公钥随 Register 上报。
 - 握手：Register → Hello → Challenge → Signed → SessionOk；重连指数退避 + 抖动（上限 60 s）；会话有效时 SessionResume，被拒则重新完整握手。
 - 协议版本：节点协议 `1.0`（`atlas-link::handshake::SUPPORTED_VERSIONS`）、帧版本 `v1`；能力协商取交集。
-- 外发：事件信封（`event_id` ULID、`idempotency_key`、`seq`、`droppability` 等）；outbox 持久化（`.atlas/state/outbox.cbor`），断线续传；P0 不丢、P2→P1 溢出策略。
+- 外发：事件信封（`event_id` ULID、`idempotency_key`、`seq`、`droppability` 等）；outbox 持久化（`.atlas/state/outbox.cbor`），断线续传；P0 不丢、P2→P1 溢出策略。外发数据项：`node.status@v1`、`node.error@v1`、`node.result@v1`、`node.resources@v1`（P2 资源快照，FR-CAP-04）、`query.answer@v1`、`perm.*`、`log.entry@v1`、`gate.decided@v1`。
 - 阻塞型事件裁决：`mcdr.server_start_pre`、`mcdr.server_stop`、`mcdr.mcdr_stop` 经 `LinkGate` 同步裁决；模块不可达/超时（默认 5000 ms）按本地默认策略放行；结果输出 `[gate] <event> -> allow|deny (source=module|local_default)`。
 - 模块下行动作：
 
@@ -580,6 +586,15 @@ health_bind: 127.0.0.1:18767
 
 - 模块下发 `event.bridge@v1` 可带 `trace_id`（`[A-Za-z0-9_.:-]`、1–64 字节；缺省用下行 `event_id`）；节点日志行：`[bridge] <message> (trace_id=<id>)`；审计条目 `trace_id` 同值（CSV 导出含 `trace_id` 列）。
 - 其余远程动作审计 `trace_id` = `event_id`；控制台命令为空。
+
+---
+
+### 10.7 节点自监控（FR-CAP-04）
+
+- 配置 `config.yml` 的 `self_monitor.*`（默认启用）：`interval_seconds`（10）、`memory_mb`（512）、`handles`（4096）、`disk_mb`（2048）、`queue_depth`（800）；0=关闭该项检查；非法/缺失回退默认。
+- 采样字段（沿用 FR-MGR-02 资源占用字段，不另立字段集）：`memory_rss_bytes`、`handle_count`、`disk_used_bytes`（`logs/`+`data/`+`.atlas/`）、`log_report_queue_depth`、`link_outbox_depth`。
+- 超阈值（严格大于；等于不告警；平台不可采集的字段跳过）：控制台 + `logs/MCDR.log` 输出 `[self-monitor] 资源超阈值：...`；`--link` 时上报 `node.resources@v1`（P2 可丢弃；载荷含资源字段 + `exceeded` + `summary` + `sampled_at` + `node_pid`；未建会话入 outbox）。
+- 排查：`grep "self-monitor" logs/MCDR.log`；指标可配合 `/metrics` 的 `atlas_queue_depth`、`atlas_node_pid`、`atlas_server_running` 等；自监控不写审计、不新增能力标识。
 
 ---
 
@@ -689,7 +704,7 @@ atlas-cli upgrade rollback --dir D:\mc-atlas --backup D:\backups\pre-upgrade --w
 
 ## 15. 验证与文档索引
 
-- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**366 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 103 = 40 单元 + 63 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+- 全量验证：`cargo fmt --all`、`cargo test --workspace --offline`（**371 通过**：core 90、link 67、plugin 104、plugin-sdk 2、cli 108 = 44 单元 + 64 集成）、`python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 - 本文与以下文档配合使用：
   - [`docs/USAGE.md`](USAGE.md)：完整配置表、内置命令、ABI 历史批次（§11）、故障排查、已知限制。
   - [`docs/PLUGIN_DEV.md`](PLUGIN_DEV.md)：插件开发从零到发布、Host API 签名、事件/命令/配置/权限、配额与失败、打包签名、实测示例。

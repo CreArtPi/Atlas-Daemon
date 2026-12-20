@@ -1916,6 +1916,7 @@ fn run_with_link_reports_plugin_failures_as_node_error_events() {
                 | "perm.applied@v1"
                 | "perm.load_failed@v1"
                 | "query.answer@v1"
+                | "node.resources@v1"
         )),
         "event_types={:?}",
         s.event_types
@@ -2373,6 +2374,7 @@ fn run_with_link_reports_status_logs_and_console_command_result() {
                 | "perm.applied@v1"
                 | "perm.load_failed@v1"
                 | "query.answer@v1"
+                | "node.resources@v1"
         )),
         "event_types={:?}",
         s.event_types
@@ -6819,5 +6821,135 @@ fn developer_mode_grants_no_privileges_and_keeps_signature_policy() {
         enforce_flag_stdout.contains("签名校验未通过") && enforce_flag_stdout.contains("未签名"),
         "stdout={enforce_flag_stdout}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_self_monitor_logs_and_reports_resources_when_exceeded() {
+    let mock = spawn_cli_mock(true);
+    let state = Arc::clone(&mock.state);
+    let dir = temp_dir("self-monitor");
+    let init = Command::new(bin())
+        .args(["init", "--dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    let server_command = write_fake_server(&dir);
+    fs::write(
+        dir.join("config.yml"),
+        format!(
+            "schema_version: 1\nhandler: vanilla\nserver_start_command: {server_command}\nserver_stop_command: stop\nself_monitor:\n  enabled: true\n  interval_seconds: 1\n  memory_mb: 1\n  handles: 1\n  disk_mb: 0\n  queue_depth: 0\n"
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(bin())
+        .args(["run", "--dir"])
+        .arg(&dir)
+        .args([
+            "--link",
+            &mock.addr,
+            "--node-id",
+            "node-1",
+            "--host-id",
+            "host-a",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn atlas-cli run --link");
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    // interval=1s；等待至少一次采样并送达模块。
+    thread::sleep(Duration::from_millis(2500));
+    stdin
+        .write_all("!!atlas server stop\n!!atlas server exit\n".as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait atlas-cli run --link");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    mock.finish();
+    assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("[link] session established"),
+        "stderr={stderr}"
+    );
+    // 1) 本地日志：控制台 + logs/MCDR.log 均记录超阈值。
+    assert!(
+        stdout.contains("[self-monitor] 资源超阈值："),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("memory_rss_bytes="), "stdout={stdout}");
+    let node_log = fs::read_to_string(dir.join("logs").join("MCDR.log")).unwrap();
+    assert!(
+        node_log.contains("[self-monitor] 资源超阈值："),
+        "node_log={node_log}"
+    );
+    // 2) 上报模块：node.resources@v1（P2，可丢弃），字段沿用 FR-MGR-02 资源占用字段。
+    let s = state.lock().unwrap();
+    let envelope = s
+        .envelopes
+        .iter()
+        .find(|envelope| envelope.event_type == "node.resources@v1")
+        .expect("应收到 node.resources@v1");
+    assert_eq!(envelope.droppability, "P2", "资源快照应为 P2（可丢弃）");
+    assert_eq!(
+        envelope
+            .payload
+            .get("memory_rss_bytes")
+            .and_then(Cbor::as_u64)
+            .unwrap_or(0)
+            > 1024 * 1024,
+        true,
+        "payload={:?}",
+        envelope.payload
+    );
+    assert!(envelope
+        .payload
+        .get("handle_count")
+        .and_then(Cbor::as_u64)
+        .is_some());
+    assert!(envelope
+        .payload
+        .get("disk_used_bytes")
+        .and_then(Cbor::as_u64)
+        .is_some());
+    assert!(envelope
+        .payload
+        .get("log_report_queue_depth")
+        .and_then(Cbor::as_u64)
+        .is_some());
+    assert!(envelope
+        .payload
+        .get("link_outbox_depth")
+        .and_then(Cbor::as_u64)
+        .is_some());
+    assert_eq!(
+        envelope
+            .payload
+            .get("sampled_at")
+            .and_then(Cbor::as_u64)
+            .is_some(),
+        true
+    );
+    let exceeded = envelope
+        .payload
+        .get("exceeded")
+        .and_then(Cbor::as_array)
+        .expect("exceeded 数组");
+    assert!(
+        exceeded
+            .iter()
+            .any(|item| item.as_text() == Some("memory_rss_bytes")),
+        "exceeded={exceeded:?}"
+    );
+    let summary = envelope
+        .payload
+        .get("summary")
+        .and_then(Cbor::as_text)
+        .unwrap_or("");
+    assert!(summary.contains("节点资源超阈值"), "summary={summary}");
     let _ = fs::remove_dir_all(&dir);
 }

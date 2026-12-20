@@ -166,6 +166,12 @@ atlas-cli cmd --dir D:\mc-atlas --as-player Alice "!!atlas status"
 | `health_bind` | `127.0.0.1:18767` | 探针监听地址；**必须是回环地址**（独立端口，与调试口/指标分开） |
 | `audit_retention_days` | `30` | 审计日志保留期（天；0=不清理；启动时清理过期轮转片段并写锚点） |
 | `audit_max_file_bytes` | `8388608` | 单个审计活动文件上限（字节；0=不轮转；写前超限轮转为 `logs/audit-<首ts>-<末ts>.log`） |
+| `self_monitor.enabled` | `true` | 节点自监控（FR-CAP-04）：周期采样内存/句柄/磁盘/队列深度，超阈值写日志并在 `--link` 时上报 `node.resources@v1`（P2） |
+| `self_monitor.interval_seconds` | `10` | 自监控采样间隔（秒；1–3600，最小 1；首次采样在一个间隔后） |
+| `self_monitor.memory_mb` | `512` | 进程 RSS 阈值（MiB；`memory_rss_bytes` 超过告警；0=关闭该项） |
+| `self_monitor.handles` | `4096` | 进程句柄/文件描述符数阈值（`handle_count` 超过告警；0=关闭） |
+| `self_monitor.disk_mb` | `2048` | 节点自有目录（`logs/`+`data/`+`.atlas/`）占用阈值（MiB；`disk_used_bytes` 超过告警；0=关闭） |
+| `self_monitor.queue_depth` | `800` | 队列深度阈值：`log_report_queue_depth` 与 `link_outbox_depth` 各自超过即告警（0=关闭） |
 | `schema_version` | `1` | 配置 schema 版本（顶层键；`config.yml` 与 `.atlas/node.yml`；缺失=0 旧配置；加载时自动迁移并备份；高于当前版本拒绝） |
 | `node_logs.max_file_mb` | `16` | 单活动文件上限；超过即同日轮转（`MCDR-<日期>[-N].log`） |
 
@@ -594,13 +600,14 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 - 阻塞型事件裁决：`mcdr.server_start_pre`、`mcdr.server_stop`、`mcdr.mcdr_stop` 走模块同步裁决（`--link` 时由 `LinkGate` 转发）；模块不可达/超时（默认 5000 ms）按本地默认策略**放行**，不阻塞启动；启动前最多等 1.2 s 首次连接结论；`gate.decided` 通知进入 outbox。
   - 输出：`[gate] mcdr.server_start_pre -> allow (source=module; deciders=[...])` 或 `source=local_default`（stderr）。
   - 裁决拒绝时：`server_start_pre` 拒绝 → 服务端不启动并退出 1；`server_stop` 拒绝 → 服务端继续运行；`mcdr_stop` 拒绝 → 节点继续运行。
-- 外发事件/持久化：`gate.decided@v1`、`node.error@v1`、`node.result@v1`、`query.answer@v1`、`node.status@v1`、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`、`log.entry@v1` 经 outbox 发送、ACK 确认、断线重发、跨重启续传（`.atlas\state\outbox.cbor`）；P0 不丢弃，P1（日志条目）允许在队列/outbox 背压时丢弃。
+- 外发事件/持久化：`gate.decided@v1`、`node.error@v1`、`node.result@v1`、`query.answer@v1`、`node.status@v1`、`node.resources@v1`（P2，FR-CAP-04）、`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`、`log.entry@v1` 经 outbox 发送、ACK 确认、断线重发、跨重启续传（`.atlas\state\outbox.cbor`）；P0 不丢弃，P1（日志条目）允许在队列/outbox 背压时丢弃。
 - **节点错误上报（`node.error@v1`，P0）**：插件失败（事件回调/命令执行/自动禁用/加载/重载/启用/卸载/发现/依赖）映射为 `node.error@v1`：
   - 信封：`source.node_id`/`host_id`、`source.component=plugin:<id>`、`severity="error"`、`droppability="P0"`、ULID `event_id`、`idempotency_key=node.error:<event_id>`、`ts_event`=Unix 秒；
   - 载荷：`summary`（单行摘要）、`error_code`（`NP.node.plugin_event_failed`/`plugin_command_failed`/`plugin_disabled`/`plugin_load_failed`/`plugin_reload_failed`/`plugin_enable_failed`/`plugin_unload_failed`/`plugin_invalid`/`plugin_dependency_error`）、`plugin_id`、`stage`、`detail`；
   - 未建立会话时先入 outbox，恢复后补发；`--link` 之外不上报。
   - 注意：内置 `mcdr.*` 总线事件**不会**作为外发事件上报（M0 数据项限制；跨服/玩家事件由模块从日志条目提取，见下）。
 - **节点状态变更（`node.status@v1`，P0，原型）**：链路线程在状态变化时上报（`[link] node status -> online|degraded|offline`，stderr）；`source.component=node`；`idempotency_key=node.status:<event_id>`；载荷：`state`、`summary`、`node_pid`、`server_running`、`server_pid`（运行中时）、`players_online`（来自 `vanilla` 日志 joined/left）、`plugins_loaded`、`plugins_installed`、`version`。首次观察到 `online` 才上报（启动时尚未连上的初始离线不报）；`online` 后失联/降级分别上报 `offline`/`degraded`；重连后再次 `online`。状态字段的周期刷新由 10 s 心跳帧携带的状态载荷承担（见上）；`offline` 通知在断线时入 outbox，重连后按序补发（可能先看到 `offline` 再看到 `online`）。
+- **节点资源快照（`node.resources@v1`，P2，FR-CAP-04）**：仅在自监控超阈值时上报；`severity=info`、`droppability="P2"`、`source.component=node`、`idempotency_key=node.resources:<event_id>`；载荷：`summary`、`sampled_at`（Unix 秒）、`exceeded`（超阈值的资源字段名数组）、`node_pid`、`memory_rss_bytes`、`handle_count`、`disk_used_bytes`（平台不可采集时省略）、`log_report_queue_depth`、`link_outbox_depth`；字段沿用 FR-MGR-02 资源占用字段，不另立字段集；未建立会话时入 outbox 可续传（P2 可丢弃）。
 - **模块下发的受控动作（原型）**：
   - `console.command@v1`（载荷 `{"command": "<服务端控制台命令>"}`；空/含换行/超 1024 字节被忽略并写 stderr 警告）→ 原样写入运行中服务端 stdin（不经过 `!!atlas` 解析、不产生 `mcdr.user_info`），打印 `[MCDR] 模块下发控制台命令：...`；
   - `console.server@v1`（载荷 `{"action": "start|stop|stop_exit|exit|restart|kill"}`）→ 执行 `!!atlas server <action>`（仍经 `mcdr.server_start_pre`/`server_stop`/`mcdr.mcdr_stop` gate 裁决）；
@@ -701,7 +708,7 @@ atlas-cli run --dir D:\mc-atlas --link 127.0.0.1:7000 --node-id node-1 --host-id
 ## 10. 验证与开发参考
 
 ```powershell
-# 工作区测试（当前 366 个）
+# 工作区测试（当前 371 个）
 cargo test --workspace
 
 # 仅某 crate / 某个集成测试
@@ -1083,3 +1090,17 @@ cargo test -p atlas-cli --test cli
 - 生效范围：`--developer-mode`/环境变量对全部进程生效；`config.yml developer_mode: true` 对 `run`/`cmd`、`migrate scan --dir`、从工作目录运行的 `plugin ...` 生效（`plugin`/`migrate` 会读取 `--dir` 或当前目录的 `config.yml`）。`cmd` 不启动调试口，故仅 `run` 校验 `debug_http_enabled`。
 - 建议：生产环境保持 `developer_mode: false`；插件作者/调试节点在开发机开启，或临时用 `--developer-mode`/环境变量。
 - 测试：`developer.rs` 单元（2：来源组合与环境值真值表、配置读取）；CLI e2e `developer_mode_hides_and_gates_dev_tools`（默认拒绝/usage 隐藏/运维命令可用/flag/env/config 开启）、`developer_mode_gates_debug_http_interface`（未启用拒绝调试口；启用后调试口可用）；既有 `plugin pack|sign|validate`/`migrate scan` 测试加 `--developer-mode`；`walkthrough.py` 同步。
+
+### 11.34 P32 批次新增：节点自监控（FR-CAP-04，字段沿用 FR-MGR-02）
+
+- 采样资源与字段（**唯一字段集**，同时用于阈值判断、日志与 `node.resources@v1`）：
+  - `memory_rss_bytes`：进程 RSS（字节；`sysinfo` 采集）；
+  - `handle_count`：进程句柄/文件描述符数（Windows `GetProcessHandleCount`；Unix 统计 `/proc/self/fd` 或 `/dev/fd`；不可采集时省略）；
+  - `disk_used_bytes`：节点自有目录 `logs/` + `data/` + `.atlas/` 占用（字节；不含 `plugins/`、`config/`）；
+  - `log_report_queue_depth`：日志上报待发队列深度；`link_outbox_depth`：链路 outbox 深度。
+- 配置（`config.yml` 的 `self_monitor.*`）：`enabled`（默认 `true`）、`interval_seconds`（默认 `10`，最小 1）、`memory_mb`（默认 `512`）、`handles`（默认 `4096`）、`disk_mb`（默认 `2048`）、`queue_depth`（默认 `800`）；阈值为 **0 表示关闭该项检查**；非法/缺失值回退默认；首次采样在启动后一个间隔（避免启动抖动）。
+- 超阈值行为（每项独立判定，超过 `>` 阈值才告警；等于不告警；缺失采样跳过该项）：
+  - 控制台输出 + 写入 `logs/MCDR.log`：`[self-monitor] 资源超阈值：memory_rss_bytes=<字节>（阈值 <字节> 字节）；handle_count=<n>（阈值 <n>）；...`；
+  - `--link` 时上报 `node.resources@v1`（**P2** 通知/指标快照，可丢弃；`idempotency_key=node.resources:<event_id>`；`source.component=node`；载荷含资源字段 + `exceeded` + `summary` + `sampled_at` + `node_pid`）；未建会话时入 outbox；`--link` 之外只写日志。
+- 边界：自监控不新增能力标识（`node.resources@v1` 属架构 §7.1「硬件与资源指标快照」P2 数据项）；不参与权限/安全判定；不写审计（仅日志 + 模块上报）；`plugins/`、`config/` 不计入 `disk_used_bytes`；资源采样失败只跳过对应项，不影响主循环。
+- 测试：`self_monitor.rs` 单元（3：配置默认/覆盖/非法回退、各阈值与 0 关闭/等值不告警/缺失跳过、OS 采样与磁盘占用计算）；`link.rs` 单元 `node_resources_envelope_is_p2_with_mgr02_fields`（P2、字段与缺省省略）；CLI e2e `run_self_monitor_logs_and_reports_resources_when_exceeded`（interval=1s、低阈值触发：控制台/`logs/MCDR.log` + mock 模块收到 `node.resources@v1` P2 与字段）；既有链路测试的外发事件允许列表加入 `node.resources@v1`。

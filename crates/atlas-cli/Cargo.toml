@@ -8,11 +8,13 @@ atlas-core = { path = "../atlas-core" }
 atlas-link = { path = "../atlas-link" }
 atlas-plugin = { path = "../atlas-plugin" }
 sha2 = "0.10"
+sysinfo = { version = "0.31.4", default-features = false, features = ["system"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Console",
+    "Win32_System_Threading",
 ] }
 
 [target.'cfg(unix)'.dependencies]

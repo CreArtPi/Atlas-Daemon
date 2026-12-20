@@ -49,6 +49,7 @@ dependencies = [
  "atlas-plugin",
  "libc",
  "sha2 0.10.9",
+ "sysinfo",
  "wat",
  "windows-sys 0.59.0",
 ]

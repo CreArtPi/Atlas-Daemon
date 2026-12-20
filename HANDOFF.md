@@ -5,12 +5,13 @@
 
 ## 0. 现状快照（接手先核对）
 
-- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P31 批次 + 开发者模式边界 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
+- 本地仓库：`D:\atlas-MCDR`；当前分支 `sdd/atlas-contract-and-requirements-patch`；最近提交：`be873d6`（命令系统改造）+ P0…P32 批次 + 开发者模式边界 + 节点自监控 + 功能使用指南（`git log -1`；工作区干净，另有未跟踪的 `plugins/`、`skill/` 为用户本地素材，**不要提交**）。
 - 远端：`main` 为快照提交（导入快照 + `HANDOFF.md` + P0/P1/P2/P3/P4/P5/P6 批次）；**本地 sha1 历史未上传**（原因见 §5）；以 `git log origin/main`/`target/push-sha256` 为准。
 - 最新 Release：**`v0.1.0-alpha.1`**（Pre-release，资产 `atlas-daemon-v0.1.0-alpha.1-windows-x86_64.zip`，SHA-256 `cff09038…28de2`）。
-- 测试：`cargo test --workspace` → **366 通过 / 0 失败**（core 90、link 67、plugin 104、plugin-sdk 2、cli 103 = 40 单元 + 63 集成）。
+- 测试：`cargo test --workspace` → **371 通过 / 0 失败**（core 90、link 67、plugin 104、plugin-sdk 2、cli 108 = 44 单元 + 64 集成）。
 - 示例走查：`python examples\minimal-node\walkthrough.py` → `WALKTHROUGH OK`；spike harness、PLUGIN_DEV `greet_demo` 示例均已实测。
 - 状态：**节点侧原型（Alpha）**，仅 Windows 完整实测；Linux/macOS 代码存在未实测；协议/ABI 可能变。
+- **P32 节点自监控（FR-CAP-04）**：`config.yml` `self_monitor.*`（默认启用；interval 10s、memory 512MB、handles 4096、disk 2048MB、queue 800；0=关闭）；采样 `memory_rss_bytes`/`handle_count`/`disk_used_bytes`/`log_report_queue_depth`/`link_outbox_depth`（沿用 FR-MGR-02 资源字段）；超阈值写控制台 + `logs/MCDR.log`（`[self-monitor] 资源超阈值：...`）并上报 `node.resources@v1`（P2，可丢弃；`idempotency_key=node.resources:<event_id>`；字段+`exceeded`+`summary`+`sampled_at`+`node_pid`）；新增 `self_monitor.rs`、link `ResourceReport` 通道/信封；测试 `self_monitor` 单元（3）、`link` 信封单元（1）、CLI e2e `run_self_monitor_logs_and_reports_resources_when_exceeded`；既有链路测试允许列表加 `node.resources@v1`。
 - **P31 开发者模式边界**：明确并测试开发者模式**只控制开发工具/调试口可用性**：不授予 admin/owner、不改变 `--as-player` 判定（`!!atlas` 仍需 admin、不能自提权）；不降低安全（`signature_policy: enforce` 仍拒绝未签名插件；调试口无/错 token 仍 401、缺 token/非回环仍拒绝启动）；实现上权限/签名/鉴权/审计路径不读取 `developer_mode`。新增 e2e `developer_mode_grants_no_privileges_and_keeps_signature_policy` 并扩展 `developer_mode_gates_debug_http_interface`；`developer.rs` 与默认配置注释注明边界。
 - **P30 开发者模式**：`developer_mode`（默认 false；`config.yml` / `--developer-mode` / `ATLAS_DEVELOPER_MODE=1`）；关闭时隐藏并禁用 `debug_http_*` 调试口、`plugin pack|sign|validate`、`migrate scan|precheck`（usage 不列出、调用退出 2；调试口配置后 `run` 退出 1）；运维/安全命令保留；`init` 默认配置含 `developer_mode: false`；测试 `developer.rs` 单元（2）、CLI e2e（2）；既有开发工具测试与 walkthrough 加 `--developer-mode`；`upgrade plan` 验证步骤改用 `upgrade check`。
 - **P29 迁移预检修复（`migrate`）**：`atlas.now_ms`（P0 时钟导入）此前漏登记于 `KNOWN_HOST_IMPORTS`（54 项），会被 `migrate scan` 误报 `未映射 API`（high）并连带 `upgrade check` block；现补入为 55 项；新增 `scan_recognizes_now_ms_as_known_host_import` 回归测试；同步 README/USAGE 的已知导入数与测试计数。
@@ -65,7 +66,7 @@ docs/    FEATURE_GUIDE.md（全部功能使用指南）、USAGE.md（使用/ABI/
 
 ```powershell
 cargo fmt --all
-cargo test --workspace                      # 当前 366 通过
+cargo test --workspace                      # 当前 371 通过
 cargo build -p atlas-cli                    # target\debug\atlas-cli.exe
 cargo build --release -p atlas-cli          # 发布用
 python examples\minimal-node\walkthrough.py # 示例端到端，应输出 WALKTHROUGH OK
@@ -107,7 +108,7 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 事件总线有优先级/阻塞/异常隔离/owner 注销；阻塞型 gate 由 `atlas-link` 裁决（`mcdr.server_start_pre`/`mcdr.server_stop`/`mcdr.mcdr_stop`）。
 - 权限 0–4 guest/user/helper/admin/owner；控制台 owner；`permission.yml` 支持 `# atlas-derived` 元数据；`perm.apply@v1` 落地后需 `reload permission` 生效。
 - 本地日志 `logs/MCDR.log`；插件失败记录仅内存（重启丢失）。
-- 测试基线 366，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
+- 测试基线 371，改动后必须保持 `cargo fmt --all` + 全量测试 + walkthrough；改文档示例时同步 `docs/PLUGIN_DEV.md` 的实测输出。
 
 ## 4. 环境与操作约束（重要，避免重复踩坑）
 
@@ -176,6 +177,12 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 ## 8. 常见坑速查
 
 - `!!MCDR` **不是**兼容别名：所有文档/示例/测试的旧写法都已改；若新增残留检查，只允许迁移说明/历史文档/负向测试出现 `!!MCDR`（`docs/atlas/`、`spike/rust-plugin/REPORT.md`、保留命名空间实现与测试）。
+- P32 节点自监控易错点：
+  - 字段唯一集：`memory_rss_bytes`、`handle_count`、`disk_used_bytes`、`log_report_queue_depth`、`link_outbox_depth`（FR-MGR-02 资源占用字段）；阈值判断、日志、`node.resources@v1` 共用同一套名字，勿另立字段；`self_monitor.memory_mb/handles/disk_mb/queue_depth` 为阈值配置（0=关闭该项）。
+  - 严格大于才算超阈值；等于不告警；平台不可采集（`None`）跳过该项；`disk_used_bytes` 仅统计 `logs/`+`data/`+`.atlas/`（不含 `plugins/`、`config/`）。
+  - 上报为 P2（可丢弃，`idempotency_key=node.resources:<event_id>`），走 `LinkHandle::report_resources` → 链路线程 `ResourceReport` 通道；未建会话入 outbox；不新增能力标识（属 §7.1「硬件与资源指标快照」数据项）；不写审计。
+  - 首次采样在启动后一个间隔；e2e 用 `interval_seconds: 1` + 低阈值（`memory_mb: 1`/`handles: 1`）触发；`workdir` 参数为 `&Path`，队列深度需转 `u64`。
+  - 测试/允许列表：既有链路 e2e 的“外发事件只允许已定义子类”列表已加入 `node.resources@v1`。
 - P31 开发者模式边界易错点：
   - `developer_mode` **只做门禁**（usage 显示、`plugin`/`migrate` 开发子命令、`run` 调试口）；**严禁**在权限判定（`CommandContext`/`PermissionLevel`）、签名校验、调试口鉴权/回环、审计、插件沙箱/配额等安全路径读取它。
   - 开发者模式下：`!!atlas` 仍需 admin；`--as-player` 玩家权限不变（默认 user，不能自提权）；控制台 owner 是原有行为；`permission.yml` 不被改动。
@@ -323,18 +330,20 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - `host.rs` 里 `RESERVED_MCDR_PREFIX` 是小写 `!!mcdr`，比较时用 `to_ascii_lowercase()`；不要把 `!!atlas*` 改成大小写不敏感（未规定）。
 - 旧的 `!!atlas <插件命令>` 帮助行/补全不能回归（断言：`!!help` 无 `!!atlas pb：`；`!!atlas ` 补全无插件触发词）。
 - `cargo fmt --all` 可能重排测试里长断言；提交前重新跑测试。
-- 文档中的测试总数（366）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
+- 文档中的测试总数（371）在多处出现：`README.md`、`docs/USAGE.md`、`HANDOFF.md`，新增测试后统一更新。
 
 ## 9. 接手 30 分钟清单
 
 1. `git log --oneline -5 && git status --short`；确认分支/未跟踪文件。
-2. 跑 `cargo test --workspace`（应 366 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
+2. 跑 `cargo test --workspace`（应 371 通过）与 `python examples\minimal-node\walkthrough.py`（`WALKTHROUGH OK`）。
 3. 读 §3 不变量与 §5 远端/发布流程（sha256 坑必读）。
 4. 选一个 §6 任务，先写/改测试再改实现；涉及 ABI 时同步 WASM/SDK/WAT/文档四件套。
 5. 完成后：`cargo fmt --all` → 全量测试 → walkthrough → 更新 README/USAGE/PLUGIN_DEV 计数与迁移说明 → 提交中文 commit → 同步 `target/push-sha256` 快照并 push。
 6. 发布：按 §5 打 tag、建 pre-release、上传 zip、核对 SHA-256、清理凭据文件。
 
 ## 10. 最近一次大改（P28/P27/P26/P25/P24/P23/P22/P21/P20/P19/P18/P17/P16/P15/P13/P12/P11/P10/P9/P8/P7/P6/P5/P4/P3/P2/P1/P0 批次 + be873d6）摘要
+
+**P32 节点自监控（FR-CAP-04，本轮）**：`self_monitor.*`（内存/句柄/磁盘/队列深度）；超阈值写日志 + `node.resources@v1`（P2，沿用 FR-MGR-02 资源字段）；测试 +5（cli 108 = 44 单元 + 64 集成；合计 371）；文档更新 README/USAGE §3.1/§6/§11.34/FEATURE_GUIDE §10.7/PLUGIN_DEV/HANDOFF。
 
 **P31 开发者模式边界（本轮）**：明确/测试「只控制开发工具可用性，不授权、不降安全」；新增 e2e 权限与签名策略回归、扩展调试口 401/缺 token/非回环断言；cli 103 = 40 单元 + 63 集成（合计 366）；文档同步 README/USAGE §11.33/FEATURE_GUIDE/PLUGIN_DEV/HANDOFF。
 
@@ -643,3 +652,12 @@ cargo run --manifest-path spike\rust-plugin\Cargo.toml -p atlas-rust-plugin-harn
 - 边界明确：开发者模式仅控制开发工具/调试口可用性；不授予 admin/owner、不改变 `--as-player`、不降低 `signature_policy`/调试口 token/回环/审计/沙箱要求；权限/签名/鉴权/审计路径不读取 `developer_mode`。
 - 测试：当前 366（core 90、link 67、plugin 104、sdk 2、cli 103 = 40 单元 + 63 集成）；新增 CLI e2e `developer_mode_grants_no_privileges_and_keeps_signature_policy`；扩展 `developer_mode_gates_debug_http_interface`（无/错 token 401、缺 token、非回环绑定）。
 - 文档：README、USAGE §11.33、FEATURE_GUIDE、PLUGIN_DEV、HANDOFF 同步边界说明与计数；`developer.rs` 与默认配置注释注明安全边界。
+
+---
+
+## 附：P32 批次变更（2026-12-20 追加）
+
+- FR-CAP-04：`config.yml` `self_monitor.*`（enabled 默认 true；interval 10s、memory 512MB、handles 4096、disk 2048MB、queue 800；0=关闭该项）；采样 `memory_rss_bytes`/`handle_count`/`disk_used_bytes`/`log_report_queue_depth`/`link_outbox_depth`（沿用 FR-MGR-02 资源占用字段）；超阈值写控制台 + `logs/MCDR.log` 并上报 `node.resources@v1`（P2、可丢弃、`idempotency_key=node.resources:<event_id>`）。
+- 字段/边界：`disk_used_bytes` 仅统计 `logs/`+`data/`+`.atlas/`；平台不可采集字段省略并跳过；不新增能力标识、不写审计；`--link` 之外仅写日志。
+- 测试：当前 371（core 90、link 67、plugin 104、sdk 2、cli 108 = 44 单元 + 64 集成）；新增 `self_monitor.rs` 单元（3）、`link.rs` 资源信封单元（1）、CLI e2e `run_self_monitor_logs_and_reports_resources_when_exceeded`；既有链路 e2e 允许列表加 `node.resources@v1`。
+- 文档：README、USAGE §3.1/§6/§11.34、FEATURE_GUIDE §3/§9/§10.7/§15、PLUGIN_DEV、HANDOFF。

@@ -50,6 +50,7 @@ mod metrics;
 mod migrate;
 mod node_log;
 mod player_observe;
+mod self_monitor;
 mod signal;
 mod storage;
 mod upgrade;
@@ -572,6 +573,10 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
         &controller.runtime().layout.workdir().to_path_buf(),
         &controller.runtime().config,
     );
+    // 节点自监控（FR-CAP-04）：周期采样资源；首次采样在一个间隔之后（避免启动抖动影响首屏）。
+    let self_monitor_options =
+        self_monitor::SelfMonitorOptions::from_config(&controller.runtime().config);
+    let mut self_monitor_last_sample: Option<std::time::Instant> = Some(std::time::Instant::now());
     let mut log_window: std::collections::VecDeque<(u64, u64, u64)> =
         std::collections::VecDeque::new();
     let mut log_lines_total = 0u64;
@@ -822,6 +827,37 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
                 guard.log_bytes_per_second = window_bytes as f64 / span;
                 guard.queue_log_report = queue_log_report;
                 guard.link = link;
+            }
+        }
+        // 节点自监控（FR-CAP-04）：周期采样内存/句柄/磁盘/队列深度；超阈值写日志并上报
+        // `node.resources@v1`（P2 快照，字段沿用 FR-MGR-02 资源占用字段）。
+        if self_monitor_options.enabled
+            && self_monitor_last_sample
+                .map(|last| {
+                    last.elapsed()
+                        >= std::time::Duration::from_secs(self_monitor_options.interval_seconds)
+                })
+                .unwrap_or(true)
+        {
+            self_monitor_last_sample = Some(std::time::Instant::now());
+            let log_report_depth = log_collector.lock().map(|guard| guard.len()).unwrap_or(0);
+            let link_metrics = link_handle
+                .as_ref()
+                .map(|handle| handle.metrics())
+                .unwrap_or_default();
+            let workdir = controller.runtime().layout.workdir();
+            let sample = self_monitor::collect(
+                workdir,
+                log_report_depth as u64,
+                link_metrics.outbox_len as u64,
+            );
+            if let Some(alert) = self_monitor::evaluate(&self_monitor_options, &sample) {
+                let line = format!("[self-monitor] {}", alert.message);
+                println!("{line}");
+                node_log.write_line((now / 1000) as i64, &line);
+                if let Some(handle) = link_handle.as_ref() {
+                    handle.report_resources(sample.to_report(&alert));
+                }
             }
         }
         // 插件事件回调失败/自动禁用：增量打印（加载类失败已随命令消息输出）。

@@ -51,6 +51,15 @@ log_report:
   rate_per_second: 200
   privacy_filter: false
   batch_size: 16
+# 节点自监控（FR-CAP-04）：内存/句柄/磁盘/队列深度超阈值时写日志并上报 node.resources@v1（P2）。
+# 阈值 0 = 关闭该项检查；interval_seconds 最小 1。
+self_monitor:
+  enabled: true
+  interval_seconds: 10
+  memory_mb: 512
+  handles: 4096
+  disk_mb: 2048
+  queue_depth: 800
 "#;
 
 /// `.atlas/node.yml` 默认内容（节点侧配置；当前含节点本地日志保留 `node_logs:` 段，CAP-02 原型）。

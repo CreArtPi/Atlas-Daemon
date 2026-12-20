@@ -276,6 +276,27 @@ impl ErrorReport {
     }
 }
 
+/// 主循环发往链路线程的节点资源快照（映射为 `node.resources@v1`，P2 通知；FR-CAP-04 / FR-MGR-02 资源占用字段）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResourceReport {
+    /// 采样时刻（Unix 秒；写入载荷 `sampled_at`）。
+    pub sampled_at: u64,
+    /// 进程 RSS（字节；平台不可采集时省略）。
+    pub memory_rss_bytes: Option<u64>,
+    /// 进程句柄/文件描述符数（平台不可采集时省略）。
+    pub handle_count: Option<u64>,
+    /// 节点自有目录（logs/data/.atlas）占用字节数。
+    pub disk_used_bytes: Option<u64>,
+    /// 日志上报队列深度。
+    pub log_report_queue_depth: u64,
+    /// 链路 outbox 深度。
+    pub link_outbox_depth: u64,
+    /// 超过阈值的资源字段名（与载荷/日志字段一致）。
+    pub exceeded: Vec<String>,
+    /// 单行摘要（写入载荷 `summary`）。
+    pub summary: String,
+}
+
 /// 查询反馈（主循环 → 链路线程 → `query.answer@v1`；覆盖运行状态、启动配置、插件配置、插件列表与在线玩家）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryAnswer {
@@ -514,6 +535,7 @@ pub struct LinkHandle {
     result_tx: Sender<ResultReport>,
     answer_tx: Sender<QueryAnswer>,
     perm_tx: Sender<PermReport>,
+    resource_tx: Sender<ResourceReport>,
     action_rx: Receiver<InboundAction>,
     metrics: Arc<Mutex<LinkMetrics>>,
 }
@@ -542,6 +564,11 @@ impl LinkHandle {
     /// 提交一次权限回报（`perm.written@v1`/`perm.applied@v1`/`perm.load_failed@v1`，P0）。
     pub fn report_perm(&self, report: PermReport) {
         let _ = self.perm_tx.send(report);
+    }
+
+    /// 上报一次节点资源快照（`node.resources@v1`，P2 通知，FR-CAP-04）；仅超阈值时由自监控调用。
+    pub fn report_resources(&self, report: ResourceReport) {
+        let _ = self.resource_tx.send(report);
     }
 
     /// 链路指标快照（连接状态、重连次数、outbox 深度、日志上报计数）。
@@ -594,6 +621,7 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
     let (result_tx, result_rx) = mpsc::channel::<ResultReport>();
     let (answer_tx, answer_rx) = mpsc::channel::<QueryAnswer>();
     let (perm_tx, perm_rx) = mpsc::channel::<PermReport>();
+    let (resource_tx, resource_rx) = mpsc::channel::<ResourceReport>();
     let (action_tx, action_rx) = mpsc::channel::<InboundAction>();
     let stop = Arc::new(AtomicBool::new(false));
     let ready = Arc::new((Mutex::new(false), Condvar::new()));
@@ -612,6 +640,7 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
             result_rx,
             answer_rx,
             perm_rx,
+            resource_rx,
             action_tx,
             stop_thread,
             ready_thread,
@@ -635,6 +664,7 @@ pub fn spawn_link(options: LinkOptions) -> (LinkGate, LinkHandle) {
             result_tx,
             answer_tx,
             perm_tx,
+            resource_tx,
             action_rx,
             metrics: link_metrics,
         },
@@ -660,6 +690,7 @@ fn run_link_thread(
     result_rx: Receiver<ResultReport>,
     answer_rx: Receiver<QueryAnswer>,
     perm_rx: Receiver<PermReport>,
+    resource_rx: Receiver<ResourceReport>,
     action_tx: Sender<InboundAction>,
     stop: Arc<AtomicBool>,
     ready: Arc<(Mutex<bool>, Condvar)>,
@@ -984,6 +1015,19 @@ fn run_link_thread(
             }
         }
 
+        // 节点资源快照（`node.resources@v1`，P2；FR-CAP-04）：仅自监控超阈值时上报（可丢弃）。
+        while let Ok(report) = resource_rx.try_recv() {
+            match node_resources_envelope(&mut ulid, &options, &report, now) {
+                Ok(envelope) => {
+                    let event_id = envelope.event_id.clone();
+                    if let Err(e) = client.send_event(envelope, now) {
+                        eprintln!("[link] node.resources enqueue failed (event {event_id}): {e}");
+                    }
+                }
+                Err(e) => eprintln!("[link] node.resources build failed: {e}"),
+            }
+        }
+
         // 节点状态变更（`node.status@v1`，P0）：上线/降级/离线；字段取自主循环刷新的快照。
         let state = effective_link_state(&client);
         if let Ok(mut guard) = metrics.lock() {
@@ -1148,6 +1192,11 @@ fn run_link_thread(
             let _ = client.send_event(envelope, now_ms());
         }
     }
+    while let Ok(report) = resource_rx.try_recv() {
+        if let Ok(envelope) = node_resources_envelope(&mut ulid, &options, &report, now_ms()) {
+            let _ = client.send_event(envelope, now_ms());
+        }
+    }
     if options.log_report.enabled {
         while let Ok(draft) = log_rx.try_recv() {
             log_queue.push(draft, &options.log_report);
@@ -1252,6 +1301,64 @@ pub fn status_transition(
             }
         }
     }
+}
+
+/// `node.resources@v1` 信封（P2 通知/指标快照；`source.component = "node"`；`idempotency_key = node.resources:<event_id>`）。
+/// 载荷沿用 FR-MGR-02 资源占用字段：`memory_rss_bytes`、`handle_count`、`disk_used_bytes`、
+/// `log_report_queue_depth`、`link_outbox_depth`（另含 `sampled_at`、`exceeded`、`summary`、`node_pid`）。
+fn node_resources_envelope(
+    generator: &mut UlidGenerator,
+    options: &LinkOptions,
+    report: &ResourceReport,
+    now_ms: u64,
+) -> Result<EventEnvelope, String> {
+    let event_id = generator.generate(now_ms).encode();
+    let mut entries: Vec<(String, Cbor)> = vec![
+        ("summary".to_owned(), Cbor::text(report.summary.clone())),
+        ("sampled_at".to_owned(), Cbor::UInt(report.sampled_at)),
+        (
+            "log_report_queue_depth".to_owned(),
+            Cbor::UInt(report.log_report_queue_depth as u64),
+        ),
+        (
+            "link_outbox_depth".to_owned(),
+            Cbor::UInt(report.link_outbox_depth as u64),
+        ),
+        (
+            "exceeded".to_owned(),
+            Cbor::Array(
+                report
+                    .exceeded
+                    .iter()
+                    .map(|name| Cbor::text(name.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "node_pid".to_owned(),
+            Cbor::UInt(u64::from(std::process::id())),
+        ),
+    ];
+    if let Some(value) = report.memory_rss_bytes {
+        entries.push(("memory_rss_bytes".to_owned(), Cbor::UInt(value)));
+    }
+    if let Some(value) = report.handle_count {
+        entries.push(("handle_count".to_owned(), Cbor::UInt(value)));
+    }
+    if let Some(value) = report.disk_used_bytes {
+        entries.push(("disk_used_bytes".to_owned(), Cbor::UInt(value)));
+    }
+    EventEnvelope::new(
+        event_id.clone(),
+        format!("node.resources:{event_id}"),
+        "node.resources@v1",
+        EventSource::node(options.node_id.clone(), options.host_id.clone(), "node"),
+        (now_ms / 1000) as i64,
+        "info",
+        "P2",
+        Cbor::map(entries),
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// `node.status@v1` 信封（P0 通知；`source.component = "node"`；`idempotency_key = node.status:<event_id>`）。
@@ -1975,5 +2082,101 @@ mod tests {
             normalize_trace_id(Some(&"a".repeat(64))),
             Some("a".repeat(64))
         );
+    }
+
+    #[test]
+    fn node_resources_envelope_is_p2_with_mgr02_fields() {
+        let options = test_options(LogReportOptions::default());
+        let mut generator = UlidGenerator::new();
+        let report = ResourceReport {
+            sampled_at: 1_700_000_000,
+            memory_rss_bytes: Some(64 * 1024 * 1024),
+            handle_count: Some(512),
+            disk_used_bytes: Some(3 * 1024 * 1024),
+            log_report_queue_depth: 900,
+            link_outbox_depth: 850,
+            exceeded: vec!["log_report_queue_depth".to_owned()],
+            summary: "节点资源超阈值：log_report_queue_depth=900（阈值 800）".to_owned(),
+        };
+        let envelope =
+            node_resources_envelope(&mut generator, &options, &report, 1_700_000_000_123)
+                .expect("envelope");
+        assert_eq!(envelope.event_type, "node.resources@v1");
+        assert_eq!(envelope.droppability, "P2", "资源快照为 P2 指标，可丢弃");
+        assert_eq!(
+            envelope.idempotency_key,
+            format!("node.resources:{}", envelope.event_id)
+        );
+        assert_eq!(envelope.source.component.as_deref(), Some("node"));
+        assert_eq!(
+            envelope.payload.get("node_pid").and_then(Cbor::as_u64),
+            Some(u64::from(std::process::id()))
+        );
+        assert_eq!(
+            envelope
+                .payload
+                .get("memory_rss_bytes")
+                .and_then(Cbor::as_u64),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(
+            envelope.payload.get("handle_count").and_then(Cbor::as_u64),
+            Some(512)
+        );
+        assert_eq!(
+            envelope
+                .payload
+                .get("disk_used_bytes")
+                .and_then(Cbor::as_u64),
+            Some(3 * 1024 * 1024)
+        );
+        assert_eq!(
+            envelope
+                .payload
+                .get("log_report_queue_depth")
+                .and_then(Cbor::as_u64),
+            Some(900)
+        );
+        assert_eq!(
+            envelope
+                .payload
+                .get("link_outbox_depth")
+                .and_then(Cbor::as_u64),
+            Some(850)
+        );
+        assert_eq!(
+            envelope.payload.get("sampled_at").and_then(Cbor::as_u64),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            envelope
+                .payload
+                .get("exceeded")
+                .and_then(Cbor::as_array)
+                .map(|items| items.len()),
+            Some(1)
+        );
+        assert!(envelope
+            .payload
+            .get("summary")
+            .and_then(Cbor::as_text)
+            .unwrap_or("")
+            .contains("节点资源超阈值"));
+
+        // 平台不可采集的字段（None）省略，不写 null；超出列表为空也可构造（如仅诊断场景）。
+        let minimal = ResourceReport {
+            memory_rss_bytes: None,
+            handle_count: None,
+            disk_used_bytes: None,
+            exceeded: Vec::new(),
+            ..report
+        };
+        let envelope =
+            node_resources_envelope(&mut generator, &options, &minimal, 1_700_000_001_000)
+                .expect("minimal envelope");
+        assert!(envelope.payload.get("memory_rss_bytes").is_none());
+        assert!(envelope.payload.get("handle_count").is_none());
+        assert!(envelope.payload.get("disk_used_bytes").is_none());
+        assert!(envelope.payload.get("log_report_queue_depth").is_some());
     }
 }
