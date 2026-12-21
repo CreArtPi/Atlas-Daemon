@@ -398,6 +398,8 @@ impl Outbox {
 pub struct Inbox {
     window_ms: u64,
     seen: HashMap<(String, String), u64>,
+    /// 上次按时间清理的宿主时钟；没有实际到达时取 0 表示尚未清理。
+    last_purge_ms: u64,
 }
 
 impl Inbox {
@@ -405,6 +407,7 @@ impl Inbox {
         Self {
             window_ms,
             seen: HashMap::new(),
+            last_purge_ms: 0,
         }
     }
 
@@ -437,6 +440,12 @@ impl Inbox {
                 "inbox dedupe requires source.node_id".to_owned(),
             ));
         };
+        // 生产接收路径不保证外部会调用 `purge`：至少每个去重窗口主动清理一次，
+        // 否则不同 event_id 会永久累积。窗口内不逐条全表扫描，避免热路径退化。
+        if now_ms.saturating_sub(self.last_purge_ms) >= self.window_ms.max(1) {
+            self.purge(now_ms);
+            self.last_purge_ms = now_ms;
+        }
         let key = (node_id.clone(), envelope.event_id.clone());
         if let Some(first_seen) = self.seen.get(&key) {
             if now_ms.saturating_sub(*first_seen) < self.window_ms {

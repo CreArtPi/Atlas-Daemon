@@ -811,6 +811,9 @@ pub struct PluginHost {
     failure_store: Option<PathBuf>,
     /// 启动时从持久化文件加载的历史失败条数（CLI 据此避免重启后重复上报历史失败）。
     historical_failures: usize,
+    /// 累计产生的失败序号（历史加载也算已产生）。`failures` 是有界窗口，
+    /// 调用方用该序号增量消费，避免窗口滚动后按长度去重而漏报或重复上报。
+    failure_sequence: u64,
     /// 待触发定时任务（`atlas.schedule`）。
     timers: Vec<PluginTimer>,
     /// 已注册的自定义事件名（`atlas.register_event`；进程内有效）。
@@ -850,6 +853,7 @@ impl PluginHost {
             commands: BTreeMap::new(),
             failure_store: None,
             historical_failures: 0,
+            failure_sequence: 0,
             timers: Vec::new(),
             custom_events: BTreeSet::new(),
             permission_snapshot: None,
@@ -935,8 +939,14 @@ impl PluginHost {
     pub fn with_failure_store(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         if let Ok(text) = std::fs::read_to_string(&path) {
-            let loaded: Vec<PluginFailure> = text.lines().filter_map(failure_from_line).collect();
+            let mut loaded: Vec<PluginFailure> =
+                text.lines().filter_map(failure_from_line).collect();
+            let excess = loaded.len().saturating_sub(MAX_PERSISTED_FAILURES);
+            if excess > 0 {
+                loaded.drain(..excess);
+            }
             self.historical_failures = loaded.len();
+            self.failure_sequence = loaded.len() as u64;
             self.failures = loaded;
         }
         self.failure_store = Some(path);
@@ -946,6 +956,24 @@ impl PluginHost {
     /// 启动时加载的历史失败条数（`with_failure_store` 之前记录的不含在内）。
     pub fn historical_failure_count(&self) -> usize {
         self.historical_failures
+    }
+
+    /// 当前累计已产生的失败序号。调用方保存该值并传给
+    /// [`Self::event_failure_lines_since`] / [`Self::failures_since`] 做增量消费。
+    pub fn failure_sequence(&self) -> u64 {
+        self.failure_sequence
+    }
+
+    /// 最近窗口内、严格晚于 `cursor` 序号的失败记录（从旧到新）。
+    pub fn failures_since(&self, cursor: u64) -> Vec<PluginFailure> {
+        let oldest = self
+            .failure_sequence
+            .saturating_sub(self.failures.len() as u64);
+        self.failures
+            .iter()
+            .skip(cursor.saturating_sub(oldest) as usize)
+            .cloned()
+            .collect()
     }
 
     /// 最近一次已知时钟（毫秒）；`atlas.schedule` 的相对延迟以此为基准，测试可据此推算轮询时间。
@@ -973,7 +1001,12 @@ impl PluginHost {
     }
 
     fn push_failure(&mut self, failure: PluginFailure) {
+        if self.failures.len() >= MAX_PERSISTED_FAILURES {
+            let excess = self.failures.len() + 1 - MAX_PERSISTED_FAILURES;
+            self.failures.drain(..excess);
+        }
         self.failures.push(failure);
+        self.failure_sequence = self.failure_sequence.saturating_add(1);
         self.save_failures();
     }
 
@@ -1791,7 +1824,24 @@ impl PluginHost {
 
     /// 事件回调/自动禁用失败的可读行（供控制循环增量输出；加载类失败由命令消息呈现）。
     pub fn event_failure_lines(&self) -> Vec<String> {
-        self.failures
+        let failures = self.failures_since(0);
+        failures
+            .iter()
+            .filter(|failure| {
+                failure.stage == "event"
+                    || failure.stage == "disable"
+                    || failure.stage == "permission"
+                    || failure.stage == "task"
+                    || failure.stage == "gate"
+            })
+            .map(format_failure)
+            .collect()
+    }
+
+    /// 只格式化严格晚于 `cursor` 的新失败（增量日志输出用）。
+    pub fn event_failure_lines_since(&self, cursor: u64) -> Vec<String> {
+        let failures = self.failures_since(cursor);
+        failures
             .iter()
             .filter(|failure| {
                 failure.stage == "event"
@@ -2989,5 +3039,82 @@ impl PluginControl for PluginHost {
 
     fn plugin_service_background(&mut self) -> Vec<String> {
         self.service_background()
+    }
+}
+
+#[cfg(test)]
+mod failure_history_tests {
+    use super::*;
+
+    fn make_host(path: Option<&std::path::Path>) -> PluginHost {
+        let host = PluginHost::new(Vec::new(), Box::new(StubRuntime::new()));
+        match path {
+            Some(path) => host.with_failure_store(path),
+            None => host,
+        }
+    }
+
+    #[test]
+    fn failure_window_is_bounded_and_cursor_tracks_rolling_sequence() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "atlas-plugin-failure-window-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("failures.log");
+        let mut host = make_host(Some(&store));
+        let mut cursor = host.failure_sequence();
+        for index in 0..(MAX_PERSISTED_FAILURES + 17) {
+            host.push_failure(PluginFailure {
+                plugin_id: "demo".to_owned(),
+                stage: "event",
+                message: format!("failure-{index}"),
+            });
+            let new_lines = host.event_failure_lines_since(cursor);
+            assert_eq!(
+                new_lines.len(),
+                1,
+                "每条新失败恰好增量消费一次 (index={index})"
+            );
+            assert!(
+                new_lines[0].contains(&format!("failure-{index}")),
+                "{new_lines:?}"
+            );
+            let next = host.failure_sequence();
+            assert_eq!(next, cursor + 1);
+            cursor = next;
+        }
+        assert_eq!(host.failures().len(), MAX_PERSISTED_FAILURES);
+        assert_eq!(
+            host.failure_sequence(),
+            (MAX_PERSISTED_FAILURES + 17) as u64
+        );
+        // 最旧条目已被挤出，窗口保留的是最后 200 条；消费过的游标不会重复返回。
+        let recent = host.failures_since(cursor - 3);
+        assert_eq!(recent.len(), 3);
+        assert!(recent[0].message.contains("failure-214"), "{recent:?}");
+        assert!(host.event_failure_lines_since(cursor).is_empty());
+        // 重新加载把持久化文件与历史起点对齐，且超过 200 行的旧文件也只保留最新窗口。
+        drop(host);
+        let loaded = make_host(Some(&store));
+        assert_eq!(loaded.failures().len(), MAX_PERSISTED_FAILURES);
+        assert_eq!(loaded.historical_failure_count(), MAX_PERSISTED_FAILURES);
+        assert_eq!(loaded.failure_sequence(), MAX_PERSISTED_FAILURES as u64);
+        assert_eq!(loaded.failures()[0].message, "failure-17");
+        let mut oversized = std::fs::read_to_string(&store).unwrap();
+        for index in 0..250 {
+            oversized.push_str(&format!("event\tdemo\told-{index}\n"));
+        }
+        std::fs::write(&store, oversized).unwrap();
+        let trimmed = make_host(Some(&store));
+        assert_eq!(trimmed.historical_failure_count(), MAX_PERSISTED_FAILURES);
+        assert_eq!(trimmed.failure_sequence(), MAX_PERSISTED_FAILURES as u64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

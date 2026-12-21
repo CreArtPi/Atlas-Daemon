@@ -365,7 +365,8 @@ impl NodeController {
             .as_deref_mut()
             .map(|plugins| plugins.plugin_take_permission_events())
             .unwrap_or_default();
-        for payload in permission_events.into_iter().take(32) {
+        // 队列已在上面一次取空，这里必须派发全部取出的快照；截断会让后续权限变更静默丢失。
+        for payload in permission_events {
             let event = Event::new(events::PERMISSION_CHANGED, EventPayload::Text(payload));
             let report = self.runtime.bus.dispatch(&event);
             if report.failed > 0 {
@@ -381,13 +382,6 @@ impl NodeController {
             self.plugins
                 .as_deref_mut()
                 .map(|plugins| plugins.plugin_service_rpc())
-                .unwrap_or_default(),
-        );
-        // 后台异步任务（`atlas.http_request_async`）：轮询完成结果并直接投递 `atlas.http_response`。
-        messages.extend(
-            self.plugins
-                .as_deref_mut()
-                .map(|plugins| plugins.plugin_service_background())
                 .unwrap_or_default(),
         );
         // 后台异步任务（`atlas.http_request_async`）：轮询完成结果并直接投递 `atlas.http_response`。
@@ -802,5 +796,115 @@ impl NodeController {
             }
             std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
         }
+    }
+}
+
+#[cfg(test)]
+mod plugin_side_effect_tests {
+    use super::*;
+    use crate::event::EventPayload;
+    use crate::node::NodeRuntime;
+    use crate::plugin::{PluginControl, PluginControlOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct StubPlugins {
+        permission_events: Vec<String>,
+        background_calls: Arc<AtomicUsize>,
+    }
+
+    impl PluginControl for StubPlugins {
+        fn plugin_list(&mut self) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_info(&mut self, _: &str) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_load(&mut self, _: &str) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_enable(&mut self, _: &str) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_reload(&mut self, _: &str) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_unload(&mut self, _: &str) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_disable(&mut self, _: &str) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_reloadall(&mut self) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_reload_changed(&mut self) -> PluginControlOutcome {
+            PluginControlOutcome::ok(Vec::new())
+        }
+        fn plugin_help(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+        fn plugin_counts(&mut self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn plugin_take_permission_events(&mut self) -> Vec<String> {
+            std::mem::take(&mut self.permission_events)
+        }
+        fn plugin_service_background(&mut self) -> Vec<String> {
+            self.background_calls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn drains_all_permission_events_once_and_services_background_once_per_tick() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "atlas-controller-side-effects-{}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = NodeRuntime::load(&dir).expect("load runtime");
+        let mut controller = NodeController::new(runtime);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        controller
+            .runtime
+            .bus
+            .register(
+                crate::event::events::PERMISSION_CHANGED,
+                None,
+                None,
+                Arc::new(move |event: &Event| {
+                    if matches!(&event.payload, EventPayload::Text(text) if text.starts_with("snapshot-")) {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            )
+            .expect("register listener");
+        let background_calls = Arc::new(AtomicUsize::new(0));
+        controller = controller.with_plugins(Box::new(StubPlugins {
+            permission_events: (0..65).map(|i| format!("snapshot-{i}")).collect(),
+            background_calls: Arc::clone(&background_calls),
+        }));
+
+        controller.drain_plugin_actions();
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            65,
+            "all permission events must be dispatched, not capped at 32"
+        );
+        assert_eq!(
+            background_calls.load(Ordering::SeqCst),
+            1,
+            "background service must run once per drain"
+        );
+        controller.drain_plugin_actions();
+        assert_eq!(background_calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

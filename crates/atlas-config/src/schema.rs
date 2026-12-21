@@ -317,7 +317,7 @@ impl SchemaNode {
         }
         let mut best: Option<ReloadStrategy> = None;
         let mut current = self;
-        let mut consider = |node: &SchemaNode, best: &mut Option<ReloadStrategy>| {
+        let consider = |node: &SchemaNode, best: &mut Option<ReloadStrategy>| {
             if let Some(strategy) = &node.reload_strategy {
                 let replace = match best {
                     Some(existing) => rank(strategy) >= rank(existing),
@@ -658,7 +658,7 @@ fn match_here(
             return accept(pi, ti);
         }
         // 解析一个原子（字符/类/转义）与量词
-        let (atom_end, next_pi, matcher): (usize, usize, Box<dyn Fn(char) -> bool>) =
+        let (atom_end, matcher): (usize, Box<dyn Fn(char) -> bool>) =
             if pattern[pi] == '\\' && pi + 1 < pattern.len() {
                 let ch = pattern[pi + 1];
                 let matcher: Box<dyn Fn(char) -> bool> = match ch {
@@ -667,7 +667,7 @@ fn match_here(
                     's' => Box::new(|c: char| c.is_whitespace()),
                     other => Box::new(move |c: char| c == other),
                 };
-                (pi + 2, pi + 2, matcher)
+                (pi + 2, matcher)
             } else if pattern[pi] == '[' {
                 let mut cursor = pi + 1;
                 let negate = cursor < pattern.len() && pattern[cursor] == '^';
@@ -704,7 +704,7 @@ fn match_here(
                 if cursor >= pattern.len() {
                     // 未闭合 `[`：按字面量处理
                     let literal = pattern[pi];
-                    (pi + 1, pi + 1, Box::new(move |c: char| c == literal))
+                    (pi + 1, Box::new(move |c: char| c == literal))
                 } else {
                     cursor += 1; // skip ']'
                     let matcher: Box<dyn Fn(char) -> bool> = Box::new(move |c: char| {
@@ -715,7 +715,7 @@ fn match_here(
                             hit
                         }
                     });
-                    (cursor, cursor, matcher)
+                    (cursor, matcher)
                 }
             } else {
                 let literal = pattern[pi];
@@ -724,7 +724,7 @@ fn match_here(
                 } else {
                     Box::new(move |c: char| c == literal)
                 };
-                (pi + 1, pi + 1, matcher)
+                (pi + 1, matcher)
             };
         let mut quantifier = None;
         let mut cursor = atom_end;

@@ -267,7 +267,7 @@ fn print_get(result: &ConfigGetResult, path: Option<&ConfigPath>, json_mode: boo
     if json_mode {
         return print_result(&result.to_value(), true, || {});
     }
-    if let Some(path) = path {
+    if path.is_some() {
         println!("{}", value_text(&result.value));
     } else {
         println!("{}", json::to_json_pretty(&result.value));
@@ -275,7 +275,6 @@ fn print_get(result: &ConfigGetResult, path: Option<&ConfigPath>, json_mode: boo
     if result.redacted {
         eprintln!("[config] 注意：部分 secret 字段已脱敏（[REDACTED]）");
     }
-    let _ = path;
     0
 }
 

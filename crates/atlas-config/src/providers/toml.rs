@@ -11,7 +11,7 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use crate::document::{
     ConfigDocument, ConfigEdit, ConfigFormat, ConfigSource, ConfigWarning, EditOutcome,
-    ProviderCapabilities, RewritePolicy, Span, SyntaxTree, TextEncoding, TextStyle,
+    ProviderCapabilities, RewritePolicy, SyntaxTree, TextEncoding, TextStyle,
 };
 use crate::error::{ConfigError, ConfigErrorCode, ConfigResult};
 use crate::provider::{ConfigProvider, Limits};
@@ -313,7 +313,7 @@ fn set_in_value(
         return Ok(());
     }
     match segments.first().expect("non-empty") {
-        PathSegment::Key(key) => {
+        PathSegment::Key(_) => {
             let Some(inline) = value.as_inline_table_mut() else {
                 return Err(ConfigError::new(
                     ConfigErrorCode::ConfigUnsupportedEdit,
@@ -801,6 +801,5 @@ mod tests {
         assert!(outcome.canonical);
         assert!(outcome.text.contains("[b]"));
         assert!(outcome.text.contains("x = 2"));
-        let _ = Span::new(0, 0);
     }
 }

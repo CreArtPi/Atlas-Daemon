@@ -479,12 +479,6 @@ pub fn authorize(
     operation: ConfigOperation,
     paths: &[ConfigPath],
 ) -> ConfigResult<()> {
-    if matches!(
-        principal,
-        ConfigPrincipal::Console | ConfigPrincipal::System
-    ) {
-        return Ok(());
-    }
     let plugin_id = match principal {
         ConfigPrincipal::Plugin { id, .. } => Some(id.as_str()),
         _ => None,
@@ -533,7 +527,10 @@ pub fn authorize(
                 });
                 let write_group = matches!(
                     operation,
-                    ConfigOperation::Write | ConfigOperation::Backup | ConfigOperation::Rollback
+                    ConfigOperation::Write
+                        | ConfigOperation::Backup
+                        | ConfigOperation::Rollback
+                        | ConfigOperation::Apply
                 ) && group
                     .iter()
                     .any(|perm| perm.ends_with(".write") || perm == LEGACY_CONFIG_WRITE);
@@ -583,7 +580,6 @@ pub fn authorize(
                 secret_write,
             )
         }
-        ConfigPrincipal::Console | ConfigPrincipal::System => Ok(()),
     }
 }
 
@@ -594,12 +590,6 @@ pub fn may_read_secret(
     entry: &ConfigEntry,
     path: &ConfigPath,
 ) -> bool {
-    if matches!(
-        principal,
-        ConfigPrincipal::Console | ConfigPrincipal::System
-    ) {
-        return true;
-    }
     let required = entry
         .schema
         .as_ref()
@@ -609,6 +599,7 @@ pub fn may_read_secret(
         return true;
     }
     match principal {
+        ConfigPrincipal::Console | ConfigPrincipal::System => true,
         ConfigPrincipal::Plugin { permissions, .. } => {
             permissions.iter().any(|perm| perm == CONFIG_SECRET_READ)
         }
@@ -620,7 +611,6 @@ pub fn may_read_secret(
                     None => true,
                 }
         }
-        ConfigPrincipal::Console | ConfigPrincipal::System => true,
     }
 }
 

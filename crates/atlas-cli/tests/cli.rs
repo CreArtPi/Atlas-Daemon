@@ -805,7 +805,10 @@ fn cmd_reports_unavailable_subcommands_and_rejects_non_builtin() {
 #[cfg(windows)]
 fn write_fake_server(dir: &PathBuf) -> String {
     let path = dir.join("fake_server.ps1");
-    let script = "Write-Output '[12:00:00] [Server thread/INFO]: Fake server started'\n\
+    let script = "$utf8 = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false\n\
+[Console]::InputEncoding = $utf8\n\
+[Console]::OutputEncoding = $utf8\n\
+Write-Output '[12:00:00] [Server thread/INFO]: Fake server started'\n\
 while ($true) {\n\
     $line = [Console]::In.ReadLine()\n\
     if ($line -eq $null) { break }\n\
@@ -1889,7 +1892,7 @@ fn run_with_link_reports_plugin_failures_as_node_error_events() {
     stdin.flush().unwrap();
     drop(stdin);
     let out = child.wait_with_output().expect("wait atlas-cli run --link");
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr);
     mock.finish();
     assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
@@ -7412,7 +7415,10 @@ fn run_service_uses_server_working_directory() {
     // 在 server/ 内放置假服务端；启动命令用相对脚本名，只有 cwd 为 <workdir>/server 才能启动。
     #[cfg(windows)]
     let command = {
-        let script = "Set-Content -Path cwd_marker.txt -Value 'server-cwd'\n\
+        let script = "$utf8 = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false\n\
+[Console]::InputEncoding = $utf8\n\
+[Console]::OutputEncoding = $utf8\n\
+Set-Content -Path cwd_marker.txt -Value 'server-cwd'\n\
 Write-Output '[12:00:00] [Server thread/INFO]: Custom server started'\n\
 while ($true) {\n\
     $line = [Console]::In.ReadLine()\n\
@@ -7912,7 +7918,7 @@ fn run_file_interface_disabled_by_default_with_empty_whitelist() {
     stdin.flush().unwrap();
     drop(stdin);
     let out = child.wait_with_output().expect("wait atlas-cli run --link");
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let _stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     mock.finish();
     let envelopes = state.lock().unwrap().envelopes.clone();

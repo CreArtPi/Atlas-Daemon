@@ -67,7 +67,6 @@ impl ConfigPath {
                     }
                     if !current.is_empty() || have_key {
                         segments.push(PathSegment::Key(std::mem::take(&mut current)));
-                        have_key = false;
                     } else if segments.is_empty() {
                         return Err(ConfigError::invalid_argument(format!(
                             "路径存在空段：`{raw}`"
@@ -83,7 +82,6 @@ impl ConfigPath {
                     }
                     if have_key || !current.is_empty() {
                         segments.push(PathSegment::Key(std::mem::take(&mut current)));
-                        have_key = false;
                     }
                     after_dot = false;
                     let mut digits = String::new();

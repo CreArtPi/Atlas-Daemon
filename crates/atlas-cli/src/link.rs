@@ -597,7 +597,7 @@ impl LinkHandle {
         let action = self.action_rx.try_recv().ok()?;
         let _ = self
             .pending_actions
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 Some(current.saturating_sub(1))
             });
         Some(action)

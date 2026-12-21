@@ -544,8 +544,7 @@ impl ConfigProvider for JsonProvider {
         let mut warnings = Vec::new();
         for edit in edits {
             let current = parse_document(&text, limits)?;
-            let (new_text, used_canonical) =
-                apply_one(&text, &current.value, &current.doc, edit, policy)?;
+            let (new_text, used_canonical) = apply_one(&text, &current.doc, edit, policy)?;
             if new_text.len() > limits.max_file_bytes {
                 return Err(ConfigError::new(
                     ConfigErrorCode::ConfigValueTooLarge,
@@ -615,7 +614,6 @@ fn path_error(message: impl Into<String>) -> ConfigError {
 
 fn apply_one(
     text: &str,
-    value: &ConfigValue,
     doc: &JsonDoc,
     edit: &ConfigEdit,
     policy: RewritePolicy,

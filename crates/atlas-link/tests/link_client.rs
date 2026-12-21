@@ -405,6 +405,42 @@ fn base_config(addr: &str) -> LinkConfig {
     }
 }
 
+#[test]
+fn offline_send_event_persists_immediately_and_reports_overflow_drops() {
+    let dir = std::path::PathBuf::from("target/test-tmp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("offline-outbox-{}.cbor", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+
+    let first = local_event("01ARZ3NDEKTSV4RRFFQ69G5FA1", "AAAAA");
+    let second = local_event("01ARZ3NDEKTSV4RRFFQ69G5FA2", "BBBBB");
+    let entry_size = first.encode().unwrap().len();
+    let mut client = new_client("127.0.0.1:1", |config| {
+        config.outbox_path = Some(path.clone());
+        config.outbox.max_bytes = entry_size;
+    });
+    // 没有建立连接、没有 step：仅 send_event 就应落盘，且溢出丢弃要在统计中可见。
+    client.send_event(first, now_ms()).unwrap();
+    client.send_event(second, now_ms()).unwrap();
+    assert_eq!(client.stats().events_dropped_overflow, 1);
+    assert_eq!(client.outbox().len(), 1);
+    assert_eq!(client.outbox().dropped_count(), 1);
+    drop(client);
+
+    assert!(path.exists(), "offline enqueue must create the outbox file");
+    let mut config = base_config("127.0.0.1:1");
+    config.outbox_path = Some(path.clone());
+    config.outbox.max_bytes = entry_size;
+    let reloaded = LinkClient::new(config, Box::new(ToyIdentity::new(KEY)), now_ms()).unwrap();
+    assert_eq!(reloaded.outbox().len(), 1);
+    assert_eq!(
+        reloaded.outbox().entries()[0].envelope.event_id,
+        "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+        "latest event must survive an offline process restart"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
 fn new_client(addr: &str, tweak: impl FnOnce(&mut LinkConfig)) -> LinkClient {
     let mut config = base_config(addr);
     tweak(&mut config);

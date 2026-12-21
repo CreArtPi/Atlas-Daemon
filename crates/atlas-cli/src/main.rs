@@ -73,7 +73,9 @@ use atlas_core::controller::NodeController;
 use atlas_core::event::events;
 use atlas_core::event::{Event, EventPayload, Handler};
 use atlas_core::node::{init_layout, AlwaysAllow, GateDecider, NodeRuntime};
-use atlas_core::permission::{PermissionFile, PermissionLevel, PermissionMeta};
+#[cfg(test)]
+use atlas_core::permission::PermissionFile;
+use atlas_core::permission::{PermissionLevel, PermissionMeta};
 use atlas_core::plugin::PluginControl;
 use atlas_link::identity::load_private_key;
 use atlas_plugin::host::{PluginFailure, PluginHost, RuntimeSnapshot};
@@ -83,9 +85,11 @@ use atlas_plugin::{AtlasPackage, SharedPluginHost};
 
 use atlas_link::cbor::Cbor;
 
+#[cfg(test)]
+use crate::link::PermissionPayload;
 use crate::link::{
     default_gate_timeout_ms, spawn_link, ErrorReport, InboundAction, LinkHandle, LinkOptions,
-    NodeStatusSnapshot, PermReport, PermissionPayload, QueryAnswer, ResultReport,
+    NodeStatusSnapshot, PermReport, QueryAnswer, ResultReport,
 };
 use crate::log_report::{LogDraft, LogReportOptions};
 use crate::node_log::{NodeLogOptions, NodeLogWriter};
@@ -510,8 +514,10 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
 
     let mut console_closed = false;
     // 持久化失败记录中启动时加载的历史条数：不重复打印/上报，只处理本次运行新增的失败。
+    // 游标是失败序号而非当前长度：历史记录已占用 [0, historical)，其后启动阶段
+    // 产生的失败仍应从 0 历史起点之后的序号开始上报。
     let mut printed_plugin_failures =
-        plugin_observer.with_host(|host| host.historical_failure_count());
+        plugin_observer.with_host(|host| host.historical_failure_count() as u64);
     let mut reported_plugin_failures = printed_plugin_failures;
     let mut handled_signals = 0u32;
     // 玩家名 → UUID 缓存（`usercache.json`；每 1s 最多刷新一次，避免每轮主循环读盘）。
@@ -989,20 +995,30 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
             }
         }
         // 插件事件回调失败/自动禁用：增量打印（加载类失败已随命令消息输出）。
-        let plugin_failures = plugin_observer.with_host(|host| host.event_failure_lines());
-        for line in plugin_failures.iter().skip(printed_plugin_failures) {
+        let (plugin_failures, next_printed) = plugin_observer.with_host(|host| {
+            (
+                host.event_failure_lines_since(printed_plugin_failures),
+                host.failure_sequence(),
+            )
+        });
+        for line in &plugin_failures {
             println!("[plugin] {line}");
         }
-        printed_plugin_failures = plugin_failures.len();
+        printed_plugin_failures = next_printed;
         // FR-XS-26：全部插件失败（含加载/发现/依赖/事件/自动禁用）作为 `node.error@v1`（P0）上报模块
         // （仅 `--link` 模式；未建立会话时进入 outbox，跨重连/重启续传）。
-        let all_failures = plugin_observer.with_host(|host| host.failures().to_vec());
-        for failure in all_failures.iter().skip(reported_plugin_failures) {
+        let (new_failures, next_reported) = plugin_observer.with_host(|host| {
+            (
+                host.failures_since(reported_plugin_failures),
+                host.failure_sequence(),
+            )
+        });
+        for failure in &new_failures {
             if let Some(handle) = link_handle.as_ref() {
                 handle.report_error(plugin_failure_report(failure));
             }
         }
-        reported_plugin_failures = all_failures.len();
+        reported_plugin_failures = next_reported;
         // 插件日志（`atlas.log`）：增量输出到控制台（warn/error 带级别后缀）。
         let plugin_logs = plugin_observer.with_host(|host| host.take_logs());
         for log in plugin_logs {
@@ -1550,6 +1566,7 @@ fn cmd_run(dir: &str, args: &[String]) -> i32 {
 /// `default_level` 与未知字段，头部写来源/版本/写入时刻（先写临时文件再重命名替换）。
 ///
 /// 返回 `Err((error_code, reason))`：现有文件无法解析或写入失败均报 `NP.node.write_failed`。
+#[cfg(test)]
 pub(crate) fn apply_permission_push(
     path: &std::path::Path,
     payload: &PermissionPayload,
