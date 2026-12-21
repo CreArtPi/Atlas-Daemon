@@ -797,7 +797,7 @@ fn status_lines(
     lines
 }
 
-fn save_permissions(runtime: &NodeRuntime, source: &CommandSource) -> Result<String, String> {
+fn save_permissions(runtime: &mut NodeRuntime, source: &CommandSource) -> Result<String, String> {
     let path = runtime.layout.permission_yml();
     let text = runtime.permissions.to_yaml();
     if runtime.config_backend().is_some() {
@@ -821,8 +821,12 @@ fn reload_config(runtime: &mut NodeRuntime) -> Result<String, String> {
 
 fn reload_permission(runtime: &mut NodeRuntime) -> Result<String, String> {
     let path = runtime.layout.permission_yml();
+    // 文本必须来自磁盘（`!!atlas reload permission` 的语义是重新装载手改文件）；
+    // 从 Hub 快照仅取当前 revision，供之后整文档写回做 CAS，避免沿用过期的启动版本。
     let text = runtime.read_permission_text()?;
+    let (_, revision) = runtime.read_permission_snapshot()?;
     runtime.permissions = PermissionFile::parse(&text).map_err(|e| e.to_string())?;
+    runtime.adopt_permission_revision(revision);
     Ok(path.display().to_string())
 }
 

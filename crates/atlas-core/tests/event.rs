@@ -363,7 +363,6 @@ fn async_listener_is_awaited_on_blocking_event_and_modifies_payload() {
         events::SERVER_STOP,
         EventPayload::Text("before".to_owned()),
     ));
-    let async_event = Arc::clone(&event);
     bus.register_async(
         events::SERVER_STOP,
         Some(100),
@@ -378,7 +377,6 @@ fn async_listener_is_awaited_on_blocking_event_and_modifies_payload() {
     )
     .unwrap();
     let sync_log = Arc::clone(&log);
-    let sync_event = Arc::clone(&event);
     bus.register(
         events::SERVER_STOP,
         Some(200),
@@ -389,7 +387,6 @@ fn async_listener_is_awaited_on_blocking_event_and_modifies_payload() {
                 EventPayload::Text("after-async".to_owned()),
                 "阻塞型事件必须等待异步监听器完成后再执行后续监听器"
             );
-            let _ = &sync_event;
             sync_log.lock().unwrap().push(200);
         }),
     )

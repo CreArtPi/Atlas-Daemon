@@ -220,6 +220,8 @@ pub struct LinkStats {
     pub events_sent: u64,
     pub events_acked: u64,
     pub events_expired: u64,
+    /// 因 outbox 满且采用 `DropOldestLowest` 策略而被淘汰的事件数量。
+    pub events_dropped_overflow: u64,
     pub events_received: u64,
     pub events_deduplicated: u64,
     pub gate_requests: u64,
@@ -412,7 +414,11 @@ impl LinkClient {
         self.outbox
             .push(envelope, now_ms, &mut dropped)
             .map_err(LinkError::Outbox)?;
+        self.stats.events_dropped_overflow += dropped.len() as u64;
         self.outbox_dirty = true;
+        // 离线时 `step` 会在连接阶段提前返回；入队本身必须立即持久化，
+        // 否则进程在下次成功联网前退出会丢失刚入队的事件。
+        self.persist_outbox()?;
         Ok(())
     }
 

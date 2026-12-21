@@ -559,7 +559,7 @@ fn game_chat_commands_are_routed_and_replied_via_tell() {
         }
         assert!(
             start.elapsed() < Duration::from_millis(5_000),
-            "timeout waiting for tell echoes; seen={echoed}"
+            "timeout waiting for tell echoes; seen={echoed}; chat_outputs={chat_outputs:?}"
         );
         thread::sleep(Duration::from_millis(5));
     }

@@ -374,6 +374,9 @@ pub struct NodeRuntime {
     online_players: BTreeSet<String>,
     /// Phase 2：旧配置写路径桥（`config.yml`/`permission.yml` 经 ConfigService 写入）；`None` = 旧文件写回。
     config_backend: Option<Arc<dyn ConfigHubBridge>>,
+    /// 最近一次装载/成功写入时 `atlas.permission` 的 Hub revision。整文档写回必须以此做 CAS，
+    /// 防止用启动时缓存的旧权限覆盖 `config refresh` 已采纳的外部新版本。
+    permission_revision: Option<u64>,
 }
 
 fn merge_report(total: &mut DispatchReport, part: DispatchReport) {
@@ -443,6 +446,7 @@ impl NodeRuntime {
             pending_chat: Vec::new(),
             online_players: BTreeSet::new(),
             config_backend: None,
+            permission_revision: None,
         })
     }
 
@@ -460,7 +464,8 @@ impl NodeRuntime {
         crate::migration::migrate_node_files(layout.workdir()).map_err(NodeError::Migration)?;
         let config_text = backend.prepare_node_config().map_err(NodeError::Hub)?;
         let config = Config::parse(&config_text)?;
-        let permission_text = backend.read_permission().map_err(NodeError::Hub)?;
+        let (permission_text, permission_revision) =
+            backend.read_permission_snapshot().map_err(NodeError::Hub)?;
         let permissions = PermissionFile::parse(&permission_text)?;
         let runtime = Self {
             layout,
@@ -470,6 +475,7 @@ impl NodeRuntime {
             pending_chat: Vec::new(),
             online_players: BTreeSet::new(),
             config_backend: Some(backend.clone()),
+            permission_revision,
         };
         // 启动装载：清 pending 并标记 atlas.node applied（失败不阻止启动；下一次写/审计可见）。
         let _ = backend.mark_startup_applied();
@@ -483,17 +489,46 @@ impl NodeRuntime {
 
     /// 写回权限文件全文：有 Hub 桥时经 ConfigService（原子写/历史/审计）；否则旧 `fs::write`。
     pub fn persist_permission_text(
-        &self,
+        &mut self,
         text: &str,
         actor: &str,
         principal: &str,
         source: &str,
     ) -> Result<(), String> {
-        match &self.config_backend {
-            Some(backend) => backend.write_permission(text, actor, principal, source),
+        match self.config_backend.clone() {
+            Some(backend) => {
+                let revision = backend.write_permission_checked(
+                    text,
+                    actor,
+                    principal,
+                    source,
+                    self.permission_revision,
+                )?;
+                self.permission_revision = revision;
+                Ok(())
+            }
             None => {
                 fs::write(self.layout.permission_yml(), text).map_err(|error| error.to_string())
             }
+        }
+    }
+
+    /// 原子读取权限原文和 revision；旧式无桥运行时返回 `None` revision。
+    pub fn read_permission_snapshot(&self) -> Result<(String, Option<u64>), String> {
+        match &self.config_backend {
+            Some(backend) => backend.read_permission_snapshot(),
+            None => Ok((
+                fs::read_to_string(self.layout.permission_yml())
+                    .map_err(|error| error.to_string())?,
+                None,
+            )),
+        }
+    }
+
+    /// 在成功装载一份权限快照后更新 Hub 基线，使下一次整文档写回基于刚装载的版本。
+    pub fn adopt_permission_revision(&mut self, revision: Option<u64>) {
+        if self.config_backend.is_some() {
+            self.permission_revision = revision;
         }
     }
 
@@ -519,10 +554,9 @@ impl NodeRuntime {
     /// 读取权限文件文本（优先经 Hub 适配器，保持与 `atlas.permission` 一致）。
     pub fn read_permission_text(&self) -> Result<String, String> {
         match &self.config_backend {
+            // 显式 reload 必须重新读磁盘，不能只读 ConfigService 启动时的内存快照。
             Some(backend) => backend.read_permission(),
-            None => {
-                fs::read_to_string(self.layout.permission_yml()).map_err(|error| error.to_string())
-            }
+            None => fs::read_to_string(self.layout.permission_yml()).map_err(|e| e.to_string()),
         }
     }
 

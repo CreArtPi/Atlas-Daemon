@@ -20,6 +20,7 @@
 //! 说明：模块侧在节点离线期间对权限变更的排队/最终一致性由模块负责（本仓库仅节点端）；节点侧保证
 //! 「待写入只保留最新、整表覆盖、写入恢复后补写、撤销不会因旧待应用回滚」。
 
+#[cfg(test)]
 use std::path::Path;
 
 use atlas_core::config::Config;
@@ -287,6 +288,7 @@ impl PendingPermissions {
     }
 
     /// 尝试补写待应用载荷；无待应用返回 `None`；成功后清除待应用并返回被写入条目。
+    #[cfg(test)]
     pub fn retry(
         &mut self,
         path: &Path,

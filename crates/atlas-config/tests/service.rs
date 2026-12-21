@@ -688,3 +688,135 @@ fn apply_document_canonical_and_patch_multiple_keys() {
     assert!(text.contains("handler: vanilla"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn apply_requires_write_grant_not_read_grant() {
+    let dir = temp_dir("apply-grant");
+    write_node_files(&dir);
+    fs::create_dir_all(dir.join("config").join("demo")).unwrap();
+    fs::write(
+        dir.join("config").join("demo").join("config.yml"),
+        "greeting: hello\n",
+    )
+    .unwrap();
+    let (service, audit) = open_service(&dir);
+    let console = ConfigContext::console();
+    let schema = ConfigSchema::parse_yaml(
+        "schema_version: 1\ntype: object\nadditional_properties: true\nproperties:\n  greeting: { type: string }\n",
+    )
+    .unwrap();
+    service
+        .register(
+            &console,
+            RegisterRequest {
+                id: ConfigId::parse("plugin.demo.config").unwrap(),
+                name: "Demo config".to_owned(),
+                description: None,
+                category: ConfigCategory::Plugin,
+                source: ConfigSource::File {
+                    root: SourceRoot::Workdir,
+                    relative_path: "config/demo/config.yml".to_owned(),
+                    format: atlas_config::document::ConfigFormat::Yaml,
+                },
+                schema: Some(schema),
+                capabilities: ConfigCapabilities::standard(true),
+                registered_by: RegistrationOrigin::User,
+            },
+        )
+        .unwrap();
+
+    // 读权限不能代替写权限：config.apply + 只读 grant 不能把待重启变更标记为已应用。
+    let reader = ConfigContext::new(ConfigPrincipal::plugin_with_grants(
+        "demo",
+        vec!["config.apply".to_owned()],
+        vec![ConfigGrant::new(
+            "plugin.demo.config",
+            vec!["*".to_owned()],
+            vec!["greeting".to_owned()],
+        )],
+    ));
+    let err = service
+        .mark_applied(
+            &reader,
+            "plugin.demo.config",
+            atlas_config::service::ApplyMode::Startup,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ConfigErrorCode::ConfigPermissionDenied, "{err}");
+    assert!(audit
+        .records()
+        .iter()
+        .any(|r| r.action == "config.apply" && r.result == "denied"));
+
+    let writer = ConfigContext::new(ConfigPrincipal::plugin_with_grants(
+        "demo",
+        vec!["config.apply".to_owned()],
+        vec![ConfigGrant::new(
+            "plugin.demo.config",
+            vec!["*".to_owned()],
+            vec!["*".to_owned()],
+        )],
+    ));
+    let ok = service
+        .mark_applied(
+            &writer,
+            "plugin.demo.config",
+            atlas_config::service::ApplyMode::Startup,
+        )
+        .unwrap();
+    assert!(ok.applied);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_rejects_conflicting_inputs_and_unrepresentable_property_values() {
+    let dir = temp_dir("validate-invalid-input");
+    write_node_files(&dir);
+    fs::create_dir_all(dir.join("server")).unwrap();
+    fs::write(dir.join("server").join("server.properties"), "motd=Hello\n").unwrap();
+    let (service, _audit) = open_service(&dir);
+    let ctx = ConfigContext::console();
+
+    // 同时给整文档与 patch 会静默忽略其中一个，必须拒绝为参数错误。
+    let patch = [(
+        ConfigPath::parse("motd").unwrap(),
+        ConfigValue::Str("Hi".to_owned()),
+    )];
+    let error = service
+        .validate(
+            &ctx,
+            "minecraft.server.properties",
+            Some("motd=Hi\n"),
+            Some(&patch),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        ConfigErrorCode::ConfigInvalidArgument,
+        "{error}"
+    );
+    assert!(
+        error.message.contains("candidate") && error.message.contains("patch"),
+        "{error}"
+    );
+
+    // Properties 只能表示标量：数组不可表示，不能退回原值后做“校验成功”的假象。
+    let invalid_patch = [(
+        ConfigPath::parse("motd").unwrap(),
+        ConfigValue::List(vec![ConfigValue::Int(1)]),
+    )];
+    let error = service
+        .validate(
+            &ctx,
+            "minecraft.server.properties",
+            None,
+            Some(&invalid_patch),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        ConfigErrorCode::ConfigInvalidArgument,
+        "{error}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

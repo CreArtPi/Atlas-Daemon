@@ -4,13 +4,13 @@
 //! 进程内 + 跨进程锁、Schema 校验、secret 脱敏、dry-run、历史/备份/回滚。
 //! 所有调用方（CLI；Phase 3 插件；Phase 4 远程）都经本服务，不各自实现文件读写。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 use atlas_core::config::{Config, ConfigValue};
 use sha2::{Digest, Sha256};
@@ -32,10 +32,7 @@ use crate::registry::{
     RegisterRequest, RegistrationOrigin,
 };
 use crate::schema::{default_for_path, validate_value, ConfigSchema};
-use crate::value::{
-    delete_value, diff_values, get_value, normalize_path_for_format, set_value, ConfigPath,
-    ValueDiff,
-};
+use crate::value::{diff_values, get_value, normalize_path_for_format, ConfigPath, ValueDiff};
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -635,10 +632,9 @@ struct Inner {
     state_dir: PathBuf,
     options: ConfigHubOptions,
     audit: Arc<dyn ConfigAuditSink>,
-    providers: ProviderRegistry,
+    providers: RwLock<ProviderRegistry>,
     state: Mutex<ServiceState>,
     events: Mutex<Vec<ConfigEvent>>,
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 /// 统一配置服务（共享句柄：`Arc<ConfigService>`）。
@@ -689,10 +685,9 @@ impl ConfigService {
                 state_dir,
                 options,
                 audit,
-                providers: ProviderRegistry::builtin(),
+                providers: RwLock::new(ProviderRegistry::builtin()),
                 state: Mutex::new(ServiceState::default()),
                 events: Mutex::new(Vec::new()),
-                locks: Mutex::new(HashMap::new()),
             }),
         };
         service.bootstrap()?;
@@ -711,12 +706,23 @@ impl ConfigService {
         &self.inner.state_dir
     }
 
-    /// 注册自定义 Provider（Phase 1 接口；生态适配器在 Phase 5）。
+    /// 注册或替换一个格式 Provider；后续读取/校验/编辑立即使用新的注册表。
+    /// 重复注册同一种格式以最后一次为准。
     pub fn register_provider(&self, provider: Arc<dyn ConfigProvider>) {
-        // 内部 ProviderRegistry 未加锁；在打开前通过 `open_with_providers` 注入更安全。
-        // 为保证安全，这里仅允许在启动早期调用（测试/嵌入方单线程）；通过内部可变性不可行。
-        // 实际实现：重新创建 registry 不现实；提供静态入口 `open_with_providers`。
-        let _ = provider;
+        self.inner
+            .providers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .register(provider);
+    }
+
+    /// 取当前已注册的格式 Provider；读锁只用于克隆 `Arc`，不跨解析/写文件持有。
+    fn provider(&self, format: &ConfigFormat) -> ConfigResult<Arc<dyn ConfigProvider>> {
+        self.inner
+            .providers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .require(format)
     }
 
     // ---------------- 初始化/状态 ----------------
@@ -983,7 +989,7 @@ impl ConfigService {
         })?;
         let (text, encoding) = decode_text(&bytes, &entry.format)?;
         let hash = sha256_hex(&bytes);
-        let provider = self.inner.providers.require(&entry.format)?;
+        let provider = self.provider(&entry.format)?;
         let limits = self.inner.options.limits();
         let load_result = provider.load(&entry.source, &text, encoding, &limits);
         let previous = saved;
@@ -1119,11 +1125,11 @@ impl ConfigService {
                                 .load(&entry.source, &previous_text, previous_encoding, &limits)
                                 .ok()
                         });
-                    let mut external_changed_paths: Vec<String> = Vec::new();
-                    let mut external_diff: Option<ConfigValue> = None;
-                    if let Some(old_doc) = previous_doc {
+                    let (external_changed_paths, external_diff) = if let Some(old_doc) =
+                        previous_doc
+                    {
                         let diff = diff_values(&old_doc.root, &doc.root);
-                        external_changed_paths = diff.changed_paths();
+                        let changed_paths = diff.changed_paths();
                         let strategy =
                             pending_from_strategy(entry.schema.as_ref(), &diff_paths(&diff));
                         entry.pending_apply = strategy.and_then(|strategy| match strategy {
@@ -1137,11 +1143,14 @@ impl ConfigService {
                             }),
                             ReloadStrategy::None => None,
                         });
-                        external_diff = Some(diff_to_value_redacted(entry.schema.as_ref(), &diff));
+                        (
+                            changed_paths,
+                            Some(diff_to_value_redacted(entry.schema.as_ref(), &diff)),
+                        )
                     } else {
                         // 无上一快照可比较：保守按根策略（已在 revision 计算时置 pending）并标 `*`。
-                        external_changed_paths = vec!["*".to_owned()];
-                    }
+                        (vec!["*".to_owned()], None)
+                    };
                     let record = self.history_record(
                         &entry,
                         previous_revision,
@@ -1353,6 +1362,27 @@ impl ConfigService {
         })
     }
 
+    /// 原子读取配置原文及 revision（同一次状态快照）。供需要“读取—修改—按旧 revision
+    /// 写回”的旧格式适配器做乐观并发控制；普通调用方优先使用结构化 `get`。
+    pub fn read_raw_text(&self, ctx: &ConfigContext, id: &str) -> ConfigResult<(String, u64)> {
+        let config_id = ConfigId::parse(id)?;
+        let runtime = self.runtime_entry(&config_id)?;
+        if let Err(error) = permissions::authorize(
+            &ctx.principal,
+            &self.inner.options.remote,
+            &runtime.entry,
+            ConfigOperation::Read,
+            &[],
+        ) {
+            self.audit(ctx, "config.read_text", id, "denied");
+            return Err(error.with_config_id(id));
+        }
+        let doc = runtime.doc.as_ref().ok_or_else(|| {
+            ConfigError::new(ConfigErrorCode::ConfigNotFound, "配置未加载").with_config_id(id)
+        })?;
+        Ok((doc.original.clone(), runtime.entry.revision))
+    }
+
     pub fn validate(
         &self,
         ctx: &ConfigContext,
@@ -1361,23 +1391,26 @@ impl ConfigService {
         patch: Option<&[(ConfigPath, ConfigValue)]>,
     ) -> ConfigResult<ValidationResult> {
         let config_id = ConfigId::parse(id)?;
+        if candidate.is_some() && patch.is_some() {
+            return Err(ConfigError::invalid_argument(
+                "candidate 与 patch 不能同时提供（请选择整文档校验或增量 patch 校验）",
+            )
+            .with_config_id(id));
+        }
         let entry = self.entry_or_err(&config_id)?;
         let operation = if patch.is_some() {
             ConfigOperation::Write
         } else {
             ConfigOperation::Read
         };
-        let paths: Vec<ConfigPath> = patch
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|(path, _)| {
-                        normalize_service_path(Some(path.clone()), &entry.format)
-                            .unwrap_or_else(ConfigPath::root)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut paths = Vec::new();
+        if let Some(items) = patch {
+            for (path, _) in items {
+                let normalized = checked_service_path(path.clone(), &entry.format)
+                    .map_err(|error| error.with_config_id(id))?;
+                paths.push(normalized);
+            }
+        }
         permissions::authorize(
             &ctx.principal,
             &self.inner.options.remote,
@@ -1386,7 +1419,7 @@ impl ConfigService {
             &paths,
         )
         .map_err(|error| error.with_config_id(id))?;
-        let provider = self.inner.providers.require(&entry.format)?;
+        let provider = self.provider(&entry.format)?;
         let limits = self.inner.options.limits();
         let (value, warnings) = if let Some(text) = candidate {
             if text.len() > limits.max_file_bytes {
@@ -1409,15 +1442,15 @@ impl ConfigService {
                 let current = provider
                     .load(&entry.source, &doc.original, doc.encoding, &limits)
                     .map_err(|error| error.with_config_id(id))?;
-                let edits: Vec<ConfigEdit> = patch
-                    .iter()
-                    .map(|(path, value)| ConfigEdit::Set {
-                        path: normalize_service_path(Some(path.clone()), &entry.format)
-                            .unwrap_or_else(ConfigPath::root),
+                let mut edits = Vec::with_capacity(patch.len());
+                for (path, value) in patch {
+                    edits.push(ConfigEdit::Set {
+                        path: checked_service_path(path.clone(), &entry.format)
+                            .map_err(|error| error.with_config_id(id))?,
                         value: normalize_value_for_format(entry.format.clone(), value.clone())
-                            .unwrap_or_else(|_| value.clone()),
-                    })
-                    .collect();
+                            .map_err(|error| error.with_config_id(id))?,
+                    });
+                }
                 let outcome = provider
                     .apply_edits(&current, &edits, RewritePolicy::PreserveOnly, &limits)
                     .map_err(|error| error.with_config_id(id))?;
@@ -1494,7 +1527,7 @@ impl ConfigService {
         } else {
             self.read_snapshot(id, &entry, to)?
         };
-        let provider = self.inner.providers.require(&entry.format)?;
+        let provider = self.provider(&entry.format)?;
         let limits = self.inner.options.limits();
         let from_doc = provider
             .load(
@@ -1983,9 +2016,9 @@ impl ConfigService {
         let mut pending = pending_before.clone();
         let mut applied = false;
         let mut already_applied = false;
-        let mut apply_state = "not_applied";
+        let apply_state;
         let mut reload_strategy: Option<String> = None;
-        let mut message: String;
+        let message: String;
         match mode {
             ApplyMode::Reload => match &pending_before {
                 Some(PendingApply::PendingRestart { .. }) => {
@@ -2349,7 +2382,6 @@ impl ConfigService {
             Mutation::Delete { .. } => "config.delete",
             Mutation::Patch { .. } => "config.patch",
             Mutation::ApplyDocument { .. } | Mutation::ApplyText { .. } => "config.apply",
-            Mutation::Reset { .. } => "config.reset",
         };
         let target = audit_target(id, mutation_target_path(&mutation).as_ref());
         match self.mutate_inner(
@@ -2433,8 +2465,7 @@ impl ConfigService {
             | Mutation::Delete { .. }
             | Mutation::Patch { .. }
             | Mutation::ApplyDocument { .. }
-            | Mutation::ApplyText { .. }
-            | Mutation::Reset { .. } => ConfigOperation::Write,
+            | Mutation::ApplyText { .. } => ConfigOperation::Write,
         };
         let paths: Vec<ConfigPath> = mutation_paths(&mutation, &entry.format);
         // 权限（含 secret；写整个文档时 paths 传 root）
@@ -2546,7 +2577,7 @@ impl ConfigService {
             .with_revisions(Some(entry.revision), expected_revision));
         }
         let (text, encoding) = decode_text(&fresh_bytes, &entry.format)?;
-        let provider = self.inner.providers.require(&entry.format)?;
+        let provider = self.provider(&entry.format)?;
         let limits = self.inner.options.limits();
         let current_doc = provider
             .load(&entry.source, &text, encoding, &limits)
@@ -2565,7 +2596,7 @@ impl ConfigService {
                 (supplied.clone(), Vec::new())
             }
             Mutation::ApplyDocument { .. } => {
-                let (edits, _) = build_edits(&mutation, &entry.format, entry.schema.as_ref())?;
+                let (edits, _) = build_edits(&mutation, &entry.format)?;
                 let outcome = provider
                     .apply_edits(&current_doc, &edits, RewritePolicy::Canonical, &limits)
                     .map_err(|error| {
@@ -2576,7 +2607,7 @@ impl ConfigService {
                 (outcome.text, outcome.warnings)
             }
             _ => {
-                let (edits, _) = build_edits(&mutation, &entry.format, entry.schema.as_ref())?;
+                let (edits, _) = build_edits(&mutation, &entry.format)?;
                 let outcome = provider
                     .apply_edits(&current_doc, &edits, rewrite_policy, &limits)
                     .map_err(|error| {
@@ -3075,7 +3106,7 @@ impl ConfigService {
             .with_revisions(Some(entry.revision), expected_revision));
         }
         let (current_text, encoding) = decode_text(&fresh_bytes, &entry.format)?;
-        let provider = self.inner.providers.require(&entry.format)?;
+        let provider = self.provider(&entry.format)?;
         let limits = self.inner.options.limits();
         let current_doc = provider
             .load(&entry.source, &current_text, encoding, &limits)
@@ -3314,6 +3345,10 @@ impl ConfigService {
             let Some(path) = self.entry_path_str(&id)? else {
                 continue;
             };
+            // 先取得写锁，再读取缓存快照和磁盘内容：避免“锁外读旧缓存 → 其他线程提交 →
+            // 本线程拿到锁后用旧 revision/hash 覆盖”的 TOCTOU。hash 快路径也必须在锁内，
+            // 否则可能把另一写线程刚提交的新 hash 误判为未变化。
+            let _file_lock = self.acquire_file_lock(&ConfigId::parse(&id)?)?;
             let (entry, old_doc) = {
                 let state = self
                     .inner
@@ -3408,7 +3443,6 @@ impl ConfigService {
                 }
                 continue;
             }
-            let _file_lock = self.acquire_file_lock(&ConfigId::parse(&id)?)?;
             let (text, encoding) = match decode_text(&bytes, &entry.format) {
                 Ok(value) => value,
                 Err(error) => {
@@ -3423,7 +3457,7 @@ impl ConfigService {
                     continue;
                 }
             };
-            let provider = self.inner.providers.require(&entry.format)?;
+            let provider = self.provider(&entry.format)?;
             let limits = self.inner.options.limits();
             match provider.load(&entry.source, &text, encoding, &limits) {
                 Ok(doc) => {
@@ -3455,8 +3489,7 @@ impl ConfigService {
                     let strategy = pending_from_strategy(entry.schema.as_ref(), &diff_paths(&diff));
                     let new_pending =
                         merge_pending(entry.pending_apply.clone(), strategy, new_revision);
-                    let _ =
-                        self.write_snapshot_with_revision(&id, &entry.format, new_revision, &bytes);
+                    self.write_snapshot_with_revision(&id, &entry.format, new_revision, &bytes)?;
                     {
                         let mut state = self
                             .inner
@@ -3501,7 +3534,7 @@ impl ConfigService {
                         Some((&ctx.request_id, &ctx.trace_id)),
                         "external_changed",
                     );
-                    let _ = self.write_history(&id, new_revision, &record);
+                    self.write_history(&id, new_revision, &record)?;
                     self.audit(ctx, "config.external_changed", &id, "ok");
                     let mut event = ConfigEvent::new(
                         ConfigEventKind::ExternalChanged,
@@ -4102,16 +4135,12 @@ impl ConfigService {
 }
 
 // ---------------- 文件锁 ----------------
-// 写互斥统一使用锁文件（跨进程 + 同进程多线程均经 `create_new` 串行化）。
+// 写互斥使用操作系统对同一锁文件的独占锁（跨进程 + 同进程多线程）。
+// 锁文件保留在磁盘上，由内核在句柄关闭或进程退出时自动释放，避免通过删除旧文件破锁：
+// 删除后其他进程会在新 inode 上创建一把不同的锁，导致旧持有者与新持有者并发写入。
 
 struct FileLock {
-    path: PathBuf,
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+    _file: fs::File,
 }
 
 fn acquire_file_lock_at(path: &Path, timeout: Duration) -> ConfigResult<FileLock> {
@@ -4123,34 +4152,30 @@ fn acquire_file_lock_at(path: &Path, timeout: Duration) -> ConfigResult<FileLock
             )
         })?;
     }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| {
+            ConfigError::new(
+                ConfigErrorCode::ConfigWriteFailed,
+                format!("打开配置锁文件失败：{error}"),
+            )
+        })?;
     let started = std::time::Instant::now();
     loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(mut file) => {
+        match file.try_lock() {
+            Ok(()) => {
+                // 锁内写入仅用于诊断；锁文件本身不删除。
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
                 let _ = writeln!(file, "pid={} ts_ms={}", std::process::id(), now_ms());
                 let _ = file.sync_all();
-                return Ok(FileLock {
-                    path: path.to_path_buf(),
-                });
+                return Ok(FileLock { _file: file });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                // 陈旧锁：超过 30 秒未释放则清理
-                if let Ok(metadata) = fs::metadata(path) {
-                    if let Ok(modified) = metadata.modified() {
-                        if modified
-                            .elapsed()
-                            .map(|elapsed| elapsed > Duration::from_secs(30))
-                            .unwrap_or(false)
-                        {
-                            let _ = fs::remove_file(path);
-                            continue;
-                        }
-                    }
-                }
+            Err(fs::TryLockError::WouldBlock) => {
                 if started.elapsed() >= timeout {
                     return Err(ConfigError::new(
                         ConfigErrorCode::ConfigConcurrentModification,
@@ -4163,7 +4188,7 @@ fn acquire_file_lock_at(path: &Path, timeout: Duration) -> ConfigResult<FileLock
             Err(error) => {
                 return Err(ConfigError::new(
                     ConfigErrorCode::ConfigWriteFailed,
-                    format!("获取配置写锁失败：{error}"),
+                    format!("获取配置写锁失败（当前平台可能不支持文件锁）：{error}"),
                 ));
             }
         }
@@ -4371,17 +4396,12 @@ enum Mutation {
     ApplyText {
         text: String,
     },
-    Reset {
-        path: ConfigPath,
-    },
 }
 
 impl Mutation {
     fn target_path(&self) -> Option<&ConfigPath> {
         match self {
-            Mutation::Set { path, .. } | Mutation::Delete { path } | Mutation::Reset { path } => {
-                Some(path)
-            }
+            Mutation::Set { path, .. } | Mutation::Delete { path } => Some(path),
             Mutation::Patch { items } => items.first().map(|(path, _)| path),
             Mutation::ApplyDocument { .. } | Mutation::ApplyText { .. } => None,
         }
@@ -4398,7 +4418,6 @@ fn mutation_operation(mutation: &Mutation) -> &'static str {
         Mutation::Delete { .. } => "delete",
         Mutation::Patch { .. } => "patch",
         Mutation::ApplyDocument { .. } | Mutation::ApplyText { .. } => "apply",
-        Mutation::Reset { .. } => "reset",
     }
 }
 
@@ -4407,7 +4426,7 @@ fn mutation_paths(mutation: &Mutation, format: &ConfigFormat) -> Vec<ConfigPath>
         normalize_service_path(Some(path.clone()), format).unwrap_or_else(ConfigPath::root)
     };
     match mutation {
-        Mutation::Set { path, .. } | Mutation::Delete { path } | Mutation::Reset { path } => {
+        Mutation::Set { path, .. } | Mutation::Delete { path } => {
             vec![normalize(path)]
         }
         Mutation::Patch { items } => items.iter().map(|(path, _)| normalize(path)).collect(),
@@ -4421,6 +4440,16 @@ fn normalize_service_path(path: Option<ConfigPath>, format: &ConfigFormat) -> Op
         normalize_path_for_format(path.raw(), format.clone()).ok()
     } else {
         Some(path)
+    }
+}
+
+/// `validate` 使用的严格路径规范化：非法路径/不可表示值必须返回参数错误，
+/// 不能退回 root 或原值后得到看似有效的校验结果。
+fn checked_service_path(path: ConfigPath, format: &ConfigFormat) -> ConfigResult<ConfigPath> {
+    if matches!(format, ConfigFormat::Properties) {
+        normalize_path_for_format(path.raw(), format.clone())
+    } else {
+        Ok(path)
     }
 }
 
@@ -4449,7 +4478,6 @@ fn normalize_value_for_format(
 fn build_edits(
     mutation: &Mutation,
     format: &ConfigFormat,
-    schema: Option<&ConfigSchema>,
 ) -> ConfigResult<(Vec<ConfigEdit>, RewritePolicy)> {
     let normalize_path = |path: &ConfigPath| {
         normalize_service_path(Some(path.clone()), format).unwrap_or_else(ConfigPath::root)
@@ -4500,16 +4528,6 @@ fn build_edits(
             };
             vec![ConfigEdit::SetDocument { value }]
         }
-        Mutation::Reset { path } => {
-            let normalized = normalize_path(path);
-            match default_for_path(schema, &normalized) {
-                Some(value) => vec![ConfigEdit::Set {
-                    path: normalized,
-                    value: normalize_value(&value)?,
-                }],
-                None => vec![ConfigEdit::Delete { path: normalized }],
-            }
-        }
     };
     Ok((edits, RewritePolicy::PreserveOnly))
 }
@@ -4520,7 +4538,7 @@ fn pending_from_strategy(
 ) -> Option<ReloadStrategy> {
     let schema = schema?;
     let mut best: Option<ReloadStrategy> = None;
-    let mut rank = |strategy: &ReloadStrategy| -> u8 {
+    let rank = |strategy: &ReloadStrategy| -> u8 {
         match strategy {
             ReloadStrategy::None => 0,
             ReloadStrategy::HotReload => 1,
@@ -4614,11 +4632,6 @@ fn audit_target(id: &str, path: Option<&ConfigPath>) -> String {
         Some(path) if !path.is_root() => format!("{id}#{}", path.display()),
         _ => id.to_owned(),
     }
-}
-
-fn actor_parts(principal: &ConfigPrincipal) -> (String, String) {
-    let (_, actor, principal) = audit_identity(principal);
-    (actor, principal)
 }
 
 fn suggested_permissions(id: &ConfigId, category: &ConfigCategory) -> ConfigPermissions {

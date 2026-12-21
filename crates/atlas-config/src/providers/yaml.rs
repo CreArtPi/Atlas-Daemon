@@ -132,13 +132,6 @@ fn leading_spaces_at(text: &str, line_start: usize) -> String {
     text[line_start..index].to_owned()
 }
 
-fn line_end_after(text: &str, position: usize) -> usize {
-    match text[position..].find('\n') {
-        Some(offset) => position + offset + 1,
-        None => text.len(),
-    }
-}
-
 fn format_error(message: impl Into<String>) -> ConfigError {
     ConfigError::new(ConfigErrorCode::ConfigParseError, message.into())
 }
@@ -593,7 +586,6 @@ impl<'a> Parser<'a> {
                             .trim_start()
                             .starts_with('#')
                     {
-                        let end = value_start + consumed;
                         let node = YamlNode {
                             end_line_next: line.next_start,
                             ..node
@@ -648,7 +640,7 @@ impl<'a> Parser<'a> {
 
     fn parse_block_scalar(
         &self,
-        mut index: usize,
+        index: usize,
         parent_indent: usize,
         folded: bool,
     ) -> ConfigResult<(String, usize, usize)> {
@@ -1280,13 +1272,11 @@ fn parse_flow(
                 return Err(unsupported("YAML 锚点/别名/标签/合并键暂不支持"));
             }
             let value = finalize_scalar(trimmed)?;
-            let end = scalar_start + trimmed.len();
-            index = end;
             YamlNode {
                 kind: YamlKind::Scalar(value),
-                span: Span::new(scalar_start, end),
+                span: Span::new(scalar_start, scalar_start + trimmed.len()),
                 flow: false,
-                end_line_next: end,
+                end_line_next: scalar_start + trimmed.len(),
             }
         }
     };

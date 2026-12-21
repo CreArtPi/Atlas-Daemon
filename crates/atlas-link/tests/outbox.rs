@@ -325,3 +325,30 @@ fn inbox_dedupes_within_sliding_window() {
     assert!(inbox.is_empty());
     assert_eq!(inbox.purge(2_000), 0);
 }
+
+#[test]
+fn inbox_accept_bounds_unique_history_without_explicit_purge() {
+    let mut generator = UlidGenerator::with_seed(17);
+    let window = 100u64;
+    let mut inbox = Inbox::new(window);
+    // 每个时间点都是不同 event_id（自然生成）且时间持续前进 10 个窗口。
+    // 未显式调用 purge 时也必须在每个窗口清理过期条目；两次清理之间最多新增一个窗口的条目，
+    // 因而表大小受“每窗口事件数 × 2”约束，不能随运行时间无限增长。
+    for tick in 0..(window * 10) {
+        let envelope = make_envelope(&mut generator, "node-1", tick as usize, "P1");
+        assert!(inbox.accept(&envelope, tick).unwrap());
+        assert!(
+            inbox.len() <= (window * 2) as usize,
+            "tick={tick} len={}",
+            inbox.len()
+        );
+    }
+    assert!(inbox.len() <= (window * 2) as usize, "len={}", inbox.len());
+    // 窗口内相同事件仍拒绝，窗口之后同一 key 允许再次接收。
+    let envelope = make_envelope(&mut generator, "node-1", 1, "P1");
+    let mut bounded = Inbox::new(window);
+    assert!(bounded.accept(&envelope, 1_000).unwrap());
+    assert!(!bounded.accept(&envelope, 1_000 + window - 1).unwrap());
+    assert!(bounded.accept(&envelope, 1_000 + window).unwrap());
+    assert_eq!(bounded.len(), 1);
+}

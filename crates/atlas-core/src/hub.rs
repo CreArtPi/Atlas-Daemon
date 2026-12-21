@@ -32,6 +32,32 @@ pub trait ConfigHubBridge: Send + Sync {
         source: &str,
     ) -> Result<(), String>;
 
+    /// 带乐观并发校验的整文档写入：仅当 Hub 中 `atlas.permission` 的 revision 仍为
+    /// `expected_revision` 时落盘，并返回本次提交后的 revision。默认实现保持旧桥接兼容，
+    /// 但无法提供并发保护；Hub 实现必须覆盖。
+    fn write_permission_checked(
+        &self,
+        text: &str,
+        actor: &str,
+        principal: &str,
+        source: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<Option<u64>, String> {
+        let _ = expected_revision;
+        self.write_permission(text, actor, principal, source)?;
+        Ok(self.permission_revision())
+    }
+
+    /// 当前 `atlas.permission` revision（若有）。
+    fn permission_revision(&self) -> Option<u64> {
+        None
+    }
+
+    /// 原子读取权限文本及其对应 revision，避免“读文本后再查 revision”之间被外部修改穿透。
+    fn read_permission_snapshot(&self) -> Result<(String, Option<u64>), String> {
+        Ok((self.read_permission()?, self.permission_revision()))
+    }
+
     /// 读取 `permission.yml` 当前文本（用于 `!!atlas reload permission`）。
     fn read_permission(&self) -> Result<String, String>;
 

@@ -227,7 +227,7 @@ pub fn parse_document(text: &str, _limits: &Limits) -> ConfigResult<PropertiesPa
         let (has_separator, value_local_start) = key_and_value_after_separator(content, key_end);
         // 收集续行：值末尾（当前逻辑行）奇数个反斜杠则继续。
         let mut logical_end_line = index;
-        let mut value_end = content_end;
+        let value_end;
         let mut segments: Vec<(usize, usize)> = Vec::new();
         // 无论是否有显式 `=`/`:`，键后的空白都是分隔符；值从空白之后开始。
         let first_value_start = start + value_local_start;
@@ -251,7 +251,6 @@ pub fn parse_document(text: &str, _limits: &Limits) -> ConfigResult<PropertiesPa
                 logical_end_line = next_index;
                 current_start = next_start + leading;
                 current_end = next_end;
-                value_end = next_end;
                 continue;
             }
             value_end = current_end;

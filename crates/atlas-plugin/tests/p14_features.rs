@@ -141,7 +141,12 @@ fn p14_player_action_queues_validated_server_command() {
         &wat::parse_str(WAT).unwrap(),
     );
     let mut host = make_host(&dir);
-    assert!(host.reload_all().ok);
+    let outcome = host.reload_all();
+    assert!(
+        outcome.ok,
+        "outcome={outcome:?} failures={:?}",
+        host.failures()
+    );
     let outcome = host
         .execute_command("!!kick", "", 4, "console")
         .expect("known");
@@ -170,7 +175,12 @@ fn p14_player_action_requires_permission() {
         &wat::parse_str(WAT).unwrap(),
     );
     let mut host = make_host(&dir);
-    assert!(host.reload_all().ok);
+    let outcome = host.reload_all();
+    assert!(
+        outcome.ok,
+        "outcome={outcome:?} failures={:?}",
+        host.failures()
+    );
     let outcome = host
         .execute_command("!!kick", "", 4, "console")
         .expect("known");
