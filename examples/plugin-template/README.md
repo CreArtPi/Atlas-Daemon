@@ -23,7 +23,7 @@ Linux/macOS 同理（`cp`）。构建机需要 Rust 与 `wasm32-unknown-unknown`
 cargo run -p atlas-cli -- run --dir <节点目录>
 ```
 
-控制台输入 `!!hello`、`!!hello Alice`；`!!atlas help` 查看命令与补全入口。
+控制台输入 `!!hello`、`!!hello Alice`；`!!help` 查看命令与补全入口。
 
 ## 常用 API（详见 `docs/PLUGIN_DEV.md` §6/§8）
 

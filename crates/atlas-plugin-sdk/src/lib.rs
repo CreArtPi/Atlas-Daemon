@@ -259,14 +259,6 @@ mod abi {
         pub fn handle_len(handle: i64) -> i32;
         pub fn handle_read(handle: i64, offset: i32, dst: i32, len: i32) -> i32;
         pub fn log(level: i32, ptr: i32, len: i32) -> i32;
-        /// 旧 ABI 兼容：默认前缀 `!!`（`pb` → `!!pb`；不再挂到 `!!atlas` 下）。
-        pub fn register_command(
-            name_ptr: i32,
-            name_len: i32,
-            desc_ptr: i32,
-            desc_len: i32,
-            level: i32,
-        ) -> i32;
         /// 新 ABI：`prefix + name` = 完整触发词（如 `!!pb`、`@foo`、`@@bar`）。
         pub fn register_command_with_prefix(
             prefix_ptr: i32,
@@ -277,8 +269,6 @@ mod abi {
             desc_len: i32,
             level: i32,
         ) -> i32;
-        /// 旧 ABI 兼容：默认前缀 `!!`。
-        pub fn set_command_args(name_ptr: i32, name_len: i32, spec_ptr: i32, spec_len: i32) -> i32;
         /// 新 ABI：按 `prefix + name` 定位命令并声明参数规格。
         pub fn set_command_args_with_prefix(
             prefix_ptr: i32,
@@ -1088,7 +1078,7 @@ mod wasm_api {
             Some("text") => EventPayload::Text(event_field("text.value").unwrap_or_default()),
             Some("cbor") => EventPayload::Cbor(
                 event_field("cbor.hex")
-                    .and_then(|hex| hex_decode(&hex))
+                    .and_then(|hex| crate::hex_decode(&hex))
                     .unwrap_or_default(),
             ),
             Some("none") => EventPayload::None,
